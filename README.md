@@ -18,7 +18,13 @@
   <b>Discord: <a href="https://discord.com/invite/ChNUW3GF7M">discord.com/invite/ChNUW3GF7M</a></b>
 </p>
 
-Only download `leila.exe` from this repository's [Releases](https://github.com/tshadofr/Leila/releases) page, and check its SHA-256 (see [Check your download](#check-your-download)).
+## How to use
+
+1. Download `leila.exe` from [Releases](https://github.com/tshadofr/Leila/releases/latest). Only get it there, and check its SHA-256 (see [Check your download](#check-your-download)).
+2. Open it and pick your game folder, the one with `game_scarlett_master.exe` in it (your own Xbox Series dump, v1.0.2.1).
+3. Press Play.
+
+That's all. The first start preloads the shaders. Everything else is set in the launcher: graphics, DLSS, FSR 3, ray tracing, fullscreen, mouse and keyboard. The mod menu is built in (F4).
 
 Leila runs your own dump of the Xbox Series build of Grand Theft Auto VI (v1.0.2.1) on a Windows PC. You don't have to pick a fork, patch anything or build anything: point it at your game folder once and press Play.
 
