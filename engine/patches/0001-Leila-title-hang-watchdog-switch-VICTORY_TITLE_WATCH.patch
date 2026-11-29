@@ -1,0 +1,158 @@
+From fcfb45c2c5337ce9cb9005e1076653b68270996e Mon Sep 17 00:00:00 2001
+From: ALi <159044754+tshadofr@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 21:12:30 +0300
+Subject: [PATCH 01/19] Leila: title hang watchdog switch
+ (VICTORY_TITLE_WATCHDOG=0)
+
+Missions no longer end when the title runs at a few frames a second.
+---
+ apps/victory/src/run.rs               |   9 +++
+ crates/victory-loader/src/lib.rs      |   1 +
+ crates/victory-loader/src/watchdog.rs | 106 ++++++++++++++++++++++++++
+ 3 files changed, 116 insertions(+)
+ create mode 100644 crates/victory-loader/src/watchdog.rs
+
+diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
+index b27a695..b801f05 100644
+--- a/apps/victory/src/run.rs
++++ b/apps/victory/src/run.rs
+@@ -330,6 +330,15 @@ pub fn run(
+         // SAFETY: the image stays mapped, and nothing of it has run yet.
+         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
+     }
++    // Project Lila: the title's hang watchdog left without effect
++    // (VICTORY_TITLE_WATCHDOG=0): at a few frames a second it ends missions.
++    #[cfg(windows)]
++    if execute && victory_loader::watchdog::off() {
++        let size = image.info().size_of_image as usize;
++        // SAFETY: the image stays mapped and nothing of it has run yet.
++        let done = unsafe { victory_loader::watchdog::apply(image.base(), size) };
++        println!("title watchdog: off ({done} of {} sites patched)", victory_loader::watchdog::SITES.len());
++    }
+     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
+     // clock ticks at that interval (victory-gpu), and the title is given
+     // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS
+diff --git a/crates/victory-loader/src/lib.rs b/crates/victory-loader/src/lib.rs
+index 5366e17..5c80aa0 100644
+--- a/crates/victory-loader/src/lib.rs
++++ b/crates/victory-loader/src/lib.rs
+@@ -38,6 +38,7 @@ mod threads;
+ mod thunks;
+ #[cfg(windows)]
+ mod tls;
++pub mod watchdog;
+ #[cfg(windows)]
+ pub mod write_sites;
+ #[cfg(windows)]
+diff --git a/crates/victory-loader/src/watchdog.rs b/crates/victory-loader/src/watchdog.rs
+new file mode 100644
+index 0000000..852e01f
+--- /dev/null
++++ b/crates/victory-loader/src/watchdog.rs
+@@ -0,0 +1,106 @@
++//! The title's hang watchdog (`VICTORY_TITLE_WATCHDOG=0`; on without it).
++//!
++//! Measured on game_scarlett_master.exe 1.0.2.1 (image offsets): the thread at
++//! +0x2215a60 wakes every 1,000 ms; when the main thread's beat (+0x71b6338,
++//! petted through +0x71b6331) has not moved it counts down from 30 (`mov ebp,
++//! 1Eh` / `dec ebp`) and at 0 calls the abort reporter (+0x23cf620). Both
++//! copies of its loop first test a flag at +0x71b6330 (`mov cl, [..]; test cl,
++//! 1; je`): while it is set the count goes back to 30 and nothing is checked.
++//! On a PC where a frame can take over 30 s (a mission's first load at a few
++//! frames a second) that watchdog ends the run; both `je`s become two `nop`s,
++//! the flag's path taken always. A true hang then stays a hang (close the
++//! window) instead of a crash report.
++//!
++//! Project Lila, from its patch 0003 on Kelvaroq.
++
++/// A flag test of the watchdog's loop: its offset and its bytes (compared
++/// before anything is written).
++pub struct Site {
++    pub at: usize,
++    pub bytes: &'static [u8],
++}
++
++/// mov cl, [+0x71b6330] ; test cl, 1 ; je +0x11, in each copy of the loop.
++pub const SITES: [Site; 2] = [
++    Site { at: 0x2215b50, bytes: &[0x8a, 0x0d, 0xda, 0x07, 0xfa, 0x04, 0xf6, 0xc1, 0x01, 0x74, 0x11] },
++    Site { at: 0x2215cf4, bytes: &[0x8a, 0x0d, 0x36, 0x06, 0xfa, 0x04, 0xf6, 0xc1, 0x01, 0x74, 0x11] },
++];
++
++/// The flag both sites load.
++pub const FLAG: usize = 0x71b6330;
++
++/// `VICTORY_TITLE_WATCHDOG=0`: leave the title's hang watchdog without effect.
++pub fn off() -> bool {
++    std::env::var_os("VICTORY_TITLE_WATCHDOG").is_some_and(|v| v == "0")
++}
++
++/// What goes at a site: its bytes with the `je` made two `nop`s.
++pub fn code(site: &Site) -> Vec<u8> {
++    let mut c = site.bytes.to_vec();
++    let n = c.len();
++    c[n - 2..].copy_from_slice(&[0x90, 0x90]);
++    c
++}
++
++/// Writes every site whose bytes are the expected ones; how many were.
++///
++/// # Safety
++/// The image of `size` bytes at `base` stays mapped and no thread runs its
++/// code yet.
++#[cfg(windows)]
++pub unsafe fn apply(base: usize, size: usize) -> usize {
++    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
++    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
++    use windows_sys::Win32::System::Threading::GetCurrentProcess;
++    let mut done = 0;
++    for site in &SITES {
++        let offset = format_args!("{:#x}", site.at);
++        if site.at.checked_add(site.bytes.len()).is_none_or(|end| end > size) {
++            tracing::warn!(site = %offset, "title watchdog: not patched, outside the image");
++            continue;
++        }
++        let at = base + site.at;
++        // SAFETY: inside the mapped image (checked above).
++        let there = unsafe { std::slice::from_raw_parts(at as *const u8, site.bytes.len()) };
++        if there != site.bytes {
++            tracing::warn!(site = %offset, "title watchdog: not patched, the title's bytes there are not the ones expected (another build?)");
++            continue;
++        }
++        let code = code(site);
++        let mut old = 0;
++        // SAFETY: the site's bytes, made writable for this and put back;
++        // nothing runs them yet.
++        unsafe {
++            if VirtualProtect(at as *const _, code.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
++                tracing::warn!(site = %offset, "title watchdog: not patched, Windows would not make it writable");
++                continue;
++            }
++            std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len());
++            VirtualProtect(at as *const _, code.len(), old, &mut old);
++            FlushInstructionCache(GetCurrentProcess(), at as *const _, code.len());
++        }
++        tracing::info!(site = %offset, "title watchdog: off (VICTORY_TITLE_WATCHDOG=0)");
++        done += 1;
++    }
++    done
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// Only the `je` goes; both sites load the same flag.
++    #[test]
++    fn the_sites_keep_their_load_and_test() {
++        for site in &SITES {
++            let c = code(site);
++            assert_eq!(c.len(), site.bytes.len());
++            assert_eq!(c[..9], site.bytes[..9]);
++            assert_eq!(site.bytes[9..], [0x74, 0x11]);
++            assert_eq!(c[9..], [0x90, 0x90]);
++            // rip-relative from the end of the 6-byte mov.
++            let flag = site.at as i64 + 6 + i64::from(i32::from_le_bytes(site.bytes[2..6].try_into().unwrap()));
++            assert_eq!(flag, FLAG as i64);
++        }
++    }
++}

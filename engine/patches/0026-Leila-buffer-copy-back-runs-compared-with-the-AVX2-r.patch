@@ -1,0 +1,23 @@
+From ace30a72e52db13c8be458348df59e5e46c6f29f Mon Sep 17 00:00:00 2001
+From: ALi <159044754+tshadofr@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 14:48:47 +0300
+Subject: [PATCH 26/28] Leila: buffer copy-back runs compared with the AVX2
+ routine
+
+---
+ crates/victory-gpu/src/shadow.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index 91d8bbab..9ac3d5d1 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -2750,7 +2750,7 @@ fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
+         }
+         return merged.len();
+     }
+-    let mut runs = dword_runs(at, title, merged, 0);
++    let mut runs = word_runs(at, title, merged);
+     if runs.len() > 64 {
+         runs = dword_runs(at, title, merged, 32);
+         PUT[3].fetch_add(1, Ordering::Relaxed);

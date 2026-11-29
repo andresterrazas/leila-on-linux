@@ -1,0 +1,22 @@
+From 9eb86de08f56ca41a9df2e7be13a94ff63a32fa8 Mon Sep 17 00:00:00 2001
+From: ALi <159044754+tshadofr@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 14:48:47 +0300
+Subject: [PATCH 27/28] Leila: refreshed pages compared with the AVX2 routine
+
+---
+ crates/victory-gpu/src/shadow.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index 9ac3d5d1..02ee6b68 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -4664,7 +4664,7 @@ impl Shadow {
+                 // refresh lie apart.
+                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
+                 let was = crate::host::upcheck::on().then(|| held.to_vec());
+-                let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
++                let runs = if whole { vec![(0, n)] } else { word_runs(at, held, title) };
+                 for &(a, len) in &runs {
+                     held[a..a + len].copy_from_slice(&title[a..a + len]);
+                     self.changed(at - start + a, at - start + a + len);

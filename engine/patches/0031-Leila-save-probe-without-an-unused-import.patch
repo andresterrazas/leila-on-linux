@@ -1,0 +1,22 @@
+From 5470d7356c881b5e28a94293516d413c3c3e5e9e Mon Sep 17 00:00:00 2001
+From: ALi <159044754+tshadofr@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 15:18:33 +0300
+Subject: [PATCH 31/31] Leila: save probe without an unused import
+
+---
+ crates/victory-loader/src/save_probe.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/crates/victory-loader/src/save_probe.rs b/crates/victory-loader/src/save_probe.rs
+index ab38fff7..5d58b071 100644
+--- a/crates/victory-loader/src/save_probe.rs
++++ b/crates/victory-loader/src/save_probe.rs
+@@ -290,7 +290,7 @@ static HITS: AtomicU32 = AtomicU32::new(0);
+ /// With the probe on: guards the whole pages of `[at, at + len)`, the data of blob `name`.
+ #[cfg(windows)]
+ pub fn guard(name: &str, at: usize, len: usize) {
+-    use windows_sys::Win32::System::Memory::{PAGE_GUARD, PAGE_READWRITE, VirtualProtect};
++    use windows_sys::Win32::System::Memory::{PAGE_GUARD, PAGE_READWRITE};
+     if !on() || len == 0 {
+         return;
+     }

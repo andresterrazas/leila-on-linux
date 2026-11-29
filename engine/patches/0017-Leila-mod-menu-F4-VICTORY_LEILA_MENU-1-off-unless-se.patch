@@ -1,0 +1,1534 @@
+From 1f45b8c810757d4da7ee3a0e0cf7841f92baef36 Mon Sep 17 00:00:00 2001
+From: ALi <159044754+tshadofr@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 05:29:25 +0300
+Subject: [PATCH 17/19] Leila: mod menu (F4; VICTORY_LEILA_MENU=1, off unless
+ set)
+
+Off, nothing of it runs: no key thread, no hook in the game, nothing drawn.
+
+On: the game's own code for its actions is found by short byte patterns that
+must each be in its code once (all eleven are, on game_scarlett_master.exe
+1.0.2.1), and the one call of its cheat input function, a step of its update,
+becomes a call of ours that calls it and then hands the game's own deferred
+queue (the one its cheats go through) the work the menu asked for. So every
+action is done by the game's own functions on the game's own thread.
+
+The menu (host/leila.rs): a box in the top-left corner with a rose header,
+pages PLAYER (heal and armour, clear wanted level, wanted up and down, never
+wanted), VEHICLES (the game's nine vehicle cheats) and WORLD (an hour on or
+back, stop the clock, next weather, weather runs again), and a line with what
+the last action said. Up and Down pick, Enter does, Backspace goes back, F4
+closes. While it is open the game gets no keyboard (menu_open(), read where
+the settings menu was).
+
+Tests: the patterns read and are found; the pages hold together and paint.
+---
+ apps/victory/src/run.rs                     |  33 +
+ crates/victory-gpu/src/host.rs              |   6 +
+ crates/victory-gpu/src/host/leila.rs        | 520 +++++++++++++
+ crates/victory-gpu/src/lib.rs               |   9 +
+ crates/victory-hle/src/lib.rs               |   3 +
+ crates/victory-hle/src/modules/gameinput.rs |   4 +-
+ crates/victory-hle/src/modules/lifecycle.rs |   2 +-
+ crates/victory-hle/src/modules/mnk.rs       |   2 +-
+ crates/victory-loader/src/leila_actions.rs  | 769 ++++++++++++++++++++
+ crates/victory-loader/src/lib.rs            |   1 +
+ 10 files changed, 1345 insertions(+), 4 deletions(-)
+ create mode 100644 crates/victory-gpu/src/host/leila.rs
+ create mode 100644 crates/victory-loader/src/leila_actions.rs
+
+diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
+index 2d5b9a3..df7a48d 100644
+--- a/apps/victory/src/run.rs
++++ b/apps/victory/src/run.rs
+@@ -339,6 +339,19 @@ pub fn run(
+         let done = unsafe { victory_loader::watchdog::apply(image.base(), size) };
+         println!("title watchdog: off ({done} of {} sites patched)", victory_loader::watchdog::SITES.len());
+     }
++    // Leila's mod menu (VICTORY_LEILA_MENU=1): the game's own actions found and its cheat update
++    // hooked, the menu lent a way to queue them for the game's thread.
++    #[cfg(windows)]
++    if execute && victory_loader::leila_actions::wanted() {
++        // SAFETY: the image stays mapped and nothing of it has run yet.
++        match unsafe { victory_loader::leila_actions::start(image.base(), image.info()) } {
++            Ok(said) => {
++                println!("leila menu: {said}; F4 opens it");
++                victory_hle::provide_leila_actions(victory_hle::LeilaActions { ask: leila_ask, last: victory_loader::leila_actions::last });
++            }
++            Err(why) => println!("leila menu: off: {why}"),
++        }
++    }
+     // Leila: story saves written out as JSON as they are loaded and saved (VICTORY_SAVE_CAPTURE),
+     // unless the diagnostics probe, which sets the same breakpoints, is on.
+     #[cfg(windows)]
+@@ -787,3 +800,23 @@ mod cpu_check_tests {
+ pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<()> {
+     anyhow::bail!("running titles requires Windows")
+ }
++
++/// Leila's mod menu: what it asks, handed to the game's thread.
++#[cfg(windows)]
++fn leila_ask(ask: victory_hle::LeilaAsk) {
++    use victory_hle::LeilaAsk as A;
++    use victory_loader::leila_actions::{Action, ask as queue};
++    queue(match ask {
++        A::Heal => Action::Heal,
++        A::WantedUp => Action::WantedUp,
++        A::WantedDown => Action::WantedDown,
++        A::ClearWanted => Action::ClearWanted,
++        A::NeverWanted(on) => Action::NeverWanted(on),
++        A::Vehicle(n) => Action::Vehicle(n),
++        A::HourForward => Action::HourForward,
++        A::HourBack => Action::HourBack,
++        A::ClockPaused(on) => Action::ClockPaused(on),
++        A::WeatherNext => Action::WeatherNext,
++        A::WeatherFree => Action::WeatherFree,
++    });
++}
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 6855b75..8312eab 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -4533,6 +4533,7 @@ mod card_steps;
+ #[cfg(feature = "diagnostics")]
+ pub(crate) mod indirects;
+ mod font;
++pub(crate) mod leila;
+ mod menu;
+ mod panel;
+ mod place;
+@@ -10105,6 +10106,8 @@ struct Presenter {
+     notice: panel::Notice,
+     /// The F1 settings menu.
+     menu: menu::Menu,
++    /// Leila's mod menu (F4; `VICTORY_LEILA_MENU=1`).
++    leila: leila::Leila,
+     /// The swap chain lets a frame be shown at once ([`tearing`]): its flags, kept for
+     /// ResizeBuffers, which may not change them.
+     tearing: bool,
+@@ -10947,6 +10950,7 @@ impl Host {
+             p.panel.draw(self, copy, &back, (width, height), format);
+             p.notice.draw(self, copy, &back, (width, height), format);
+             p.menu.draw(self, copy, &back, (width, height), format);
++            p.leila.draw(self, copy, &back, (width, height), format);
+             #[cfg(not(feature = "diagnostics"))]
+             let _ = frame;
+             if composed {
+@@ -11029,6 +11033,7 @@ impl Host {
+             showing.next("the frame meter");
+             p.panel.frame(p.meter.line_due());
+             p.menu.frame();
++            p.leila.frame();
+             p.meter.frame(p.hwnd);
+             showing.end();
+             #[cfg(feature = "diagnostics")]
+@@ -11124,6 +11129,7 @@ impl Host {
+                 panel: panel::Panel::new(),
+                 notice: panel::Notice::new(),
+                 menu: menu::Menu::new(),
++                leila: leila::Leila::new(),
+                 tearing,
+                 presents_tearing: tearing,
+                 present_refused: false,
+diff --git a/crates/victory-gpu/src/host/leila.rs b/crates/victory-gpu/src/host/leila.rs
+new file mode 100644
+index 0000000..25af78c
+--- /dev/null
++++ b/crates/victory-gpu/src/host/leila.rs
+@@ -0,0 +1,520 @@
++//! Leila's mod menu (`VICTORY_LEILA_MENU=1`; with it off nothing of it runs: no key thread, nothing
++//! drawn). F4 opens and closes it while the game's window has the focus; Up and Down pick a line, Enter
++//! does it, Backspace goes back a page (closes it on the first). While it is open the game sees no
++//! keyboard (`crate::LEILA_MENU_OPEN`).
++//!
++//! Its look is its own: a box in the top-left corner, a rose header with the name, a dark body, the line
++//! picked on a lighter band with a rose bar beside it, toggles with ON / OFF, and a line at the bottom
++//! with what the last action said. Painted on the CPU when it changes and copied onto the picture, as the
++//! settings menu is.
++//!
++//! The actions are the game's own (its cheat table, its wanted level, clock and weather functions),
++//! done on the game's own thread at its next update: the engine lends the menu a function that queues
++//! them ([`provide`]).
++
++use std::sync::atomic::Ordering;
++use std::sync::{Mutex, OnceLock};
++use std::time::Duration;
++
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::Win32::Graphics::Dxgi::Common::*;
++use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_BACK, VK_DOWN, VK_F4, VK_RETURN, VK_UP};
++use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
++
++use super::font::glyph;
++use super::{Host, HostList, transition};
++
++/// What the menu asks the game to do.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Ask {
++    Heal,
++    WantedUp,
++    WantedDown,
++    ClearWanted,
++    NeverWanted(bool),
++    Vehicle(u32),
++    HourForward,
++    HourBack,
++    ClockPaused(bool),
++    WeatherNext,
++    WeatherFree,
++}
++
++/// What the engine lends the menu: a function that queues an [`Ask`] for the game's thread, and one that
++/// says what the last one did.
++#[derive(Clone, Copy)]
++pub struct Actions {
++    pub ask: fn(Ask),
++    pub last: fn() -> String,
++}
++
++static ACTIONS: OnceLock<Actions> = OnceLock::new();
++
++/// The engine lends the menu its actions (once, at start, when the game's code was found).
++pub fn provide(actions: Actions) {
++    let _ = ACTIONS.set(actions);
++}
++
++/// `VICTORY_LEILA_MENU=1`.
++pub fn wanted() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_LEILA_MENU").is_some_and(|v| v == "1"))
++}
++
++/// Dots: 5x7 letters in cells of 6x10, the box's sizes in dots (scaled with the picture).
++const CELL: (u32, u32) = (6, 10);
++const COLUMNS: u32 = 34;
++const PAD: u32 = 6;
++const HEADER: u32 = 22;
++const ROWS: u32 = 12;
++const FOOTER: u32 = 14;
++const UPLOADS: usize = 4;
++
++const fn size(scale: u32) -> (u32, u32) {
++    ((COLUMNS * CELL.0 + 2 * PAD) * scale, (HEADER + ROWS * CELL.1 + FOOTER + 2 * PAD) * scale)
++}
++
++/// The menu's colours, as RGB.
++const ROSE: [u8; 3] = [0xE8, 0x4A, 0x7A];
++const BODY: [u8; 3] = [0x16, 0x12, 0x1C];
++const BAND: [u8; 3] = [0x3A, 0x2A, 0x40];
++const TEXT: [u8; 3] = [0xEE, 0xEA, 0xF2];
++const DIM: [u8; 3] = [0x9A, 0x90, 0xA6];
++const ON: [u8; 3] = [0x6E, 0xE0, 0x9A];
++
++/// A colour as the swap chain's format holds it.
++fn pixel(format: DXGI_FORMAT, rgb: [u8; 3]) -> Option<Vec<u8>> {
++    let [r, g, b] = rgb;
++    Some(match format {
++        DXGI_FORMAT_R8G8B8A8_UNORM => vec![r, g, b, 0xFF],
++        DXGI_FORMAT_B8G8R8A8_UNORM => vec![b, g, r, 0xFF],
++        DXGI_FORMAT_R10G10B10A2_UNORM => {
++            let c = |v: u8| u32::from(v) * 1023 / 255;
++            (c(r) | c(g) << 10 | c(b) << 20 | 3 << 30).to_le_bytes().to_vec()
++        }
++        DXGI_FORMAT_R16G16B16A16_FLOAT => {
++            let h = |v: u8| half(f32::from(v) / 255.0);
++            [h(r), h(g), h(b), half(1.0)].iter().flat_map(|v| v.to_le_bytes()).collect()
++        }
++        _ => return None,
++    })
++}
++
++/// A float in [0, 1] as a half.
++fn half(v: f32) -> u16 {
++    if v <= 0.0 {
++        return 0;
++    }
++    let bits = v.to_bits();
++    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
++    if exp <= 0 {
++        return 0;
++    }
++    ((exp as u16) << 10) | ((bits >> 13) & 0x3ff) as u16
++}
++
++/// One line of a page.
++#[derive(Clone, Copy)]
++enum Line {
++    /// Opens a page.
++    Page(&'static str, usize),
++    /// Does an action.
++    Do(&'static str, Ask),
++    /// A toggle: its index in the menu's toggles.
++    Toggle(&'static str, usize),
++}
++
++impl Line {
++    #[cfg(test)]
++    fn label(&self) -> &'static str {
++        match *self {
++            Line::Page(l, _) | Line::Do(l, _) | Line::Toggle(l, _) => l,
++        }
++    }
++}
++
++const NEVER_WANTED: usize = 0;
++const CLOCK_PAUSED: usize = 1;
++
++/// The pages: a title and its lines. The first is the main page.
++const PAGES: &[(&str, &[Line])] = &[
++    ("LEILA", &[Line::Page("PLAYER", 1), Line::Page("VEHICLES", 2), Line::Page("WORLD", 3)]),
++    (
++        "PLAYER",
++        &[
++            Line::Do("HEAL AND ARMOUR", Ask::Heal),
++            Line::Do("CLEAR WANTED LEVEL", Ask::ClearWanted),
++            Line::Do("WANTED LEVEL UP", Ask::WantedUp),
++            Line::Do("WANTED LEVEL DOWN", Ask::WantedDown),
++            Line::Toggle("NEVER WANTED", NEVER_WANTED),
++        ],
++    ),
++    (
++        "VEHICLES",
++        &[
++            Line::Do("SPAWN VEHICLE 1", Ask::Vehicle(0)),
++            Line::Do("SPAWN VEHICLE 2", Ask::Vehicle(1)),
++            Line::Do("SPAWN VEHICLE 3", Ask::Vehicle(2)),
++            Line::Do("SPAWN VEHICLE 4", Ask::Vehicle(3)),
++            Line::Do("SPAWN VEHICLE 5", Ask::Vehicle(4)),
++            Line::Do("SPAWN VEHICLE 6", Ask::Vehicle(5)),
++            Line::Do("SPAWN VEHICLE 7", Ask::Vehicle(6)),
++            Line::Do("SPAWN VEHICLE 8", Ask::Vehicle(7)),
++            Line::Do("SPAWN VEHICLE 9", Ask::Vehicle(8)),
++        ],
++    ),
++    (
++        "WORLD",
++        &[
++            Line::Do("TIME: ONE HOUR ON", Ask::HourForward),
++            Line::Do("TIME: ONE HOUR BACK", Ask::HourBack),
++            Line::Toggle("STOP THE CLOCK", CLOCK_PAUSED),
++            Line::Do("NEXT WEATHER", Ask::WeatherNext),
++            Line::Do("WEATHER RUNS AGAIN", Ask::WeatherFree),
++        ],
++    ),
++];
++
++/// Keys pressed, gathered on a thread of their own every 10 ms (a frame can last longer than a press).
++fn keys() -> &'static Mutex<Vec<u16>> {
++    static KEYS: OnceLock<Mutex<Vec<u16>>> = OnceLock::new();
++    KEYS.get_or_init(|| {
++        let _ = std::thread::Builder::new().name("leila menu keys".into()).spawn(|| {
++            const WATCHED: [u16; 5] = [VK_F4, VK_UP, VK_DOWN, VK_RETURN, VK_BACK];
++            let mut was = [false; WATCHED.len()];
++            loop {
++                std::thread::sleep(Duration::from_millis(10));
++                let mut process = 0;
++                // SAFETY: plain queries; room for the answer.
++                unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
++                let ours = process == std::process::id();
++                for (i, &vk) in WATCHED.iter().enumerate() {
++                    // SAFETY: a plain query.
++                    let down = ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
++                    if down && !was[i] {
++                        keys().lock().unwrap_or_else(|e| e.into_inner()).push(vk);
++                    }
++                    was[i] = down;
++                }
++            }
++        });
++        Mutex::new(Vec::new())
++    })
++}
++
++struct Buffers {
++    format: DXGI_FORMAT,
++    scale: u32,
++    pitch: u32,
++    uploads: Vec<(ID3D12Resource, *mut u8)>,
++    card: ID3D12Resource,
++    turn: usize,
++    fresh: bool,
++    used: bool,
++}
++
++// SAFETY: free-threaded resources, and memory only written under the presenter's lock.
++unsafe impl Send for Buffers {}
++
++impl Buffers {
++    fn new(host: &Host, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
++        let (width, height) = size(scale);
++        let pitch = (width * pixel(format, BODY)?.len() as u32).next_multiple_of(256);
++        let bytes = u64::from(pitch) * u64::from(height);
++        let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
++        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
++        let desc = D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++            Width: bytes,
++            Height: 1,
++            DepthOrArraySize: 1,
++            MipLevels: 1,
++            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++            ..Default::default()
++        };
++        let mut card: Option<ID3D12Resource> = None;
++        // SAFETY: plain creation of a buffer.
++        unsafe {
++            host.device
++                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
++                .ok()?;
++        }
++        Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false, used: false })
++    }
++}
++
++/// What is painted: the page's title, its lines (label, toggle state), the line picked and the footer.
++#[derive(Clone, PartialEq)]
++struct View {
++    title: &'static str,
++    lines: Vec<(&'static str, Option<bool>, bool)>,
++    at: usize,
++    footer: String,
++}
++
++/// The box painted in the format's bytes, `pitch` bytes a row.
++fn paint(view: &View, format: DXGI_FORMAT, scale: u32, pitch: usize) -> Option<Vec<u8>> {
++    let (width, height) = size(1);
++    let colours = [ROSE, BODY, BAND, TEXT, DIM, ON].map(|c| pixel(format, c));
++    let [rose, body, band, text, dim, on] = colours.map(|c| c.unwrap_or_default());
++    if body.is_empty() {
++        return None;
++    }
++    let bytes = body.len();
++    // The picture in dots, a colour index each, then scaled up.
++    let mut dots = vec![1u8; (width * height) as usize];
++    let fill = |x0: u32, y0: u32, w: u32, h: u32, c: u8, dots: &mut Vec<u8>| {
++        for y in y0..(y0 + h).min(height) {
++            for x in x0..(x0 + w).min(width) {
++                dots[(y * width + x) as usize] = c;
++            }
++        }
++    };
++    let write = |x0: u32, y0: u32, s: &str, c: u8, dots: &mut Vec<u8>| {
++        for (i, ch) in s.bytes().enumerate() {
++            let g = glyph(ch.to_ascii_uppercase());
++            for (row, bits) in g.iter().enumerate() {
++                for col in 0..5u32 {
++                    if bits >> (4 - col) & 1 != 0 {
++                        let (x, y) = (x0 + i as u32 * CELL.0 + col, y0 + row as u32);
++                        if x < width && y < height {
++                            dots[(y * width + x) as usize] = c;
++                        }
++                    }
++                }
++            }
++        }
++    };
++    // Header: rose, the name and the page.
++    fill(0, 0, width, HEADER, 0, &mut dots);
++    write(PAD, 4, "LEILA", 3, &mut dots);
++    if view.title != "LEILA" {
++        write(PAD + 7 * CELL.0, 4, view.title, 3, &mut dots);
++    }
++    write(PAD, 13, "F4 CLOSE  BACKSPACE BACK", 1, &mut dots);
++    // Lines.
++    let top = HEADER + PAD;
++    let first = view.at.saturating_sub(ROWS as usize - 1);
++    for (k, (label, toggle, page)) in view.lines.iter().enumerate().skip(first).take(ROWS as usize) {
++        let y = top + (k - first) as u32 * CELL.1;
++        let picked = k == view.at;
++        if picked {
++            fill(0, y - 2, width, CELL.1, 2, &mut dots);
++            fill(0, y - 2, 2, CELL.1, 0, &mut dots);
++        }
++        write(PAD + 4, y, label, if picked { 3 } else { 4 }, &mut dots);
++        let right = width - PAD - 4;
++        match toggle {
++            Some(true) => write(right - 2 * CELL.0, y, "ON", 5, &mut dots),
++            Some(false) => write(right - 3 * CELL.0, y, "OFF", 4, &mut dots),
++            None if *page => write(right - CELL.0, y, ">", if picked { 3 } else { 4 }, &mut dots),
++            None => {}
++        }
++    }
++    // Footer: what the last action said.
++    let foot = top + ROWS * CELL.1 + 2;
++    fill(PAD, foot - 3, width - 2 * PAD, 1, 2, &mut dots);
++    let footer: String = view.footer.chars().take(COLUMNS as usize).collect();
++    write(PAD, foot, &footer, 4, &mut dots);
++    // Scaled, in the format's bytes.
++    let palette = [rose, body, band, text, dim, on];
++    let mut out = vec![0u8; pitch * (height * scale) as usize];
++    for y in 0..height {
++        let row = pitch * (y * scale) as usize;
++        for x in 0..width {
++            let c = &palette[usize::from(dots[(y * width + x) as usize])];
++            for i in 0..scale as usize {
++                let at = row + (x as usize * scale as usize + i) * bytes;
++                out[at..at + bytes].copy_from_slice(c);
++            }
++        }
++        for i in 1..scale as usize {
++            out.copy_within(row..row + pitch, row + i * pitch);
++        }
++    }
++    Some(out)
++}
++
++/// The menu of a presenter.
++pub(super) struct Leila {
++    page: usize,
++    at: usize,
++    back: Vec<(usize, usize)>,
++    toggles: [bool; 2],
++    painted: Option<View>,
++    buffers: Option<Buffers>,
++    failed: bool,
++}
++
++impl Leila {
++    pub(super) fn new() -> Leila {
++        if wanted() {
++            // F4 must be seen while the menu is closed.
++            let _ = keys();
++        }
++        Leila { page: 0, at: 0, back: Vec::new(), toggles: [false; 2], painted: None, buffers: None, failed: false }
++    }
++
++    fn open() -> bool {
++        crate::LEILA_MENU_OPEN.load(Ordering::Relaxed)
++    }
++
++    fn view(&self) -> View {
++        let (title, lines) = PAGES[self.page];
++        let footer = match ACTIONS.get() {
++            None => "GAME ACTIONS NOT FOUND IN THIS BUILD".to_owned(),
++            Some(a) => {
++                let last = (a.last)();
++                if last.is_empty() { "READY".to_owned() } else { last.to_ascii_uppercase() }
++            }
++        };
++        View {
++            title,
++            lines: lines
++                .iter()
++                .map(|l| match *l {
++                    Line::Toggle(label, i) => (label, Some(self.toggles[i]), false),
++                    Line::Page(label, _) => (label, None, true),
++                    Line::Do(label, _) => (label, None, false),
++                })
++                .collect(),
++            at: self.at,
++            footer,
++        }
++    }
++
++    /// Keys taken once a frame.
++    pub(super) fn frame(&mut self) {
++        if !wanted() {
++            return;
++        }
++        let pressed = std::mem::take(&mut *keys().lock().unwrap_or_else(|e| e.into_inner()));
++        for vk in pressed {
++            let open = Self::open();
++            if vk == VK_F4 {
++                crate::LEILA_MENU_OPEN.store(!open, Ordering::Relaxed);
++                continue;
++            }
++            if !open {
++                continue;
++            }
++            let lines = PAGES[self.page].1;
++            match vk {
++                VK_UP => self.at = (self.at + lines.len() - 1) % lines.len(),
++                VK_DOWN => self.at = (self.at + 1) % lines.len(),
++                VK_BACK => match self.back.pop() {
++                    Some((page, at)) => (self.page, self.at) = (page, at),
++                    None => crate::LEILA_MENU_OPEN.store(false, Ordering::Relaxed),
++                },
++                VK_RETURN => match lines[self.at] {
++                    Line::Page(_, to) => {
++                        self.back.push((self.page, self.at));
++                        (self.page, self.at) = (to, 0);
++                    }
++                    Line::Do(_, ask) => {
++                        if let Some(a) = ACTIONS.get() {
++                            (a.ask)(ask);
++                        }
++                    }
++                    Line::Toggle(_, i) => {
++                        self.toggles[i] = !self.toggles[i];
++                        let ask = match i {
++                            NEVER_WANTED => Ask::NeverWanted(self.toggles[i]),
++                            _ => Ask::ClockPaused(self.toggles[i]),
++                        };
++                        if let Some(a) = ACTIONS.get() {
++                            (a.ask)(ask);
++                        }
++                    }
++                },
++                _ => {}
++            }
++        }
++    }
++
++    pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) {
++        if self.failed || !wanted() || !Self::open() {
++            return;
++        }
++        #[cfg(feature = "diagnostics")]
++        let _ours = crate::replay::record::unrecorded();
++        let scale = (height / 540).max(1);
++        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
++            std::mem::forget(self.buffers.take());
++            self.buffers = Buffers::new(host, format, scale);
++            self.failed = self.buffers.is_none();
++            self.painted = None;
++        }
++        let view = self.view();
++        let Some(buffers) = &mut self.buffers else { return };
++        if self.painted.as_ref() != Some(&view) {
++            let Some(picture) = paint(&view, format, scale, buffers.pitch as usize) else {
++                self.failed = true;
++                return;
++            };
++            buffers.turn = (buffers.turn + 1) % UPLOADS;
++            // SAFETY: a mapped upload buffer of the picture's size, which the card read frames ago.
++            unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), buffers.uploads[buffers.turn].1, picture.len()) };
++            buffers.fresh = true;
++            self.painted = Some(view);
++        }
++        let (w, h) = size(scale);
++        let (w, h) = (w.min(width.saturating_sub(16 * scale)), h.min(height.saturating_sub(16 * scale)));
++        let list = &list.list;
++        // SAFETY: an open list and live resources; the box lies within both.
++        unsafe {
++            if std::mem::take(&mut buffers.fresh) {
++                if std::mem::replace(&mut buffers.used, true) {
++                    list.ResourceBarrier(&[transition(&buffers.card, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
++                }
++                list.CopyResource(&buffers.card, &buffers.uploads[buffers.turn].0);
++                list.ResourceBarrier(&[transition(&buffers.card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
++            }
++            let from = D3D12_TEXTURE_COPY_LOCATION {
++                pResource: std::mem::transmute_copy(&buffers.card),
++                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
++                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
++                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
++                        Offset: 0,
++                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: size(scale).0, Height: size(scale).1, Depth: 1, RowPitch: buffers.pitch },
++                    },
++                },
++            };
++            let to = D3D12_TEXTURE_COPY_LOCATION {
++                pResource: std::mem::transmute_copy(back),
++                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
++                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
++            };
++            let part = D3D12_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
++            list.CopyTextureRegion(&to, 16 * scale, 16 * scale, 0, &from, Some(&part));
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// Every page a line opens is there, every label fits the box, and a view paints.
++    #[test]
++    fn pages_hold_together_and_paint() {
++        for (title, lines) in PAGES {
++            assert!(title.len() < COLUMNS as usize - 8);
++            for l in *lines {
++                assert!(l.label().len() <= COLUMNS as usize - 6, "{}", l.label());
++                if let Line::Page(_, to) = l {
++                    assert!(*to < PAGES.len());
++                }
++            }
++        }
++        let view = View { title: "PLAYER", lines: vec![("HEAL", None, false), ("NEVER", Some(true), false)], at: 1, footer: "READY".into() };
++        let (w, h) = size(2);
++        let pitch = (w as usize * 4).next_multiple_of(256);
++        let out = paint(&view, DXGI_FORMAT_B8G8R8A8_UNORM, 2, pitch).unwrap();
++        assert_eq!(out.len(), pitch * h as usize);
++        // The header's first dot is rose (B, G, R, A).
++        assert_eq!(&out[..4], &[ROSE[2], ROSE[1], ROSE[0], 0xFF]);
++        assert_eq!(half(1.0), 0x3C00);
++    }
++}
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index 8488a5c..e9f580f 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -47,6 +47,12 @@ mod host;
+ /// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard meanwhile
+ /// (read by the input module).
+ pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++/// Leila's mod menu is shown (`host/leila.rs`): the title gets no keyboard meanwhile.
++pub static LEILA_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++/// Whether one of the menus drawn over the game is shown (the title gets no keyboard then).
++pub fn menu_open() -> bool {
++    SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) || LEILA_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
++}
+ /// Counts the times F1's KEY BINDINGS wrote the mouse and keyboard bindings file: the input
+ /// module reads the file again when it changes.
+ pub static MNK_BINDINGS_CHANGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+@@ -112,6 +118,9 @@ mod texback;
+ 
+ #[cfg(windows)]
+ pub use host::on_failure;
++/// Leila's mod menu: what the engine lends it.
++#[cfg(windows)]
++pub use host::leila::{Actions as LeilaActions, Ask as LeilaAsk, provide as provide_leila_actions};
+ /// Reserves the address space for memory shaders read by address; call it
+ /// first thing, before the process's other allocations can fill [4 GiB, 2^37).
+ #[cfg(windows)]
+diff --git a/crates/victory-hle/src/lib.rs b/crates/victory-hle/src/lib.rs
+index acd0592..421fb41 100644
+--- a/crates/victory-hle/src/lib.rs
++++ b/crates/victory-hle/src/lib.rs
+@@ -15,6 +15,9 @@ mod host;
+ mod image_watch;
+ #[cfg(all(windows, feature = "diagnostics"))]
+ pub use victory_gpu::frame_phase;
++/// Leila's mod menu: what the engine lends it.
++#[cfg(windows)]
++pub use victory_gpu::{LeilaActions, LeilaAsk, provide_leila_actions};
+ pub use victory_gpu::frames_begun;
+ 
+ pub mod modules;
+diff --git a/crates/victory-hle/src/modules/gameinput.rs b/crates/victory-hle/src/modules/gameinput.rs
+index f17d7a2..f2b43dc 100644
+--- a/crates/victory-hle/src/modules/gameinput.rs
++++ b/crates/victory-hle/src/modules/gameinput.rs
+@@ -1320,7 +1320,7 @@ mod host {
+     impl Source for Host {
+         fn mouse(&mut self) -> Option<MouseState> {
+             let delta = crate::modules::lifecycle::captured_mouse_delta()?;
+-            let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
++            let menu_open = victory_gpu::menu_open();
+             let buttons = if menu_open {
+                 0
+             } else {
+@@ -1360,7 +1360,7 @@ mod host {
+ 
+         fn keys(&mut self) -> Vec<KeyState> {
+             // The F1 settings menu takes the keyboard while it is shown.
+-            if victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
++            if victory_gpu::menu_open() {
+                 return Vec::new();
+             }
+             let mut down = scripted();
+diff --git a/crates/victory-hle/src/modules/lifecycle.rs b/crates/victory-hle/src/modules/lifecycle.rs
+index ad1cf26..d7914d0 100644
+--- a/crates/victory-hle/src/modules/lifecycle.rs
++++ b/crates/victory-hle/src/modules/lifecycle.rs
+@@ -369,7 +369,7 @@ extern "system" fn window_proc(
+         && unsafe { wm::GetForegroundWindow() } == hwnd
+     {
+         // F1 open: the arrow, for the mouse is free then.
+-        let menu = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
++        let menu = victory_gpu::menu_open();
+         unsafe {
+             wm::SetCursor(if menu { wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW) } else { std::ptr::null_mut() })
+         };
+diff --git a/crates/victory-hle/src/modules/mnk.rs b/crates/victory-hle/src/modules/mnk.rs
+index 16a0cea..3346f7e 100644
+--- a/crates/victory-hle/src/modules/mnk.rs
++++ b/crates/victory-hle/src/modules/mnk.rs
+@@ -224,7 +224,7 @@ pub(super) fn sample() -> Option<PadState> {
+     let b = config()?;
+     let mut m = mouse();
+     // F1 open: the mouse is left free and no key reaches the game.
+-    if victory_gpu::SETTINGS_MENU_OPEN.load(Relaxed) {
++    if victory_gpu::menu_open() {
+         *m = Mouse::default();
+         return Some(PadState::default());
+     }
+diff --git a/crates/victory-loader/src/leila_actions.rs b/crates/victory-loader/src/leila_actions.rs
+new file mode 100644
+index 0000000..39d3f59
+--- /dev/null
++++ b/crates/victory-loader/src/leila_actions.rs
+@@ -0,0 +1,769 @@
++//! Leila's mod menu: where the title's own code for its actions is, and the hook that runs them once a
++//! frame on the title's own thread. Off unless the menu is on (`VICTORY_LEILA_MENU=1`).
++//!
++//! The title has a cheat system of its own: a function reads the pad once a frame (a step of the title's
++//! update graph), and a typed cheat is run through a table of sixteen handlers that take no argument. That
++//! function is where the menu's work is done: its one call site becomes a call of ours, which calls it and
++//! then hands the title's own deferred-call queue (the one its cheats go through) the work the menu asked
++//! for. So an action runs where the title runs its own cheats, never on a thread of ours.
++//!
++//! Every place is named by a short pattern of its bytes (`??`: any byte) that must be in the image's code
++//! exactly once, never by an address; on game_scarlett_master.exe 1.0.2.1 all eleven are.
++#![cfg_attr(not(windows), allow(dead_code))]
++
++/// `IMAGE_SCN_MEM_EXECUTE`.
++const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
++
++/// `VICTORY_LEILA_MENU=1`: the menu and its actions are there.
++pub fn wanted() -> bool {
++    std::env::var_os("VICTORY_LEILA_MENU").is_some_and(|v| v == "1")
++}
++
++/// A byte pattern: each byte fixed or any (`??`).
++struct Pattern(Vec<Option<u8>>);
++
++impl Pattern {
++    fn parse(text: &str) -> Option<Pattern> {
++        let bytes: Option<Vec<Option<u8>>> = text
++            .split_ascii_whitespace()
++            .map(|t| if t == "??" { Some(None) } else { u8::from_str_radix(t, 16).ok().map(Some) })
++            .collect();
++        bytes.filter(|b| !b.is_empty()).map(Pattern)
++    }
++
++    /// The offsets in `bytes` where it is, `most` of them at most.
++    fn find(&self, bytes: &[u8], most: usize) -> Vec<usize> {
++        let p = &self.0;
++        let Some(first) = p.iter().position(Option::is_some) else { return Vec::new() };
++        let lead = p[first].unwrap_or(0);
++        let mut out = Vec::new();
++        if bytes.len() < p.len() {
++            return out;
++        }
++        let mut i = first;
++        while i + p.len() - first <= bytes.len() {
++            match bytes[i..bytes.len() - (p.len() - first) + 1].iter().position(|&b| b == lead) {
++                Some(k) => i += k,
++                None => break,
++            }
++            let at = i - first;
++            if p.iter().enumerate().all(|(j, b)| b.is_none_or(|b| bytes[at + j] == b)) {
++                out.push(at);
++                if out.len() >= most {
++                    break;
++                }
++            }
++            i += 1;
++        }
++        out
++    }
++}
++
++/// What the actions need of the title, each an offset in its image (or a number read from its code).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[repr(usize)]
++pub enum Site {
++    /// The `call` (its first byte) of the cheat input function, in the update step that wraps it.
++    HookCall,
++    /// The cheat input function: reads the pad, once a frame.
++    CheatsUpdate,
++    /// The title's deferred call: `(queue, closure)`; runs the closure now, or at the queue's next point of
++    /// rest when the thread is inside a parallel update.
++    Defer,
++    /// Runs cheat `*index`: `(index: *const u32)`, through the table.
++    CheatDispatch,
++    /// The table of the sixteen cheat handlers (functions without arguments).
++    CheatTable,
++    /// The global that holds the player's ped.
++    PlayerPed,
++    /// Sets a ped's wanted level: `(ped, level, bool, bool, bool)`; level 0 clears it.
++    WantedSet,
++    /// The wanted state of an entity: `(entity id) -> pointer or null`.
++    WantedGet,
++    /// Number: where the level is in the wanted state.
++    WantedLevelAt,
++    /// Sets the time of day: `(hour, minute, second)`.
++    ClockSet,
++    /// The clock's time: hour, minute, second, millisecond (four `i32`).
++    ClockTime,
++    /// The byte that stops the clock.
++    ClockPaused,
++    /// Forces a weather type now: `(type index, flags)`.
++    WeatherForce,
++    /// Lets the weather run again: `()`.
++    WeatherClear,
++    /// The weather state; its first `u32` is the number of types.
++    Weather,
++    /// The weather's previous, next and forced type index (`u32` each; forced is -1 when none).
++    WeatherPrev,
++    WeatherNext,
++    WeatherForced,
++    /// The global that points at the weather types ([`WEATHER_TYPE_STRIDE`] bytes each, the name's hash first).
++    WeatherTypes,
++    /// The global that holds the vehicle the player is in, null on foot. Read from the code, not yet seen in
++    /// the running title: its one setter is called with a vehicle from a large function, with null where a ped
++    /// that is the player is taken out of a vehicle, and with what the title's own "the vehicle this ped is in"
++    /// gives when the player's ped is set.
++    PlayerVehicle,
++}
++
++/// How many [`Site`]s there are.
++pub const SITES: usize = Site::PlayerVehicle as usize + 1;
++
++/// The queue the title's own cheats are deferred to (`mov ecx, 4` in the pattern of [`Site::Defer`], whose
++/// stores are the closure's four words).
++pub const CHEAT_QUEUE: u32 = 4;
++/// The cheat table's entries: 0 to 15 (the dispatcher does not check).
++pub const CHEATS: u32 = 16;
++/// Where an entity keeps its id (`mov ebx, [rsi + 9Ch]` in the pattern of [`Site::WantedSet`]).
++pub const ENTITY_ID_AT: usize = 0x9c;
++/// Where an entity keeps its position (`vmovaps xmm0, [rax + 70h]` in the pattern of [`Site::PlayerPed`]): the
++/// fourth row of a 4x4 matrix at 40h, whose second row (50h) is the forward axis the title's vehicle cheats use.
++pub const ENTITY_POSITION_AT: usize = 0x70;
++pub const ENTITY_FORWARD_AT: usize = 0x50;
++/// The size of a weather type and where its name's hash is (`imul rax, rax, 38h; mov eax, [rcx + rax]` in the
++/// pattern of [`Site::WeatherTypes`]).
++pub const WEATHER_TYPE_STRIDE: usize = 0x38;
++
++/// What a place gives.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Take {
++    /// The address this many bytes into the pattern.
++    At(usize),
++    /// The address this many bytes before the pattern: the start of the function the pattern lies in, which
++    /// must be at a multiple of 16 as the title's functions are.
++    Back(usize),
++    /// What a 32-bit displacement at `at` points to, counted from `next` (offsets in the pattern).
++    Rel { at: usize, next: usize },
++    /// The 32-bit number at this offset in the pattern.
++    Number(usize),
++}
++
++/// A place in the title's code and what is read there.
++struct Place {
++    what: &'static str,
++    pattern: &'static str,
++    takes: &'static [(Site, Take)],
++}
++
++/// The places. The comments read the patterns, which are no longer than they must be to be in the code once
++/// and to hold what is taken.
++const PLACES: &[Place] = &[
++    Place {
++        what: "the update step that reads the cheat buttons",
++        // sub rsp, 28h; call +7 (the function right after); mov al, 1; add rsp, 28h; ret;
++        // push rsi; push rdi; push rbx; sub rsp, 30h; mov esi, [...
++        pattern: "48 83 EC 28 E8 07 00 00 00 B0 01 48 83 C4 28 C3 56 57 53 48 83 EC 30 8B 35",
++        takes: &[(Site::HookCall, Take::At(4)), (Site::CheatsUpdate, Take::At(16))],
++    },
++    Place {
++        what: "the deferred call of a typed cheat",
++        // mov ecx, 4; lea r9, [copy]; mov byte [x], 1; mov [rdx], rax; mov [rdx + 8], r8; lea r8, [nothing];
++        // mov [rdx + 10h], r9; mov dword [rax], 0; mov [rdx + 18h], r8; call defer
++        pattern: "B9 04 00 00 00 4C 8D 0D ?? ?? ?? ?? C6 05 ?? ?? ?? ?? 01 48 89 02 4C 89 42 08 4C 8D 05 ?? ?? ?? ?? \
++                  4C 89 4A 10 C7 00 00 00 00 00 4C 89 42 18 E8 ?? ?? ?? ??",
++        takes: &[(Site::Defer, Take::Rel { at: 48, next: 52 })],
++    },
++    Place {
++        what: "the cheat dispatcher",
++        // mov eax, [rcx]; lea rcx, [rax - 10h]; cmp rcx, 3; jae +0Ch; lea rcx, [toggles]; xor byte [rax + rcx], 1;
++        // ret; lea rcx, [table]; jmp [rcx + rax * 8]
++        pattern: "8B 01 48 8D 48 F0 48 83 F9 03 73 0C 48 8D 0D ?? ?? ?? ?? 80 34 08 01 C3 48 8D 0D ?? ?? ?? ?? 48 FF 24 C1",
++        takes: &[(Site::CheatDispatch, Take::At(0)), (Site::CheatTable, Take::Rel { at: 27, next: 31 })],
++    },
++    Place {
++        what: "the function that gives the player's position",
++        // sub rsp, 38h; mov rax, [player]; mov rdx, rcx; test rax, rax; je +1Bh; vmovaps xmm0, [rax + 70h]
++        pattern: "48 83 EC 38 48 8B 05 ?? ?? ?? ?? 48 89 CA 48 85 C0 74 1B C5 F8 28 40 70",
++        takes: &[(Site::PlayerPed, Take::Rel { at: 7, next: 11 })],
++    },
++    Place {
++        what: "the function that sets a ped's wanted level",
++        // 39 bytes into it: mov ebx, [rsi + 9Ch]; mov bpl, [rsp + n]; mov edi, edx; mov r15d, r8d; mov r13d, r9d;
++        // mov ecx, ebx; call (wanted state); test rax, rax; je; mov r12d, [rax + level]
++        pattern: "8B 9E 9C 00 00 00 40 8A AC 24 ?? ?? ?? ?? 89 D7 45 89 C7 45 89 CD 89 D9 E8 ?? ?? ?? ?? 48 85 C0 \
++                  0F 84 ?? ?? ?? ?? 44 8B A0 ?? ?? 00 00",
++        takes: &[
++            (Site::WantedSet, Take::Back(39)),
++            (Site::WantedGet, Take::Rel { at: 25, next: 29 }),
++            (Site::WantedLevelAt, Take::Number(41)),
++        ],
++    },
++    Place {
++        what: "the function that sets the time of day",
++        // push rsi, rdi, rbx; sub rsp, 50h; vmovups ymm0, [clock]; mov r9d, r8d; mov r8d, edx; mov edx, ecx;
++        // lea rsi, [rsp + 30h]; lea rcx, [clock's time]; lea rdi, [...
++        pattern: "56 57 53 48 83 EC 50 C5 FC 10 05 ?? ?? ?? ?? 45 89 C1 41 89 D0 89 CA 48 8D 74 24 30 48 8D 0D ?? ?? ?? ?? 48 8D 3D",
++        takes: &[(Site::ClockSet, Take::At(0)), (Site::ClockTime, Take::Rel { at: 31, next: 35 })],
++    },
++    Place {
++        what: "the function that gives the length of a game minute",
++        // cmp byte [paused], 0; mov eax, [ms a minute]; jne; vmovss xmm0, [x]; vxorps xmm1, xmm1, xmm1;
++        // xor ecx, ecx; vmulss
++        pattern: "80 3D ?? ?? ?? ?? 00 8B 05 ?? ?? ?? ?? 75 ?? C5 FA 10 05 ?? ?? ?? ?? C5 F0 57 C9 31 C9 C5 FA 59",
++        takes: &[(Site::ClockPaused, Take::Rel { at: 2, next: 7 })],
++    },
++    Place {
++        what: "the function that forces a weather type",
++        // push rsi, rdi; sub rsp, 28h; cmp [types], ecx; jbe; mov esi, edx; mov edi, ecx; call; mov edx, esi;
++        // mov ecx, edi; mov dword [x], 0; and edx, 2; shr edx, 1; call; (12 bytes); mov [previous], edi;
++        // mov [next], edi; mov [forced], edi
++        pattern: "56 57 48 83 EC 28 39 0D ?? ?? ?? ?? 76 ?? 89 D6 89 CF E8 ?? ?? ?? ?? 89 F2 89 F9 C7 05 ?? ?? ?? ?? \
++                  00 00 00 00 83 E2 02 D1 EA E8 ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? \
++                  89 3D ?? ?? ?? ?? 89 3D ?? ?? ?? ?? 89 3D ?? ?? ?? ??",
++        takes: &[
++            (Site::WeatherForce, Take::At(0)),
++            (Site::Weather, Take::Rel { at: 8, next: 12 }),
++            (Site::WeatherPrev, Take::Rel { at: 61, next: 65 }),
++            (Site::WeatherNext, Take::Rel { at: 67, next: 71 }),
++            (Site::WeatherForced, Take::Rel { at: 73, next: 77 }),
++        ],
++    },
++    Place {
++        what: "the function that lets the weather run again",
++        // sub rsp, 28h; vxorps xmm1, xmm1, xmm1; mov ecx, -1; mov r8b, 1; mov dword [forced], -1; call
++        pattern: "48 83 EC 28 C5 F0 57 C9 B9 FF FF FF FF 41 B0 01 C7 05 ?? ?? ?? ?? FF FF FF FF E8",
++        takes: &[(Site::WeatherClear, Take::At(0))],
++    },
++    Place {
++        what: "a read of the current weather type's name",
++        // mov rcx, [types]; lea rdx, [rsp + n]; mov r8w, 8000h; vucomiss xmm0, [half]; seta al; add rsi, imm;
++        // mov eax, [rdi + rax * 4 + n]; imul rax, rax, 38h; mov eax, [rcx + rax]
++        pattern: "48 8B 0D ?? ?? ?? ?? 48 8D 54 24 ?? 66 41 B8 00 80 C5 F8 2E 05 ?? ?? ?? ?? 0F 97 C0 48 81 C6 ?? ?? ?? ?? \
++                  8B 84 87 ?? ?? 00 00 48 6B C0 38 8B 04 01",
++        takes: &[(Site::WeatherTypes, Take::Rel { at: 3, next: 7 })],
++    },
++    Place {
++        what: "the function that records the vehicle the player is in",
++        // push rsi, rdi; sub rsp, 38h; mov rsi, rcx; lea rcx, [player's vehicle]; mov rdx, rsi; call (set the
++        // reference); test rsi, rsi; je; mov rcx, rsi; call; test al, al; jne
++        pattern: "56 57 48 83 EC 38 48 89 CE 48 8D 0D ?? ?? ?? ?? 48 89 F2 E8 ?? ?? ?? ?? 48 85 F6 0F 84 ?? ?? ?? ?? \
++                  48 89 F1 E8 ?? ?? ?? ?? 84 C0 0F 85",
++        takes: &[(Site::PlayerVehicle, Take::Rel { at: 12, next: 16 })],
++    },
++];
++
++/// What was found: each [`Site`]'s offset in the image (or its number), `None` for what this executable does
++/// not have.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct Sites {
++    found: [Option<usize>; SITES],
++    /// The places that were not found, or were found more than once, as text for the log.
++    pub missing: Vec<String>,
++}
++
++impl Sites {
++    /// The site's offset in the image, or its number.
++    pub fn get(&self, site: Site) -> Option<usize> {
++        self.found[site as usize]
++    }
++
++    /// How many of the [`SITES`] were found.
++    pub fn count(&self) -> usize {
++        self.found.iter().flatten().count()
++    }
++
++    /// Whether every one of `sites` was found.
++    pub fn has(&self, sites: &[Site]) -> bool {
++        sites.iter().all(|s| self.get(*s).is_some())
++    }
++}
++
++/// Where the pattern is in `code` (offset in the image, bytes), if it is there exactly once.
++fn once(pattern: &Pattern, code: &[(usize, &[u8])]) -> Result<(usize, usize), &'static str> {
++    let mut found = None;
++    for (section, &(start, bytes)) in code.iter().enumerate() {
++        for offset in pattern.find(bytes, 2) {
++            if found.is_some() {
++                return Err("is there more than once");
++            }
++            found = Some((section, start + offset));
++        }
++    }
++    found.ok_or("is not there")
++}
++
++/// The sites of an image whose executable sections are `code` (offset in the image, bytes) and whose size is
++/// `image_size`. A place that is missing, there twice, or that points outside the image leaves its sites `None`
++/// and a line in [`Sites::missing`].
++pub fn resolve(code: &[(usize, &[u8])], image_size: usize) -> Sites {
++    resolve_some(code, image_size, None)
++}
++
++/// [`resolve`] for the places that give one of `wanted` only (all of them with `None`): each place is a pass
++/// over the image's code, and whoever needs two sites need not pay for all.
++pub fn resolve_some(code: &[(usize, &[u8])], image_size: usize, wanted: Option<&[Site]>) -> Sites {
++    let mut sites = Sites::default();
++    for place in PLACES {
++        if wanted.is_some_and(|wanted| !place.takes.iter().any(|(site, _)| wanted.contains(site))) {
++            continue;
++        }
++        let Some(pattern) = Pattern::parse(place.pattern) else {
++            sites.missing.push(format!("{}: its pattern does not read", place.what));
++            continue;
++        };
++        let (section, at) = match once(&pattern, code) {
++            Ok(found) => found,
++            Err(why) => {
++                sites.missing.push(format!("{}: its code {why} in this executable", place.what));
++                continue;
++            }
++        };
++        let (start, bytes) = code[section];
++        let here = &bytes[at - start..];
++        let u32_at = |offset: usize| -> Option<u32> {
++            Some(u32::from_le_bytes(here.get(offset..offset + 4)?.try_into().ok()?))
++        };
++        let taken: Option<Vec<(Site, usize)>> = place
++            .takes
++            .iter()
++            .map(|&(site, take)| {
++                let value = match take {
++                    Take::At(offset) => at + offset,
++                    Take::Back(offset) => at.checked_sub(offset).filter(|start| start.is_multiple_of(16))?,
++                    Take::Rel { at: disp, next } => {
++                        let target = (at + next) as i64 + i64::from(u32_at(disp)? as i32);
++                        usize::try_from(target).ok().filter(|t| *t > 0 && *t < image_size)?
++                    }
++                    Take::Number(offset) => u32_at(offset)? as usize,
++                };
++                Some((site, value))
++            })
++            .collect();
++        match taken {
++            Some(taken) => taken.into_iter().for_each(|(site, value)| sites.found[site as usize] = Some(value)),
++            None => sites.missing.push(format!("{}: it does not lead where it should", place.what)),
++        }
++    }
++    sites
++}
++
++/// The sites (those of `wanted`, or all with `None`) of the image mapped at `base`. Reads the image's code and
++/// changes nothing.
++///
++/// # Safety
++/// `base` is the mapped image `info` describes, and nothing writes its code meanwhile (none of it runs yet).
++pub unsafe fn find(base: usize, info: &victory_pe::ImageInfo, wanted: Option<&[Site]>) -> Sites {
++    let code: Vec<(usize, &[u8])> = info
++        .sections
++        .iter()
++        .filter(|s| s.characteristics & SCN_MEM_EXECUTE != 0)
++        .filter(|s| u64::from(s.rva) + u64::from(s.virtual_size) <= u64::from(info.size_of_image))
++        .map(|s| {
++            let (start, len) = (s.rva as usize, s.virtual_size as usize);
++            // SAFETY: a section of the mapped image, readable, which nothing writes now.
++            (start, unsafe { std::slice::from_raw_parts((base + start) as *const u8, len) })
++        })
++        .collect();
++    resolve_some(&code, info.size_of_image as usize, wanted)
++}
++
++/// `jmp [rip + 0]` and the address it jumps to: 14 bytes of code that reach anywhere.
++fn far_jump(to: usize) -> [u8; 14] {
++    let mut code = [0xFF, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
++    code[6..].copy_from_slice(&(to as u64).to_le_bytes());
++    code
++}
++
++/// The 32-bit distance of a `call` at `call` (its first byte) to `to`, if it reaches.
++fn call_distance(call: usize, to: usize) -> Option<[u8; 4]> {
++    i32::try_from(to as i64 - (call as i64 + 5)).ok().map(i32::to_le_bytes)
++}
++
++/// Finds the sites in the image mapped at `base` and makes the title's call of its cheat input function a
++/// call of `hook` (a function without arguments in the title's calling convention, which calls
++/// [`Site::CheatsUpdate`] itself). `Err` says why nothing was changed.
++///
++/// # Safety
++/// `base` is the mapped image `info` describes, no title code runs yet, and `hook` stays valid.
++#[cfg(windows)]
++pub unsafe fn install(base: usize, info: &victory_pe::ImageInfo, hook: usize) -> (Sites, Result<(), String>) {
++    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
++    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
++    use windows_sys::Win32::System::Threading::GetCurrentProcess;
++    // SAFETY: forwarded from this function's contract.
++    let sites = unsafe { find(base, info, None) };
++    let (Some(call), Some(_), Some(_)) =
++        (sites.get(Site::HookCall), sites.get(Site::CheatsUpdate), sites.get(Site::Defer))
++    else {
++        return (sites, Err("the title's cheat update or its deferred call was not found".into()));
++    };
++    let Some(stub) = crate::console_insn::near(base + call) else {
++        return (sites, Err("no free memory near the title's code for the hook".into()));
++    };
++    let Some(distance) = call_distance(base + call, stub) else {
++        return (sites, Err("the hook's code is out of reach of the call".into()));
++    };
++    // SAFETY: `stub` is fresh writable memory of ours.
++    unsafe { std::ptr::copy_nonoverlapping(far_jump(hook).as_ptr(), stub as *mut u8, 14) };
++    let at = base + call + 1;
++    // SAFETY: inside the image's code, which nothing runs yet.
++    let there = unsafe { std::slice::from_raw_parts(at as *const u8, 4) };
++    if there != [0x07, 0, 0, 0] {
++        return (sites, Err("the cheat update's call is not the one expected".into()));
++    }
++    let mut old = 0;
++    // SAFETY: four bytes of the image made writable and put back; nothing runs them yet.
++    unsafe {
++        if VirtualProtect(at as *const _, 4, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
++            return (sites, Err("the call could not be made writable".into()));
++        }
++        std::ptr::copy_nonoverlapping(distance.as_ptr(), at as *mut u8, 4);
++        VirtualProtect(at as *const _, 4, old, &mut old);
++        FlushInstructionCache(GetCurrentProcess(), at as *const _, 4);
++    }
++    (sites, Ok(()))
++}
++
++/// What Leila's menu asks the title's thread to do.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Action {
++    /// The title's own health and armour cheat.
++    Heal,
++    /// Wanted level up or down by one; 0 clears it.
++    WantedUp,
++    WantedDown,
++    ClearWanted,
++    /// Kept at 0 while on.
++    NeverWanted(bool),
++    /// One of the title's nine vehicle cheats (0 to 8), in front of the player.
++    Vehicle(u32),
++    /// The time of day an hour on or back.
++    HourForward,
++    HourBack,
++    /// The clock stopped or running.
++    ClockPaused(bool),
++    /// The next weather type of the title's table, kept until let go.
++    WeatherNext,
++    WeatherFree,
++}
++
++/// The title's deferred call takes four words: what the function is given, the function, how its
++/// argument is copied into the queue and how the copy is dropped.
++#[repr(C)]
++struct Closure {
++    data: *mut u32,
++    call: unsafe extern "win64" fn(*mut u32),
++    copy: unsafe extern "win64" fn(*mut u32, *const u32),
++    drop: unsafe extern "win64" fn(*mut u32),
++}
++
++/// The title's functions, each at the address its pattern gave.
++struct Game {
++    base: usize,
++    size: usize,
++    sites: Sites,
++    cheats_update: unsafe extern "win64" fn(),
++    defer: unsafe extern "win64" fn(u32, *const Closure),
++}
++
++static GAME: std::sync::OnceLock<Game> = std::sync::OnceLock::new();
++static QUEUE: std::sync::Mutex<std::collections::VecDeque<Action>> = std::sync::Mutex::new(std::collections::VecDeque::new());
++static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static BROKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++static NEVER_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
++static TICKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++const CHEAT_HEALTH: u32 = 2;
++const CHEAT_VEHICLES: u32 = 7;
++
++/// Bytes of our own process, read through the system, which fails instead of faulting.
++#[cfg(windows)]
++fn read(address: usize, out: &mut [u8]) -> bool {
++    let mut got = 0usize;
++    // SAFETY: a read of our own process into a buffer of that size.
++    let ok = unsafe {
++        windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
++            windows_sys::Win32::System::Threading::GetCurrentProcess(),
++            address as *const _,
++            out.as_mut_ptr().cast(),
++            out.len(),
++            &mut got,
++        )
++    } != 0;
++    ok && got == out.len()
++}
++
++#[cfg(windows)]
++fn read_u32(address: usize) -> Option<u32> {
++    let mut b = [0u8; 4];
++    read(address, &mut b).then(|| u32::from_le_bytes(b))
++}
++
++#[cfg(windows)]
++fn read_u64(address: usize) -> Option<u64> {
++    let mut b = [0u8; 8];
++    read(address, &mut b).then(|| u64::from_le_bytes(b))
++}
++
++#[cfg(windows)]
++impl Game {
++    fn at(&self, site: Site) -> Option<usize> {
++        self.sites.get(site).map(|rva| self.base + rva)
++    }
++
++    /// The player's ped, when there is one.
++    fn ped(&self) -> Option<usize> {
++        let ped = read_u64(self.at(Site::PlayerPed)?)? as usize;
++        (ped > 0x10000).then_some(ped)
++    }
++
++    /// Hour, minute, second.
++    fn clock(&self) -> Option<(i32, i32, i32)> {
++        let at = self.at(Site::ClockTime)?;
++        let n = |i: usize| read_u32(at + i * 4).map(|v| v as i32);
++        let (h, m, s) = (n(0)?, n(1)?, n(2)?);
++        ((0..24).contains(&h) && (0..60).contains(&m) && (0..60).contains(&s)).then_some((h, m, s))
++    }
++
++    /// The number of weather types and the next one.
++    fn weather(&self) -> Option<(u32, u32)> {
++        let count = read_u32(self.at(Site::Weather)?)?;
++        let next = read_u32(self.at(Site::WeatherNext)?)?;
++        (1..=256).contains(&count).then_some((count, next))
++    }
++
++    /// # Safety
++    /// On the title's thread, from the deferred call.
++    unsafe fn wanted_level(&self, ped: usize) -> Option<i32> {
++        // SAFETY: the address of the title's function, found by its pattern.
++        let get: unsafe extern "win64" fn(u32) -> usize = unsafe { std::mem::transmute(self.at(Site::WantedGet)?) };
++        let id = read_u32(ped + ENTITY_ID_AT)?;
++        // SAFETY: the title's own lookup, called as its wanted-level function calls it.
++        let state = unsafe { get(id) };
++        if state < 0x10000 {
++            return None;
++        }
++        read_u32(state + self.sites.get(Site::WantedLevelAt)?).map(|l| l as i32)
++    }
++
++    /// # Safety
++    /// On the title's thread, from the deferred call.
++    unsafe fn cheat(&self, number: u32) -> Result<String, String> {
++        let (Some(dispatch), Some(table)) = (self.at(Site::CheatDispatch), self.at(Site::CheatTable)) else {
++            return Err("not found in this game build".into());
++        };
++        self.ped().ok_or("no player yet")?;
++        let handler = read_u64(table + number as usize * 8).unwrap_or(0) as usize;
++        if number >= CHEATS || !(self.base..self.base + self.size).contains(&handler) {
++            return Err("not found in this game build".into());
++        }
++        // SAFETY: the address of the title's dispatcher, found by its pattern.
++        let dispatch: unsafe extern "win64" fn(*const u32) = unsafe { std::mem::transmute(dispatch) };
++        // SAFETY: what the title does with a typed cheat: the dispatcher with the cheat's number.
++        unsafe { dispatch(&number) };
++        Ok("done".into())
++    }
++
++    /// # Safety
++    /// On the title's thread, from the deferred call.
++    unsafe fn set_wanted(&self, level: i32) -> Result<String, String> {
++        let level = level.clamp(0, 5);
++        let ped = self.ped().ok_or("no player yet")?;
++        let set = self.at(Site::WantedSet).ok_or("not found in this game build")?;
++        // SAFETY: forwarded from this function's contract.
++        let now = unsafe { self.wanted_level(ped) }.ok_or("no wanted state yet")?;
++        if now != level {
++            // SAFETY: the address of the title's function, found by its pattern.
++            let set: unsafe extern "win64" fn(usize, i32, u32, u32, u32) = unsafe { std::mem::transmute(set) };
++            // The flags the title's own two cheats pass: (0, 1, 1) to raise, (1, 1, 1) to lower.
++            // SAFETY: the title's function with the player's ped, as its cheats call it.
++            unsafe { set(ped, level, u32::from(level < now), 1, 1) };
++        }
++        Ok(format!("wanted level {level}"))
++    }
++
++    /// # Safety
++    /// On the title's thread, from the deferred call.
++    unsafe fn hours(&self, by: i32) -> Result<String, String> {
++        let set = self.at(Site::ClockSet).ok_or("not found in this game build")?;
++        let (h, m, s) = self.clock().ok_or("the clock does not read yet")?;
++        let hour = (h + by).rem_euclid(24);
++        // SAFETY: the address of the title's function, found by its pattern.
++        let set: unsafe extern "win64" fn(i32, i32, i32) = unsafe { std::mem::transmute(set) };
++        // SAFETY: the title's own setter of the time of day, three numbers in range.
++        unsafe { set(hour, m, s) };
++        Ok(format!("time {hour:02}:{m:02}"))
++    }
++
++    /// # Safety
++    /// On the title's thread, from the deferred call.
++    unsafe fn perform(&self, action: Action) -> Result<String, String> {
++        use std::sync::atomic::Ordering::Relaxed;
++        // SAFETY (each call below): forwarded from this function's contract.
++        match action {
++            Action::Heal => unsafe { self.cheat(CHEAT_HEALTH) },
++            Action::Vehicle(n) if n < CHEATS - CHEAT_VEHICLES => unsafe { self.cheat(CHEAT_VEHICLES + n) },
++            Action::Vehicle(_) => Err("no such vehicle".into()),
++            Action::ClearWanted => unsafe { self.set_wanted(0) },
++            Action::WantedUp | Action::WantedDown => {
++                let ped = self.ped().ok_or("no player yet")?;
++                let now = unsafe { self.wanted_level(ped) }.ok_or("no wanted state yet")?;
++                let by = if action == Action::WantedUp { 1 } else { -1 };
++                unsafe { self.set_wanted(now + by) }
++            }
++            Action::NeverWanted(on) => {
++                NEVER_WANTED.store(on, Relaxed);
++                Ok(if on { "never wanted: on" } else { "never wanted: off" }.into())
++            }
++            Action::HourForward => unsafe { self.hours(1) },
++            Action::HourBack => unsafe { self.hours(-1) },
++            Action::ClockPaused(paused) => {
++                let at = self.at(Site::ClockPaused).ok_or("not found in this game build")?;
++                // The title's own setter is this one store, of a byte in its data.
++                // SAFETY: a byte of the title's writable data, found by its pattern.
++                unsafe { *(at as *mut u8) = u8::from(paused) };
++                Ok(if paused { "clock stopped" } else { "clock running" }.into())
++            }
++            Action::WeatherNext => {
++                let force = self.at(Site::WeatherForce).ok_or("not found in this game build")?;
++                let (count, next) = self.weather().ok_or("the weather does not read yet")?;
++                let to = (next + 1) % count;
++                // SAFETY: the address of the title's function, found by its pattern.
++                let force: unsafe extern "win64" fn(u32, u32) = unsafe { std::mem::transmute(force) };
++                // SAFETY: the title's own function, with a type index below its count and no flag.
++                unsafe { force(to, 0) };
++                Ok(format!("weather {} of {count}", to + 1))
++            }
++            Action::WeatherFree => {
++                let clear = self.at(Site::WeatherClear).ok_or("not found in this game build")?;
++                // SAFETY: the address of the title's function, found by its pattern.
++                let clear: unsafe extern "win64" fn() = unsafe { std::mem::transmute(clear) };
++                // SAFETY: the title's own function, which takes nothing.
++                unsafe { clear() };
++                Ok("weather runs again".into())
++            }
++        }
++    }
++
++    /// Our work on the title's thread: what was asked, then never wanted.
++    ///
++    /// # Safety
++    /// On the title's thread, from the deferred call.
++    unsafe fn work(&self) {
++        use std::sync::atomic::Ordering::Relaxed;
++        let asked: Vec<Action> = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
++        for action in asked {
++            // SAFETY: forwarded from this function's contract.
++            let said = match unsafe { self.perform(action) } {
++                Ok(line) => line,
++                Err(why) => format!("not done: {why}"),
++            };
++            tracing::info!(?action, said, "Leila menu");
++            *LAST.lock().unwrap_or_else(|e| e.into_inner()) = said;
++        }
++        if NEVER_WANTED.load(Relaxed)
++            && let Some(ped) = self.ped()
++            // SAFETY: forwarded from this function's contract.
++            && unsafe { self.wanted_level(ped) }.is_some_and(|l| l > 0)
++        {
++            // SAFETY: forwarded from this function's contract.
++            let _ = unsafe { self.set_wanted(0) };
++        }
++    }
++}
++
++/// Whether the title's thread has something of ours to do this frame.
++fn work_waits(frame: u64) -> bool {
++    use std::sync::atomic::Ordering::Relaxed;
++    QUEUE.try_lock().is_ok_and(|q| !q.is_empty()) || (frame.is_multiple_of(30) && NEVER_WANTED.load(Relaxed))
++}
++
++/// The title's update step calls this in place of its cheat input function.
++#[cfg(windows)]
++extern "win64" fn frame_hook() {
++    use std::sync::atomic::Ordering::Relaxed;
++    let Some(game) = GAME.get() else { return };
++    // SAFETY: the title's own function, called where the title called it, with what it takes: nothing.
++    unsafe { (game.cheats_update)() };
++    let frame = FRAMES.fetch_add(1, Relaxed) + 1;
++    if BROKEN.load(Relaxed) || !work_waits(frame) {
++        return;
++    }
++    let closure = Closure { data: TICKET.as_ptr().cast(), call: deferred, copy: copy_ticket, drop: drop_ticket };
++    // SAFETY: the title's deferred call, as its cheat input function calls it for a typed cheat: the
++    // cheats' queue and a closure of four words, which it copies before it returns.
++    unsafe { (game.defer)(CHEAT_QUEUE, &closure) };
++}
++
++/// What the title's queue calls, on the title's thread.
++#[cfg(windows)]
++unsafe extern "win64" fn deferred(_ticket: *mut u32) {
++    let Some(game) = GAME.get() else { return };
++    // SAFETY: this is the deferred call, on the title's thread.
++    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { game.work() })).is_err() {
++        BROKEN.store(true, std::sync::atomic::Ordering::Relaxed);
++        tracing::warn!("Leila menu: its work in the game failed once; nothing more is done there");
++    }
++}
++
++/// Copies the closure's argument into the title's queue.
++unsafe extern "win64" fn copy_ticket(to: *mut u32, from: *const u32) {
++    if !to.is_null() && !from.is_null() {
++        // SAFETY: the queue's storage for one entry and our ticket: four bytes each.
++        unsafe { to.write_unaligned(from.read_unaligned()) };
++    }
++}
++
++unsafe extern "win64" fn drop_ticket(_ticket: *mut u32) {}
++
++/// With the menu on: finds the title's code in the image just mapped and hooks its cheat update. Says
++/// what came of it.
++///
++/// # Safety
++/// `base` is the title's executable `info` describes, mapped, and none of its code runs yet.
++#[cfg(windows)]
++pub unsafe fn start(base: usize, info: &victory_pe::ImageInfo) -> Result<String, String> {
++    // SAFETY: forwarded from this function's contract; the hook is a function of this program.
++    let (sites, hooked) = unsafe { install(base, info, frame_hook as extern "win64" fn() as usize) };
++    for line in &sites.missing {
++        tracing::warn!("Leila menu: not found: {line}");
++    }
++    hooked?;
++    let (Some(update), Some(defer)) = (sites.get(Site::CheatsUpdate), sites.get(Site::Defer)) else {
++        return Err("the title's cheat update was not found".into());
++    };
++    let found = sites.count();
++    let game = Game {
++        base,
++        size: info.size_of_image as usize,
++        // SAFETY: the addresses of the title's functions, found by their patterns.
++        cheats_update: unsafe { std::mem::transmute::<usize, unsafe extern "win64" fn()>(base + update) },
++        // SAFETY: as above.
++        defer: unsafe { std::mem::transmute::<usize, unsafe extern "win64" fn(u32, *const Closure)>(base + defer) },
++        sites,
++    };
++    let _ = GAME.set(game);
++    Ok(format!("on: {found} of {SITES} of the game's places found"))
++}
++
++/// Asks the title's thread to do `action` at its next update.
++pub fn ask(action: Action) {
++    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push_back(action);
++}
++
++/// Whether the actions run in this process (the game's code was found and hooked).
++pub fn on() -> bool {
++    GAME.get().is_some()
++}
++
++/// What the last action said.
++pub fn last() -> String {
++    LAST.lock().unwrap_or_else(|e| e.into_inner()).clone()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn patterns_read_and_find() {
++        for place in PLACES {
++            assert!(Pattern::parse(place.pattern).is_some(), "{}", place.what);
++        }
++        let p = Pattern::parse("AA ?? CC").unwrap();
++        assert_eq!(p.find(&[1, 0xAA, 2, 0xCC, 0xAA, 9, 0xCC], 4), vec![1, 4]);
++        assert!(p.find(&[0xAA, 0xCC], 4).is_empty());
++    }
++}
+diff --git a/crates/victory-loader/src/lib.rs b/crates/victory-loader/src/lib.rs
+index 141f40e..7dfb0a0 100644
+--- a/crates/victory-loader/src/lib.rs
++++ b/crates/victory-loader/src/lib.rs
+@@ -38,6 +38,7 @@ mod threads;
+ mod thunks;
+ #[cfg(windows)]
+ mod tls;
++pub mod leila_actions;
+ #[cfg(windows)]
+ pub mod save_capture;
+ #[cfg(windows)]

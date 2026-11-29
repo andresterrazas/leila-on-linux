@@ -1,0 +1,1066 @@
+From feea7263e3249e5b786820b6efca337b305c1f0d Mon Sep 17 00:00:00 2001
+From: ALi <159044754+tshadofr@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:35:15 +0300
+Subject: [PATCH 19/19] Leila: vehicles spawn on a PC, and more of the game in
+ the mod menu
+
+Vehicles: the game's vehicle cheat asks for its model and lets the request go
+at once when the model is not loaded yet; on a PC, where models stream in
+slower than on the console, every spawn came to nothing (seen in a run: the
+cheat ran 14 times, nothing appeared). The menu now holds a request of its own
+(the game's model lookup, request, loaded test and release, their first bytes
+checked before use) and runs the cheat once the model is in, letting the
+request go then or after about ten seconds.
+
+The menu: Player (heal and armour, wanted level 0 to 5 with Left / Right,
+clear, never wanted), Vehicles (nine), World (hour with Left / Right, sunrise,
+noon, sunset, midnight, freeze time, weather by name, freeze weather, normal
+weather), Teleport (save position, back to it, 10 m and 50 m ahead; the
+position written for twenty frames), Info (position, time, weather, wanted
+level and frame rate, read on the game's thread twice a second) and Settings
+(the frame rate counter). Weather by name looks the name's hash up in the
+game's table (168 types here); "next weather" stepped through all of them.
+What an action said shows for four seconds and is gone after; no hint line.
+---
+ apps/victory/src/run.rs                    |  21 +-
+ crates/victory-gpu/src/host/leila.rs       | 396 ++++++++++++++++-----
+ crates/victory-gpu/src/host/menu.rs        |   2 +-
+ crates/victory-gpu/src/lib.rs              |   2 +-
+ crates/victory-hle/src/lib.rs              |   2 +-
+ crates/victory-loader/src/leila_actions.rs | 285 ++++++++++++++-
+ 6 files changed, 607 insertions(+), 101 deletions(-)
+
+diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
+index df7a48d..327e49a 100644
+--- a/apps/victory/src/run.rs
++++ b/apps/victory/src/run.rs
+@@ -347,7 +347,7 @@ pub fn run(
+         match unsafe { victory_loader::leila_actions::start(image.base(), image.info()) } {
+             Ok(said) => {
+                 println!("leila menu: {said}; F4 opens it");
+-                victory_hle::provide_leila_actions(victory_hle::LeilaActions { ask: leila_ask, last: victory_loader::leila_actions::last });
++                victory_hle::provide_leila_actions(victory_hle::LeilaActions { ask: leila_ask, last: victory_loader::leila_actions::last, status: leila_status });
+             }
+             Err(why) => println!("leila menu: off: {why}"),
+         }
+@@ -808,15 +808,24 @@ fn leila_ask(ask: victory_hle::LeilaAsk) {
+     use victory_loader::leila_actions::{Action, ask as queue};
+     queue(match ask {
+         A::Heal => Action::Heal,
+-        A::WantedUp => Action::WantedUp,
+-        A::WantedDown => Action::WantedDown,
+         A::ClearWanted => Action::ClearWanted,
++        A::SetWanted(level) => Action::SetWanted(level),
+         A::NeverWanted(on) => Action::NeverWanted(on),
+         A::Vehicle(n) => Action::Vehicle(n),
+-        A::HourForward => Action::HourForward,
+-        A::HourBack => Action::HourBack,
++        A::SetTime(hour, minute) => Action::SetTime(hour, minute),
+         A::ClockPaused(on) => Action::ClockPaused(on),
+-        A::WeatherNext => Action::WeatherNext,
++        A::Weather(i) => Action::Weather(i),
++        A::WeatherFreeze => Action::WeatherFreeze,
+         A::WeatherFree => Action::WeatherFree,
++        A::SavePosition => Action::SavePosition,
++        A::TeleportSaved => Action::TeleportSaved,
++        A::TeleportForward(m) => Action::TeleportForward(m),
+     });
+ }
++
++/// Leila's mod menu: what the game shows it, as last read on the game's thread.
++#[cfg(windows)]
++fn leila_status() -> victory_hle::LeilaStatus {
++    let i = victory_loader::leila_actions::info();
++    victory_hle::LeilaStatus { position: i.position, clock: i.clock, weather: i.weather, wanted: i.wanted }
++}
+diff --git a/crates/victory-gpu/src/host/leila.rs b/crates/victory-gpu/src/host/leila.rs
+index 767fcc7..1985ee6 100644
+--- a/crates/victory-gpu/src/host/leila.rs
++++ b/crates/victory-gpu/src/host/leila.rs
+@@ -14,11 +14,11 @@
+ 
+ use std::sync::atomic::Ordering;
+ use std::sync::{Mutex, OnceLock};
+-use std::time::Duration;
++use std::time::{Duration, Instant};
+ 
+ use windows::Win32::Graphics::Direct3D12::*;
+ use windows::Win32::Graphics::Dxgi::Common::*;
+-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_BACK, VK_DOWN, VK_F4, VK_RETURN, VK_UP};
++use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_BACK, VK_DOWN, VK_F4, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP};
+ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+ 
+ use super::{Host, HostList, transition};
+@@ -27,26 +27,42 @@ use super::{Host, HostList, transition};
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum Ask {
+     Heal,
+-    WantedUp,
+-    WantedDown,
+     ClearWanted,
++    SetWanted(i32),
+     NeverWanted(bool),
+     Vehicle(u32),
+-    HourForward,
+-    HourBack,
++    SetTime(i32, i32),
+     ClockPaused(bool),
+-    WeatherNext,
++    /// A weather by its place in [`WEATHERS`].
++    Weather(usize),
++    WeatherFreeze,
+     WeatherFree,
++    SavePosition,
++    TeleportSaved,
++    TeleportForward(i32),
+ }
+ 
+-/// What the engine lends the menu: a function that queues an [`Ask`] for the game's thread, and one that
+-/// says what the last one did.
++/// What the game shows the menu, as last read on its thread.
++#[derive(Clone, Debug, Default, PartialEq)]
++pub struct Status {
++    pub position: Option<[f32; 3]>,
++    pub clock: Option<(i32, i32)>,
++    pub weather: Option<String>,
++    pub wanted: Option<i32>,
++}
++
++/// What the engine lends the menu: a function that queues an [`Ask`] for the game's thread, one that
++/// says what the last one did, and one that gives what the game shows.
+ #[derive(Clone, Copy)]
+ pub struct Actions {
+     pub ask: fn(Ask),
+     pub last: fn() -> String,
++    pub status: fn() -> Status,
+ }
+ 
++/// The weathers the menu offers, in the engine's order of names.
++pub const WEATHERS: [&str; 9] = ["Extra sunny", "Clear", "Clouds", "Overcast", "Foggy", "Rain", "Thunder", "Smog", "Windy"];
++
+ static ACTIONS: OnceLock<Actions> = OnceLock::new();
+ 
+ /// The engine lends the menu its actions (once, at start, when the game's code was found).
+@@ -114,6 +130,32 @@ fn half(v: f32) -> u16 {
+     ((exp as u16) << 10) | ((bits >> 13) & 0x3ff) as u16
+ }
+ 
++/// A switch the menu keeps.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Flag {
++    NeverWanted,
++    ClockPaused,
++    Fps,
++}
++
++/// A number the menu keeps and Left / Right change.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Slider {
++    Wanted,
++    Hour,
++    Weather,
++}
++
++/// Something of the game shown live.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Readout {
++    Position,
++    Clock,
++    Weather,
++    Wanted,
++    Fps,
++}
++
+ /// One line of a page.
+ #[derive(Clone, Copy)]
+ enum Line {
+@@ -121,59 +163,93 @@ enum Line {
+     Page(&'static str, usize),
+     /// Does an action.
+     Do(&'static str, Ask),
+-    /// A toggle: its index in the menu's toggles.
+-    Toggle(&'static str, usize),
++    Toggle(&'static str, Flag),
++    Slider(&'static str, Slider),
++    Show(&'static str, Readout),
+ }
+ 
+ impl Line {
+     #[cfg(test)]
+     fn label(&self) -> &'static str {
+         match *self {
+-            Line::Page(l, _) | Line::Do(l, _) | Line::Toggle(l, _) => l,
++            Line::Page(l, _) | Line::Do(l, _) | Line::Toggle(l, _) | Line::Slider(l, _) | Line::Show(l, _) => l,
+         }
+     }
+ }
+ 
+-const NEVER_WANTED: usize = 0;
+-const CLOCK_PAUSED: usize = 1;
++const PLAYER: usize = 1;
++const WORLD: usize = 3;
+ 
+ /// The pages: a title and its lines. The first is the main page.
+ const PAGES: &[(&str, &[Line])] = &[
+-    ("Leila", &[Line::Page("Player", 1), Line::Page("Vehicles", 2), Line::Page("World", 3)]),
++    (
++        "Leila",
++        &[
++            Line::Page("Player", PLAYER),
++            Line::Page("Vehicles", 2),
++            Line::Page("World", WORLD),
++            Line::Page("Teleport", 4),
++            Line::Page("Info", 5),
++            Line::Page("Settings", 6),
++        ],
++    ),
+     (
+         "Player",
+         &[
+             Line::Do("Heal and armour", Ask::Heal),
++            Line::Slider("Wanted level", Slider::Wanted),
+             Line::Do("Clear wanted level", Ask::ClearWanted),
+-            Line::Do("Wanted level up", Ask::WantedUp),
+-            Line::Do("Wanted level down", Ask::WantedDown),
+-            Line::Toggle("Never wanted", NEVER_WANTED),
++            Line::Toggle("Never wanted", Flag::NeverWanted),
+         ],
+     ),
+     (
+         "Vehicles",
+         &[
+-            Line::Do("Spawn vehicle 1", Ask::Vehicle(0)),
+-            Line::Do("Spawn vehicle 2", Ask::Vehicle(1)),
+-            Line::Do("Spawn vehicle 3", Ask::Vehicle(2)),
+-            Line::Do("Spawn vehicle 4", Ask::Vehicle(3)),
+-            Line::Do("Spawn vehicle 5", Ask::Vehicle(4)),
+-            Line::Do("Spawn vehicle 6", Ask::Vehicle(5)),
+-            Line::Do("Spawn vehicle 7", Ask::Vehicle(6)),
+-            Line::Do("Spawn vehicle 8", Ask::Vehicle(7)),
+-            Line::Do("Spawn vehicle 9", Ask::Vehicle(8)),
++            Line::Do("Vehicle 1", Ask::Vehicle(0)),
++            Line::Do("Vehicle 2", Ask::Vehicle(1)),
++            Line::Do("Vehicle 3", Ask::Vehicle(2)),
++            Line::Do("Vehicle 4", Ask::Vehicle(3)),
++            Line::Do("Vehicle 5", Ask::Vehicle(4)),
++            Line::Do("Vehicle 6", Ask::Vehicle(5)),
++            Line::Do("Vehicle 7", Ask::Vehicle(6)),
++            Line::Do("Vehicle 8", Ask::Vehicle(7)),
++            Line::Do("Vehicle 9", Ask::Vehicle(8)),
+         ],
+     ),
+     (
+         "World",
+         &[
+-            Line::Do("Time: one hour on", Ask::HourForward),
+-            Line::Do("Time: one hour back", Ask::HourBack),
+-            Line::Toggle("Stop the clock", CLOCK_PAUSED),
+-            Line::Do("Next weather", Ask::WeatherNext),
+-            Line::Do("Weather back to normal", Ask::WeatherFree),
++            Line::Slider("Hour", Slider::Hour),
++            Line::Do("Sunrise", Ask::SetTime(6, 0)),
++            Line::Do("Noon", Ask::SetTime(12, 0)),
++            Line::Do("Sunset", Ask::SetTime(19, 0)),
++            Line::Do("Midnight", Ask::SetTime(0, 0)),
++            Line::Toggle("Freeze time", Flag::ClockPaused),
++            Line::Slider("Weather", Slider::Weather),
++            Line::Do("Freeze weather", Ask::WeatherFreeze),
++            Line::Do("Normal weather", Ask::WeatherFree),
++        ],
++    ),
++    (
++        "Teleport",
++        &[
++            Line::Do("Save position", Ask::SavePosition),
++            Line::Do("Back to saved position", Ask::TeleportSaved),
++            Line::Do("10 m ahead", Ask::TeleportForward(10)),
++            Line::Do("50 m ahead", Ask::TeleportForward(50)),
+         ],
+     ),
++    (
++        "Info",
++        &[
++            Line::Show("Position", Readout::Position),
++            Line::Show("Time", Readout::Clock),
++            Line::Show("Weather", Readout::Weather),
++            Line::Show("Wanted level", Readout::Wanted),
++            Line::Show("Frame rate", Readout::Fps),
++        ],
++    ),
++    ("Settings", &[Line::Toggle("Frame rate counter", Flag::Fps)]),
+ ];
+ 
+ /// Keys pressed, gathered on a thread of their own every 10 ms (a frame can last longer than a press).
+@@ -181,7 +257,7 @@ fn keys() -> &'static Mutex<Vec<u16>> {
+     static KEYS: OnceLock<Mutex<Vec<u16>>> = OnceLock::new();
+     KEYS.get_or_init(|| {
+         let _ = std::thread::Builder::new().name("leila menu keys".into()).spawn(|| {
+-            const WATCHED: [u16; 5] = [VK_F4, VK_UP, VK_DOWN, VK_RETURN, VK_BACK];
++            const WATCHED: [u16; 7] = [VK_F4, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_BACK];
+             let mut was = [false; WATCHED.len()];
+             loop {
+                 std::thread::sleep(Duration::from_millis(10));
+@@ -245,13 +321,25 @@ impl Buffers {
+     }
+ }
+ 
+-/// What is painted: the page's title, its lines (label, toggle state), the line picked and the footer.
++/// What is shown at a line's right.
++#[derive(Clone, PartialEq)]
++enum Right {
++    Nothing,
++    Page,
++    Toggle(bool),
++    /// A slider's value, with arrows while picked.
++    Value(String),
++    /// A readout of the game.
++    Shown(String),
++}
++
++/// What is painted: the page's title, its lines, the line picked and what the last action said.
+ #[derive(Clone, PartialEq)]
+ struct View {
+     title: &'static str,
+-    lines: Vec<(&'static str, Option<bool>, bool)>,
++    lines: Vec<(&'static str, Right)>,
+     at: usize,
+-    footer: String,
++    footer: Option<String>,
+ }
+ 
+ /// A canvas of RGB in [0, 1], `w` by `h`.
+@@ -437,14 +525,14 @@ fn paint(view: &View, format: DXGI_FORMAT, scale: u32, pitch: usize) -> Option<V
+     let say = |c: &mut Canvas, text: &str, x: i32, y: i32, px: i32, bold: bool, colour: [f32; 3], alpha: f32, right: bool| {
+         pen.write(c, Words { text, x, y, px, bold, colour, alpha, right })
+     };
+-    say(&mut c, "Leila", s(PAD), s(10), s(34), true, white, 1.0, false);
+-    let sub = if view.title == "Leila" { "Mod menu" } else { view.title };
+-    say(&mut c, sub, s(WIDTH - PAD), s(14), s(17), true, white, 0.92, true);
+-    say(&mut c, "F4 close  \u{b7}  Backspace back", s(WIDTH - PAD), s(42), s(13), false, white, 0.78, true);
++    say(&mut c, "Leila", s(PAD), s(13), s(34), true, white, 1.0, false);
++    if view.title != "Leila" {
++        say(&mut c, view.title, s(WIDTH - PAD), s(22), s(19), true, white, 0.95, true);
++    }
+     // Lines.
+     let top = header as i32 + s(10);
+     let first = view.at.saturating_sub(ROWS as usize - 1);
+-    for (n, (label, toggle, page)) in view.lines.iter().enumerate().skip(first).take(ROWS as usize) {
++    for (n, (label, right_side)) in view.lines.iter().enumerate().skip(first).take(ROWS as usize) {
+         let y = top + (n - first) as i32 * s(ROW);
+         let picked = n == view.at;
+         if picked {
+@@ -459,28 +547,41 @@ fn paint(view: &View, format: DXGI_FORMAT, scale: u32, pitch: usize) -> Option<V
+         let colour = if picked { rgb(TEXT) } else { rgb(DIM) };
+         say(&mut c, label, s(PAD + 8), y + s(7), s(18), picked, colour, 1.0, false);
+         let right = s(WIDTH - PAD);
+-        match toggle {
+-            Some(on) => {
++        match right_side {
++            Right::Toggle(on) => {
+                 let (pw, ph) = (s(46) as f32, s(22) as f32);
+                 c.round_rect(right as f32 - pw, (y + s(7)) as f32, pw, ph, ph / 2.0, if *on { rgb(ON) } else { rgb(OFF) }, 1.0);
+                 let tag = if *on { "ON" } else { "OFF" };
+                 let ink = if *on { rgb(BODY_LOW) } else { rgb(DIM) };
+                 say(&mut c, tag, right - s(if *on { 14 } else { 11 }), y + s(10), s(12), true, ink, 1.0, true);
+             }
+-            None if *page => {
++            Right::Page => {
+                 say(&mut c, "\u{203a}", right, y + s(2), s(26), false, colour, 1.0, true);
+             }
+-            None => {}
++            Right::Value(v) => {
++                if picked {
++                    say(&mut c, "\u{203a}", right, y + s(4), s(22), false, rgb(ROSE), 1.0, true);
++                    let width = say(&mut c, v, right - s(16), y + s(8), s(16), true, rgb(TEXT), 1.0, true);
++                    say(&mut c, "\u{2039}", right - s(24) - width, y + s(4), s(22), false, rgb(ROSE), 1.0, true);
++                } else {
++                    say(&mut c, v, right, y + s(8), s(16), false, rgb(DIM), 1.0, true);
++                }
++            }
++            Right::Shown(v) => {
++                say(&mut c, v, right, y + s(8), s(16), true, rgb(TEXT), 1.0, true);
++            }
++            Right::Nothing => {}
+         }
+     }
+-    // Footer: a thin rule and what the last action said.
+-    let foot = top + ROWS as i32 * s(ROW) + s(6);
+-    let span = (w as i32 - 2 * s(PAD)).max(1);
+-    for x in s(PAD)..(w as i32 - s(PAD)) {
+-        c.blend(x, foot, mix(rgb(ROSE), rgb(VIOLET), (x - s(PAD)) as f32 / span as f32), 0.7);
++    // Footer: what the last action said, for a few seconds after it.
++    if let Some(footer) = &view.footer {
++        let foot = top + ROWS as i32 * s(ROW) + s(6);
++        let span = (w as i32 - 2 * s(PAD)).max(1);
++        for x in s(PAD)..(w as i32 - s(PAD)) {
++            c.blend(x, foot, mix(rgb(ROSE), rgb(VIOLET), (x - s(PAD)) as f32 / span as f32), 0.7);
++        }
++        say(&mut c, footer, s(PAD), foot + s(11), s(15), false, rgb(DIM), 1.0, false);
+     }
+-    c.round_rect(s(PAD) as f32, (foot + s(17)) as f32, s(8) as f32, s(8) as f32, s(4) as f32, rgb(ON), 1.0);
+-    say(&mut c, &view.footer, s(PAD + 16), foot + s(11), s(14), false, rgb(DIM), 1.0, false);
+     // In the format's bytes.
+     let mut out = vec![0u8; pitch * h as usize];
+     for y in 0..h {
+@@ -498,42 +599,118 @@ pub(super) struct Leila {
+     page: usize,
+     at: usize,
+     back: Vec<(usize, usize)>,
+-    toggles: [bool; 2],
++    never_wanted: bool,
++    clock_paused: bool,
++    wanted: i32,
++    hour: i32,
++    weather: usize,
++    /// The last action's words and when they changed: shown for a few seconds.
++    said: (String, Option<Instant>),
+     painted: Option<View>,
+     buffers: Option<Buffers>,
+     failed: bool,
+ }
+ 
++/// How long what an action said is shown.
++const SAID_FOR: Duration = Duration::from_secs(4);
++
+ impl Leila {
+     pub(super) fn new() -> Leila {
+         if wanted() {
+             // F4 must be seen while the menu is closed.
+             let _ = keys();
+         }
+-        Leila { page: 0, at: 0, back: Vec::new(), toggles: [false; 2], painted: None, buffers: None, failed: false }
++        Leila {
++            page: 0,
++            at: 0,
++            back: Vec::new(),
++            never_wanted: false,
++            clock_paused: false,
++            wanted: 0,
++            hour: 12,
++            weather: 0,
++            said: (String::new(), None),
++            painted: None,
++            buffers: None,
++            failed: false,
++        }
+     }
+ 
+     fn open() -> bool {
+         crate::LEILA_MENU_OPEN.load(Ordering::Relaxed)
+     }
+ 
+-    fn view(&self) -> View {
++    fn status() -> Status {
++        ACTIONS.get().map(|a| (a.status)()).unwrap_or_default()
++    }
++
++    fn ask(ask: Ask) {
++        if let Some(a) = ACTIONS.get() {
++            (a.ask)(ask);
++        }
++    }
++
++    fn flag(&self, flag: Flag) -> bool {
++        match flag {
++            Flag::NeverWanted => self.never_wanted,
++            Flag::ClockPaused => self.clock_paused,
++            Flag::Fps => super::menu::fps_line_on().load(Ordering::Relaxed),
++        }
++    }
++
++    fn slider(&self, slider: Slider) -> String {
++        match slider {
++            Slider::Wanted => format!("{}", self.wanted),
++            Slider::Hour => format!("{:02}:00", self.hour),
++            Slider::Weather => WEATHERS[self.weather].to_owned(),
++        }
++    }
++
++    fn readout(status: &Status, what: Readout) -> String {
++        let dash = || "\u{2014}".to_owned();
++        match what {
++            Readout::Position => status.position.map_or_else(dash, |p| format!("{:.0}, {:.0}, {:.0}", p[0], p[1], p[2])),
++            Readout::Clock => status.clock.map_or_else(dash, |(h, m)| format!("{h:02}:{m:02}")),
++            Readout::Weather => status.weather.as_ref().map_or_else(dash, |w| {
++                let w = w.to_ascii_lowercase();
++                let mut c = w.chars();
++                c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
++            }),
++            Readout::Wanted => status.wanted.map_or_else(dash, |w| w.to_string()),
++            Readout::Fps => {
++                let fps = f64::from(super::METER_FPS_TENTHS.load(Ordering::Relaxed)) / 10.0;
++                if fps > 0.0 { format!("{fps:.1}") } else { dash() }
++            }
++        }
++    }
++
++    fn view(&mut self) -> View {
+         let (title, lines) = PAGES[self.page];
+-        let footer = match ACTIONS.get() {
+-            None => "Game actions not found in this build".to_owned(),
+-            Some(a) => {
+-                let last = (a.last)();
+-                if last.is_empty() { "Ready".to_owned() } else { let mut ch = last.chars(); ch.next().map(|f| f.to_uppercase().chain(ch).collect()).unwrap_or_default() }
++        // What the last action said, while it is new.
++        if let Some(a) = ACTIONS.get() {
++            let last = (a.last)();
++            if last != self.said.0 {
++                self.said = (last, Some(Instant::now()));
++            }
++        }
++        let footer = match self.said {
++            (ref text, Some(when)) if !text.is_empty() && when.elapsed() < SAID_FOR => {
++                let mut c = text.chars();
++                Some(c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default())
+             }
++            _ => None,
+         };
++        let status = if lines.iter().any(|l| matches!(l, Line::Show(..))) { Self::status() } else { Status::default() };
+         View {
+             title,
+             lines: lines
+                 .iter()
+                 .map(|l| match *l {
+-                    Line::Toggle(label, i) => (label, Some(self.toggles[i]), false),
+-                    Line::Page(label, _) => (label, None, true),
+-                    Line::Do(label, _) => (label, None, false),
++                    Line::Page(label, _) => (label, Right::Page),
++                    Line::Do(label, _) => (label, Right::Nothing),
++                    Line::Toggle(label, f) => (label, Right::Toggle(self.flag(f))),
++                    Line::Slider(label, s) => (label, Right::Value(self.slider(s))),
++                    Line::Show(label, r) => (label, Right::Shown(Self::readout(&status, r))),
+                 })
+                 .collect(),
+             at: self.at,
+@@ -541,6 +718,36 @@ impl Leila {
+         }
+     }
+ 
++    /// Left (-1) or Right (+1) on a slider: its value moved and the game asked at once.
++    fn slide(&mut self, slider: Slider, by: i32) {
++        match slider {
++            Slider::Wanted => {
++                self.wanted = (self.wanted + by).clamp(0, 5);
++                Self::ask(Ask::SetWanted(self.wanted));
++            }
++            Slider::Hour => {
++                self.hour = (self.hour + by).rem_euclid(24);
++                Self::ask(Ask::SetTime(self.hour, 0));
++            }
++            Slider::Weather => {
++                self.weather = (self.weather as i32 + by).rem_euclid(WEATHERS.len() as i32) as usize;
++                Self::ask(Ask::Weather(self.weather));
++            }
++        }
++    }
++
++    /// A page opened: its sliders start where the game is.
++    fn enter(&mut self, page: usize) {
++        let status = Self::status();
++        match page {
++            PLAYER => self.wanted = status.wanted.unwrap_or(self.wanted).clamp(0, 5),
++            WORLD => self.hour = status.clock.map_or(self.hour, |(h, _)| h),
++            _ => {}
++        }
++        self.back.push((self.page, self.at));
++        (self.page, self.at) = (page, 0);
++    }
++
+     /// Keys taken once a frame.
+     pub(super) fn frame(&mut self) {
+         if !wanted() {
+@@ -557,33 +764,38 @@ impl Leila {
+                 continue;
+             }
+             let lines = PAGES[self.page].1;
++            let line = lines[self.at];
+             match vk {
+                 VK_UP => self.at = (self.at + lines.len() - 1) % lines.len(),
+                 VK_DOWN => self.at = (self.at + 1) % lines.len(),
++                VK_LEFT | VK_RIGHT => {
++                    if let Line::Slider(_, s) = line {
++                        self.slide(s, if vk == VK_LEFT { -1 } else { 1 });
++                    }
++                }
+                 VK_BACK => match self.back.pop() {
+                     Some((page, at)) => (self.page, self.at) = (page, at),
+                     None => crate::LEILA_MENU_OPEN.store(false, Ordering::Relaxed),
+                 },
+-                VK_RETURN => match lines[self.at] {
+-                    Line::Page(_, to) => {
+-                        self.back.push((self.page, self.at));
+-                        (self.page, self.at) = (to, 0);
+-                    }
+-                    Line::Do(_, ask) => {
+-                        if let Some(a) = ACTIONS.get() {
+-                            (a.ask)(ask);
++                VK_RETURN => match line {
++                    Line::Page(_, to) => self.enter(to),
++                    Line::Do(_, ask) => Self::ask(ask),
++                    Line::Slider(_, s) => self.slide(s, 0),
++                    Line::Toggle(_, f) => match f {
++                        Flag::NeverWanted => {
++                            self.never_wanted = !self.never_wanted;
++                            Self::ask(Ask::NeverWanted(self.never_wanted));
+                         }
+-                    }
+-                    Line::Toggle(_, i) => {
+-                        self.toggles[i] = !self.toggles[i];
+-                        let ask = match i {
+-                            NEVER_WANTED => Ask::NeverWanted(self.toggles[i]),
+-                            _ => Ask::ClockPaused(self.toggles[i]),
+-                        };
+-                        if let Some(a) = ACTIONS.get() {
+-                            (a.ask)(ask);
++                        Flag::ClockPaused => {
++                            self.clock_paused = !self.clock_paused;
++                            Self::ask(Ask::ClockPaused(self.clock_paused));
+                         }
+-                    }
++                        Flag::Fps => {
++                            let on = super::menu::fps_line_on();
++                            on.store(!on.load(Ordering::Relaxed), Ordering::Relaxed);
++                        }
++                    },
++                    Line::Show(..) => {}
+                 },
+                 _ => {}
+             }
+@@ -666,7 +878,12 @@ mod tests {
+                 }
+             }
+         }
+-        let view = View { title: "Player", lines: vec![("Heal", None, false), ("Never wanted", Some(true), false)], at: 1, footer: "Ready".into() };
++        let view = View {
++            title: "Player",
++            lines: vec![("Heal", Right::Nothing), ("Wanted level", Right::Value("2".into())), ("Never wanted", Right::Toggle(true)), ("Time", Right::Shown("12:00".into()))],
++            at: 1,
++            footer: Some("Wanted level 2".into()),
++        };
+         for format in [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT] {
+             let (w, h) = size(1000);
+             let bytes = pixel(format, TEXT).unwrap().len();
+@@ -682,14 +899,13 @@ mod tests {
+     #[ignore]
+     fn leila_preview() {
+         let Some(path) = std::env::var_os("VICTORY_LEILA_PREVIEW") else { return };
+-        let mut toggles = [true, false];
+-        toggles[1] = false;
+-        let lines: Vec<(&str, Option<bool>, bool)> = PAGES[1].1.iter().map(|l| match *l {
+-            Line::Toggle(label, i) => (label, Some(toggles[i]), false),
+-            Line::Page(label, _) => (label, None, true),
+-            Line::Do(label, _) => (label, None, false),
+-        }).collect();
+-        let view = View { title: PAGES[1].0, lines, at: 1, footer: "Wanted level 0".into() };
++        let lines = vec![
++            ("Heal and armour", Right::Nothing),
++            ("Wanted level", Right::Value("2".into())),
++            ("Clear wanted level", Right::Nothing),
++            ("Never wanted", Right::Toggle(true)),
++        ];
++        let view = View { title: "Player", lines, at: 1, footer: Some("Wanted level 2".into()) };
+         let (w, h) = size(1000);
+         let pitch = (w as usize * 4).next_multiple_of(256);
+         let out = paint(&view, DXGI_FORMAT_B8G8R8A8_UNORM, 1000, pitch).unwrap();
+diff --git a/crates/victory-gpu/src/host/menu.rs b/crates/victory-gpu/src/host/menu.rs
+index b73a10f..e1e8de8 100644
+--- a/crates/victory-gpu/src/host/menu.rs
++++ b/crates/victory-gpu/src/host/menu.rs
+@@ -315,7 +315,7 @@ fn live(item: &Item) -> bool {
+ 
+ /// Whether the frame-rate line is shown at the top while the menu is closed
+ /// (`VICTORY_FPS_LINE=0`: not; the menu changes it).
+-fn fps_line_on() -> &'static AtomicBool {
++pub(super) fn fps_line_on() -> &'static AtomicBool {
+     static ON: OnceLock<AtomicBool> = OnceLock::new();
+     ON.get_or_init(|| AtomicBool::new(std::env::var_os("VICTORY_FPS_LINE").is_none_or(|v| v != "0")))
+ }
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index e9f580f..21b5456 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -120,7 +120,7 @@ mod texback;
+ pub use host::on_failure;
+ /// Leila's mod menu: what the engine lends it.
+ #[cfg(windows)]
+-pub use host::leila::{Actions as LeilaActions, Ask as LeilaAsk, provide as provide_leila_actions};
++pub use host::leila::{Actions as LeilaActions, Ask as LeilaAsk, Status as LeilaStatus, provide as provide_leila_actions};
+ /// Reserves the address space for memory shaders read by address; call it
+ /// first thing, before the process's other allocations can fill [4 GiB, 2^37).
+ #[cfg(windows)]
+diff --git a/crates/victory-hle/src/lib.rs b/crates/victory-hle/src/lib.rs
+index 421fb41..73b8456 100644
+--- a/crates/victory-hle/src/lib.rs
++++ b/crates/victory-hle/src/lib.rs
+@@ -17,7 +17,7 @@ mod image_watch;
+ pub use victory_gpu::frame_phase;
+ /// Leila's mod menu: what the engine lends it.
+ #[cfg(windows)]
+-pub use victory_gpu::{LeilaActions, LeilaAsk, provide_leila_actions};
++pub use victory_gpu::{LeilaActions, LeilaAsk, LeilaStatus, provide_leila_actions};
+ pub use victory_gpu::frames_begun;
+ 
+ pub mod modules;
+diff --git a/crates/victory-loader/src/leila_actions.rs b/crates/victory-loader/src/leila_actions.rs
+index 39d3f59..fcfa6d9 100644
+--- a/crates/victory-loader/src/leila_actions.rs
++++ b/crates/victory-loader/src/leila_actions.rs
+@@ -436,6 +436,45 @@ pub enum Action {
+     /// The next weather type of the title's table, kept until let go.
+     WeatherNext,
+     WeatherFree,
++    /// The wanted level set to this (0 to 5).
++    SetWanted(i32),
++    /// The time of day set to this hour and minute.
++    SetTime(i32, i32),
++    /// The weather type of this name ([`WEATHER_NAMES`]), kept until let go.
++    Weather(usize),
++    /// The weather kept as it is now.
++    WeatherFreeze,
++    /// Where the player stands, kept for [`Action::TeleportSaved`].
++    SavePosition,
++    /// The player put back where [`Action::SavePosition`] was asked (written for some frames).
++    TeleportSaved,
++    /// The player put this many metres ahead.
++    TeleportForward(i32),
++}
++
++/// The weather names the menu offers, as the title's table holds their hashes (GTA's names).
++pub const WEATHER_NAMES: [&str; 9] = ["EXTRASUNNY", "CLEAR", "CLOUDS", "OVERCAST", "FOGGY", "RAIN", "THUNDER", "SMOG", "WINDY"];
++
++/// Jenkins one-at-a-time of the lower-cased name: the title's hash of names.
++pub fn joaat(name: &str) -> u32 {
++    let mut h = 0u32;
++    for c in name.to_ascii_lowercase().bytes() {
++        h = h.wrapping_add(u32::from(c));
++        h = h.wrapping_add(h << 10);
++        h ^= h >> 6;
++    }
++    h = h.wrapping_add(h << 3);
++    h ^= h >> 11;
++    h.wrapping_add(h << 15)
++}
++
++/// What the menu shows of the game, read on the game's thread about twice a second.
++#[derive(Clone, Debug, Default, PartialEq)]
++pub struct Info {
++    pub position: Option<[f32; 3]>,
++    pub clock: Option<(i32, i32)>,
++    pub weather: Option<String>,
++    pub wanted: Option<i32>,
+ }
+ 
+ /// The title's deferred call takes four words: what the function is given, the function, how its
+@@ -464,10 +503,45 @@ static BROKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
+ static NEVER_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+ static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+ static TICKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static INFO: std::sync::Mutex<Option<Info>> = std::sync::Mutex::new(None);
++static SAVED: std::sync::Mutex<Option<[f32; 3]>> = std::sync::Mutex::new(None);
++/// A position written over the player's for this many more frames.
++static WARP: std::sync::Mutex<Option<([f32; 3], u32)>> = std::sync::Mutex::new(None);
++/// Frames a teleport's position is written for.
++const WARP_FRAMES: u32 = 20;
+ 
+ const CHEAT_HEALTH: u32 = 2;
+ const CHEAT_VEHICLES: u32 = 7;
+ 
++/// The models of the game's nine vehicle cheats (7 to 15), as their handlers ask for them.
++const VEHICLE_MODELS: [u64; 9] = [
++    0x1d27_91ce_e56c_976b,
++    0x3b9b_283a_5603_d341,
++    0x4e86_41a5_68ee_2d15,
++    0x71c4_65a1_4056_5342,
++    0xc39f_87f8_ecbd_a3fb,
++    0x1d27_91ce_e56c_976b,
++    0x76e8_a9ba_e0c0_7d92,
++    0x53b4_cee6_bf57_a0ac,
++    0x10d3_23d5_55ac_74db,
++];
++
++/// The game's functions a vehicle cheat uses to have its model loaded, on game_scarlett_master.exe
++/// 1.0.2.1, with their first bytes (checked before use): a model's index by its name's hash, a request
++/// that loads it (a handle), whether that request's model is loaded, and the request let go. A vehicle
++/// cheat asks for its model and lets the request go at once when the model is not loaded yet, so on a
++/// PC, where models stream in slower than on the console, it spawned nothing; the menu holds its own
++/// request until the model is in and runs the cheat then.
++const MODEL_LOOKUP: (usize, [u8; 7]) = (0x00b_f810, [0x56, 0x57, 0x55, 0x53, 0x48, 0x85, 0xc9]);
++const MODEL_REQUEST: (usize, [u8; 9]) = (0x3b2_5440, [0x56, 0x48, 0x83, 0xec, 0x60, 0x89, 0x54, 0x24, 0x48]);
++const MODEL_LOADED: (usize, [u8; 8]) = (0x51e_7ff0, [0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce]);
++const MODEL_RELEASE: (usize, [u8; 8]) = (0x52d_56f0, [0x56, 0x48, 0x83, 0xec, 0x20, 0x0f, 0xb7, 0x01]);
++/// Frames a vehicle's model is waited for (about ten seconds).
++const VEHICLE_WAIT: u32 = 300;
++
++/// A vehicle asked for whose model is loading: the cheat, the request's handle, frames left.
++static LOADING: std::sync::Mutex<Option<(u32, [u8; 16], u32)>> = std::sync::Mutex::new(None);
++
+ /// Bytes of our own process, read through the system, which fails instead of faulting.
+ #[cfg(windows)]
+ fn read(address: usize, out: &mut [u8]) -> bool {
+@@ -517,6 +591,64 @@ impl Game {
+         ((0..24).contains(&h) && (0..60).contains(&m) && (0..60).contains(&s)).then_some((h, m, s))
+     }
+ 
++    /// Three floats at `address`, when they are a place in a world.
++    fn vector(address: usize) -> Option<[f32; 3]> {
++        let v = [0, 1, 2].map(|i| read_u32(address + i * 4).map(f32::from_bits));
++        let v = [v[0]?, v[1]?, v[2]?];
++        v.iter().all(|c| c.is_finite() && c.abs() < 1.0e6).then_some(v)
++    }
++
++    fn position(&self) -> Option<[f32; 3]> {
++        Self::vector(self.ped()? + ENTITY_POSITION_AT)
++    }
++
++    fn forward(&self) -> Option<[f32; 3]> {
++        Self::vector(self.ped()? + ENTITY_FORWARD_AT)
++    }
++
++    /// The hashes of the weather types' names, in the title's order.
++    fn weather_hashes(&self) -> Option<Vec<u32>> {
++        let count = read_u32(self.at(Site::Weather)?)? as usize;
++        let types = read_u64(self.at(Site::WeatherTypes)?)? as usize;
++        if count == 0 || count > 256 || types < 0x10000 {
++            return None;
++        }
++        (0..count).map(|i| read_u32(types + i * WEATHER_TYPE_STRIDE)).collect()
++    }
++
++    /// The weather type of index `index`, forced.
++    ///
++    /// # Safety
++    /// On the title's thread, from the deferred call.
++    unsafe fn force_weather(&self, index: u32) -> Result<String, String> {
++        let force = self.at(Site::WeatherForce).ok_or("not found in this game build")?;
++        // SAFETY: the address of the title's function, found by its pattern.
++        let force: unsafe extern "win64" fn(u32, u32) = unsafe { std::mem::transmute(force) };
++        // SAFETY: the title's own function, with a type index below its count and no flag.
++        unsafe { force(index, 0) };
++        Ok("weather set".into())
++    }
++
++    /// What the menu shows, read now.
++    ///
++    /// # Safety
++    /// On the title's thread, from the deferred call.
++    unsafe fn info(&self) -> Info {
++        let weather = (|| {
++            let hashes = self.weather_hashes()?;
++            let next = read_u32(self.at(Site::WeatherNext)?)? as usize;
++            let h = *hashes.get(next)?;
++            Some(WEATHER_NAMES.iter().find(|n| joaat(n) == h).map_or_else(|| format!("type {}", next + 1), |n| (*n).to_owned()))
++        })();
++        Info {
++            position: self.position(),
++            clock: self.clock().map(|(h, m, _)| (h, m)),
++            weather,
++            // SAFETY: forwarded from this function's contract.
++            wanted: self.ped().and_then(|ped| unsafe { self.wanted_level(ped) }),
++        }
++    }
++
+     /// The number of weather types and the next one.
+     fn weather(&self) -> Option<(u32, u32)> {
+         let count = read_u32(self.at(Site::Weather)?)?;
+@@ -538,6 +670,80 @@ impl Game {
+         read_u32(state + self.sites.get(Site::WantedLevelAt)?).map(|l| l as i32)
+     }
+ 
++    /// A function of the game's at `rva` whose first bytes are `bytes`, or `None` on another build.
++    fn function<const N: usize>(&self, (rva, bytes): (usize, [u8; N])) -> Option<usize> {
++        let mut there = [0u8; N];
++        (rva + N <= self.size && read(self.base + rva, &mut there) && there == bytes).then_some(self.base + rva)
++    }
++
++    /// Asks for vehicle `n`'s model to be loaded and holds the request; the cheat runs once it is in.
++    ///
++    /// # Safety
++    /// On the title's thread, from the deferred call.
++    unsafe fn vehicle(&self, n: u32) -> Result<String, String> {
++        let model = *VEHICLE_MODELS.get(n as usize).ok_or("no such vehicle")?;
++        self.ped().ok_or("no player yet")?;
++        let (Some(lookup), Some(request)) = (self.function(MODEL_LOOKUP), self.function(MODEL_REQUEST)) else {
++            // Another build: the cheat as it is.
++            // SAFETY: forwarded from this function's contract.
++            return unsafe { self.cheat(CHEAT_VEHICLES + n) };
++        };
++        let mut loading = LOADING.lock().unwrap_or_else(|e| e.into_inner());
++        if loading.is_some() {
++            return Err("a vehicle is still loading".into());
++        }
++        let mut index: u32 = 0x3f_ffff;
++        // SAFETY: the game's own lookup of a model's index by its name's hash, as its cheats call it.
++        let lookup: unsafe extern "win64" fn(u64, *mut u32, u32) = unsafe { std::mem::transmute(lookup) };
++        unsafe { lookup(model, &mut index, 0) };
++        if !index & 0x3f_ffff == 0 {
++            return Err("this game build has no such vehicle".into());
++        }
++        let mut handle = [0u8; 16];
++        // SAFETY: the game's own request of a model by its index, into a handle of ours it fills.
++        let request: unsafe extern "win64" fn(*mut u8, u32) -> *mut u8 = unsafe { std::mem::transmute(request) };
++        unsafe { request(handle.as_mut_ptr(), index) };
++        *loading = Some((CHEAT_VEHICLES + n, handle, VEHICLE_WAIT));
++        Ok("vehicle loading".into())
++    }
++
++    /// Once a frame while a vehicle's model loads: the cheat run when it is in, the request let go then
++    /// or when it took too long.
++    ///
++    /// # Safety
++    /// On the title's thread, from the deferred call.
++    unsafe fn vehicle_wait(&self) {
++        let mut loading = LOADING.lock().unwrap_or_else(|e| e.into_inner());
++        let Some((cheat, mut handle, left)) = *loading else { return };
++        let (Some(loaded), Some(release)) = (self.function(MODEL_LOADED), self.function(MODEL_RELEASE)) else {
++            *loading = None;
++            return;
++        };
++        // SAFETY: the game's own functions, on a handle its request filled.
++        let loaded: unsafe extern "win64" fn(*mut u8) -> bool = unsafe { std::mem::transmute(loaded) };
++        let release: unsafe extern "win64" fn(*mut u8) = unsafe { std::mem::transmute(release) };
++        let said = if unsafe { loaded(handle.as_mut_ptr()) } {
++            // SAFETY: forwarded from this function's contract; the model is in, so the cheat spawns.
++            Some(match unsafe { self.cheat(cheat) } {
++                Ok(_) => "vehicle spawned".to_owned(),
++                Err(why) => format!("not done: {why}"),
++            })
++        } else if left <= 1 {
++            Some("not done: the vehicle did not load in time".to_owned())
++        } else {
++            None
++        };
++        match said {
++            Some(said) => {
++                // SAFETY: the request is ours, let go once.
++                unsafe { release(handle.as_mut_ptr()) };
++                *loading = None;
++                *LAST.lock().unwrap_or_else(|e| e.into_inner()) = said;
++            }
++            None => *loading = Some((cheat, handle, left - 1)),
++        }
++    }
++
+     /// # Safety
+     /// On the title's thread, from the deferred call.
+     unsafe fn cheat(&self, number: u32) -> Result<String, String> {
+@@ -594,7 +800,7 @@ impl Game {
+         // SAFETY (each call below): forwarded from this function's contract.
+         match action {
+             Action::Heal => unsafe { self.cheat(CHEAT_HEALTH) },
+-            Action::Vehicle(n) if n < CHEATS - CHEAT_VEHICLES => unsafe { self.cheat(CHEAT_VEHICLES + n) },
++            Action::Vehicle(n) if n < CHEATS - CHEAT_VEHICLES => unsafe { self.vehicle(n) },
+             Action::Vehicle(_) => Err("no such vehicle".into()),
+             Action::ClearWanted => unsafe { self.set_wanted(0) },
+             Action::WantedUp | Action::WantedDown => {
+@@ -626,6 +832,44 @@ impl Game {
+                 unsafe { force(to, 0) };
+                 Ok(format!("weather {} of {count}", to + 1))
+             }
++            Action::SetWanted(level) => unsafe { self.set_wanted(level) },
++            Action::SetTime(hour, minute) => {
++                let set = self.at(Site::ClockSet).ok_or("not found in this game build")?;
++                let (hour, minute) = (hour.rem_euclid(24), minute.clamp(0, 59));
++                // SAFETY: the address of the title's function, found by its pattern.
++                let set: unsafe extern "win64" fn(i32, i32, i32) = unsafe { std::mem::transmute(set) };
++                // SAFETY: the title's own setter of the time of day, three numbers in range.
++                unsafe { set(hour, minute, 0) };
++                Ok(format!("time {hour:02}:{minute:02}"))
++            }
++            Action::Weather(name) => {
++                let wanted = joaat(WEATHER_NAMES.get(name).ok_or("no such weather")?);
++                let hashes = self.weather_hashes().ok_or("the weather does not read yet")?;
++                let index = hashes.iter().position(|h| *h == wanted).ok_or("this game has no such weather")?;
++                unsafe { self.force_weather(index as u32) }.map(|_| format!("weather {}", WEATHER_NAMES[name].to_ascii_lowercase()))
++            }
++            Action::WeatherFreeze => {
++                let (_, next) = self.weather().ok_or("the weather does not read yet")?;
++                unsafe { self.force_weather(next) }.map(|_| "weather kept as it is".into())
++            }
++            Action::SavePosition => {
++                let at = self.position().ok_or("no player yet")?;
++                *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
++                Ok(format!("position saved ({:.0}, {:.0}, {:.0})", at[0], at[1], at[2]))
++            }
++            Action::TeleportSaved => {
++                let to = SAVED.lock().unwrap_or_else(|e| e.into_inner()).ok_or("no position saved yet")?;
++                *WARP.lock().unwrap_or_else(|e| e.into_inner()) = Some((to, WARP_FRAMES));
++                Ok("teleported to the saved position".into())
++            }
++            Action::TeleportForward(metres) => {
++                let (here, fwd) = (self.position().ok_or("no player yet")?, self.forward().ok_or("no player yet")?);
++                let len = (fwd[0] * fwd[0] + fwd[1] * fwd[1]).sqrt().max(1.0e-3);
++                let d = metres as f32;
++                let to = [here[0] + fwd[0] / len * d, here[1] + fwd[1] / len * d, here[2] + 0.5];
++                *WARP.lock().unwrap_or_else(|e| e.into_inner()) = Some((to, WARP_FRAMES));
++                Ok(format!("teleported {metres} m ahead"))
++            }
+             Action::WeatherFree => {
+                 let clear = self.at(Site::WeatherClear).ok_or("not found in this game build")?;
+                 // SAFETY: the address of the title's function, found by its pattern.
+@@ -653,6 +897,27 @@ impl Game {
+             tracing::info!(?action, said, "Leila menu");
+             *LAST.lock().unwrap_or_else(|e| e.into_inner()) = said;
+         }
++        // A vehicle whose model is loading.
++        // SAFETY: forwarded from this function's contract.
++        unsafe { self.vehicle_wait() };
++        // The menu's readout, about twice a second.
++        if FRAMES.load(Relaxed).is_multiple_of(15) {
++            // SAFETY: forwarded from this function's contract.
++            let info = unsafe { self.info() };
++            *INFO.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
++        }
++        // A teleport: the position written for some frames, so the game takes it.
++        let mut warp = WARP.lock().unwrap_or_else(|e| e.into_inner());
++        if let Some((to, left)) = *warp {
++            let written = self.ped().is_some_and(|ped| {
++                let at = ped + ENTITY_POSITION_AT;
++                // SAFETY: the player's ped, a live object of the game's; three floats of its position.
++                unsafe { std::ptr::copy_nonoverlapping(to.as_ptr().cast::<u8>(), at as *mut u8, 12) };
++                true
++            });
++            *warp = if left > 1 && written { Some((to, left - 1)) } else { None };
++        }
++        drop(warp);
+         if NEVER_WANTED.load(Relaxed)
+             && let Some(ped) = self.ped()
+             // SAFETY: forwarded from this function's contract.
+@@ -667,7 +932,11 @@ impl Game {
+ /// Whether the title's thread has something of ours to do this frame.
+ fn work_waits(frame: u64) -> bool {
+     use std::sync::atomic::Ordering::Relaxed;
+-    QUEUE.try_lock().is_ok_and(|q| !q.is_empty()) || (frame.is_multiple_of(30) && NEVER_WANTED.load(Relaxed))
++    QUEUE.try_lock().is_ok_and(|q| !q.is_empty())
++        || frame.is_multiple_of(15)
++        || WARP.try_lock().is_ok_and(|w| w.is_some())
++        || LOADING.try_lock().is_ok_and(|l| l.is_some())
++        || (frame.is_multiple_of(30) && NEVER_WANTED.load(Relaxed))
+ }
+ 
+ /// The title's update step calls this in place of its cheat input function.
+@@ -748,6 +1017,11 @@ pub fn on() -> bool {
+     GAME.get().is_some()
+ }
+ 
++/// What the menu shows of the game, as last read.
++pub fn info() -> Info {
++    INFO.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
++}
++
+ /// What the last action said.
+ pub fn last() -> String {
+     LAST.lock().unwrap_or_else(|e| e.into_inner()).clone()
+@@ -757,6 +1031,13 @@ pub fn last() -> String {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn names_hash_as_the_game_hashes_them() {
++        assert_eq!(joaat("a"), 0xca2e9442);
++        assert_eq!(joaat("RAIN"), 0x54a69840);
++        assert_eq!(joaat("SNOW"), 0xefb6eff6);
++    }
++
+     #[test]
+     fn patterns_read_and_find() {
+         for place in PLACES {

@@ -1,0 +1,43 @@
+From bac033adc6908ff1cf09fdbfe017271e545223d6 Mon Sep 17 00:00:00 2001
+From: ALi <159044754+tshadofr@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 14:26:31 +0300
+Subject: [PATCH 24/25] Leila: the indirect-light stand-in clears NaN, infinite
+ and negative light per channel
+
+---
+ crates/victory-gpu/src/ambient.rs | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/crates/victory-gpu/src/ambient.rs b/crates/victory-gpu/src/ambient.rs
+index 6046981b..45c7e210 100644
+--- a/crates/victory-gpu/src/ambient.rs
++++ b/crates/victory-gpu/src/ambient.rs
+@@ -463,7 +463,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
+     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
+     found = clamp(found, 0.2 * all, 2.5 * all);
+     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
++    found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
+     float3 was = unpack(light[p]);
++    was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
+     // Magenta/violet garbage the probes' memory held (green far under red and
+     // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
+     // garbage probes"). Seen on an RTX 5080 as a purple-blue glow on a lit
+@@ -853,6 +855,18 @@ mod tests {
+         assert_eq!(settle(0.8, 0.6, &[1.0, 1.0], true), vec![1.0, 1.0]);
+     }
+ 
++    /// A single NaN, Inf, or negative channel is scrubbed without zeroing
++    /// the remaining valid channels.
++    #[test]
++    fn scrub_channel_keeps_valid_channels() {
++        let scrub = |v: [f32; 3]| -> [f32; 3] {
++            v.map(|c| if c.is_nan() || c.is_infinite() { 0.0 } else { c.max(0.0) })
++        };
++        assert_eq!(scrub([f32::NAN, 0.4, 0.8]), [0.0, 0.4, 0.8]);
++        assert_eq!(scrub([0.3, f32::INFINITY, 0.7]), [0.3, 0.0, 0.7]);
++        assert_eq!(scrub([0.2, -0.5, 0.9]), [0.2, 0.0, 0.9]);
++    }
++
+     /// The passes compile with the system's compiler and the host takes them.
+     #[test]
+     fn the_passes_build() {

@@ -1,0 +1,1302 @@
+From 0de838335091b789009d08cfb57b26fe2eb16c11 Mon Sep 17 00:00:00 2001
+From: ALi <159044754+tshadofr@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 04:02:07 +0300
+Subject: [PATCH 04/19] Leila: open water without dark patches, the card kept
+ under its memory budget
+
+On 32-lane hosts each lane of the water light's tile lists
+(CS_TransmissionVolumetrics_GenerateTiles) takes its own slot, so the
+second wave no longer overwrites the first's tiles (dark 16x16 patches on
+open water). VICTORY_WATER_TILE_SLOTS=0 gives the program as it was.
+
+A new 64 MB texture block is made only while the card's real use plus the
+block, the buffer-copy reserve and the render targets still to come stay
+under the texture line; otherwise a texture takes a free piece or waits.
+A "texture blocks:" line reports it. VICTORY_POOL_GATE=0 turns it off.
+---
+ apps/victory/src/play.rs                      |   4 +
+ apps/victory/src/translate.rs                 |   6 +-
+ crates/victory-gpu/src/draw.rs                |  26 ++
+ crates/victory-gpu/src/host.rs                |  34 +-
+ crates/victory-gpu/src/memory.rs              |   9 +-
+ crates/victory-gpu/src/pool.rs                | 401 +++++++++++++++++-
+ crates/victory-gpu/src/resource.rs            | 243 +++++++++--
+ crates/victory-gpu/src/shadow.rs              |  22 +-
+ crates/victory-shader/src/emit/mod.rs         |  17 +-
+ .../src/emit/water_tile_slots.rs              | 164 +++++++
+ 10 files changed, 862 insertions(+), 64 deletions(-)
+ create mode 100644 crates/victory-shader/src/emit/water_tile_slots.rs
+
+diff --git a/apps/victory/src/play.rs b/apps/victory/src/play.rs
+index f57d942..b330887 100644
+--- a/apps/victory/src/play.rs
++++ b/apps/victory/src/play.rs
+@@ -106,6 +106,10 @@ const SETTINGS: &[(&str, &str)] = &[
+     ("VICTORY_DYNAMIC_WAIT", "1"),
+     // The water's tiled light runs (it is left out on 32-lane hosts otherwise, make.rs).
+     ("VICTORY_WATER_LIGHT", "1"),
++    // Texture pieces are placed as before (first block that fits), not fullest block first: that
++    // would change how often an empty block is given back to the card, which has not been counted
++    // yet. The gate (no new block past the line) is on either way.
++    ("VICTORY_POOL_FULLEST", "0"),
+     // Light without the title's ray tracing
+     ("VICTORY_AMBIENT", "0.8"),
+     ("VICTORY_AMBIENT_AIR", "1.5"),
+diff --git a/apps/victory/src/translate.rs b/apps/victory/src/translate.rs
+index a86ab3e..781851c 100644
+--- a/apps/victory/src/translate.rs
++++ b/apps/victory/src/translate.rs
+@@ -546,10 +546,14 @@ fn translate(
+         }
+         return;
+     }
+-    let programs = match native_programs(dxil) {
++    let mut programs = match native_programs(dxil) {
+         Ok(p) => p,
+         Err(e) => return t.fail(e.to_string(), example),
+     };
++    // (the form a run translates: `victory_shader::emit::translate` does the same)
++    for program in &mut programs {
++        emit::host_form(&container, program);
++    }
+     // `VICTORY_FAIL_DUMP=<dir>`: the first 3 containers of each failure reason, as the title
+     // has them (`.cdxil`), to work on a translator gap offline
+     let dump = std::env::var_os("VICTORY_FAIL_DUMP");
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 9966234..65fd5dc 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -876,6 +876,11 @@ pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
+ /// Passes that made no texture because the card had no room
+ /// (`crate::resource::room`), for the memory line.
+ pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
++/// Looks of the pass over textures picked by index at a slot whose host
++/// copy found no place in a block while the card had no room for a new one
++/// (`crate::pool::gate`): the slot stayed due. Since the start, and since
++/// the last line of the log.
++pub(crate) static HEAP_TEXTURES_NO_PLACE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+ 
+ /// Frames after a whole upload of a texture picked by index at which its
+ /// memory is looked at again, each counted from the look before.
+@@ -3466,6 +3471,27 @@ impl State {
+                 served = false;
+                 break;
+             }
++            // The card has no room for a new block of textures
++            // (`crate::pool::gate`): the host copy this slot wants is made
++            // first, before anything of the slot changes. If no block there
++            // is has a place for it, it is not made and the slot waits as
++            // one without room does: it shows what it showed, and is looked
++            // at again after 1, 2, 4, ... frames, at most about four
++            // seconds. (A bake cannot wait: its textures get their block.)
++            if room && crate::pool::full() && !baking && sync.is_none() && !required {
++                let wanted = held.as_ref().and_then(crate::descriptor::host::placed_texture).or_else(|| held.clone());
++                if let Some(View::Shader(wanted, _)) = wanted
++                    && crate::resource::title_fills(wanted as This)
++                    && let (None, true) = crate::pool::waiting(|| crate::resource::host_resource(wanted as This))
++                {
++                    for count in &HEAP_TEXTURES_NO_PLACE {
++                        count.fetch_add(1, Ordering::Relaxed);
++                    }
++                    outcome(slot_outcome::HELD);
++                    tells.tell(index, write, Told::Later(frame, most));
++                    continue;
++                }
++            }
+             // A slot that shows the texture by an earlier view of it (one
+             // from another level) goes on doing so until the upload of what
+             // the new one shows has run.
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index a6af7b8..0ea3ad3 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -10291,7 +10291,7 @@ impl Meter {
+                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
+                 );
+                 // What the queue's room test (`crate::resource::room`) weighs.
+-                if let Some([budget, used, blocks, buffers, targets, line]) =
++                if let Some([budget, used, blocks, buffers, targets, line, by_gate, to_come, block_room]) =
+                     crate::resource::room_terms(host().and_then(|h| h.video_memory()))
+                 {
+                     let weighed = used.saturating_sub(blocks) + buffers + targets;
+@@ -10300,7 +10300,37 @@ impl Meter {
+                          card copies of title buffers + {targets} MB kept for render targets = {weighed} MB against a line of \
+                          {line} MB ({:.1} % of a budget of {budget} MB): {}",
+                         line as f64 * 100.0 / budget.max(1) as f64,
+-                        if weighed < line { "room" } else { "no room, new textures wait" }
++                        if by_gate < line {
++                            "room"
++                        } else if weighed < line {
++                            "no room in the texture blocks and none for a new block, new textures wait"
++                        } else {
++                            "no room, new textures wait"
++                        }
++                    );
++                    // The gate on new blocks (`crate::pool::gate`) and how
++                    // full the blocks are.
++                    let [n, free, q0, h0, q1, h1, q2, h2, q3, h3, given] = crate::pool::fill();
++                    let [made, not_made, past] = crate::pool::BLOCKS.each_ref().map(|b| b.load(Ordering::Relaxed));
++                    let no_place = crate::draw::HEAP_TEXTURES_NO_PLACE[0].load(Ordering::Relaxed);
++                    let no_place_now = crate::draw::HEAP_TEXTURES_NO_PLACE[1].swap(0, Ordering::Relaxed);
++                    tracing::info!(
++                        "texture blocks{}: {n} blocks ({} MB), {} MB of them free; by how full: {q0} under a quarter (they hold {} \
++                         MB), {q1} up to a half ({} MB), {q2} up to three quarters ({} MB), {q3} fuller ({} MB); a new block: {used} \
++                         MB in use + 64 MB + {buffers} MB kept for card copies of title buffers + {to_come} MB of render targets \
++                         still to come = {} MB against the line of {line} MB: {}; since the start {made} blocks made, {not_made} \
++                         blocks not made for want of room, {past} made without room for textures that could not wait, {given} \
++                         given back; textures waiting for a place: {no_place_now} looks since the last line, {no_place} since the \
++                         start",
++                        if crate::pool::gate() { "" } else { " (VICTORY_POOL_GATE=0: a block is made whenever none has room)" },
++                        n * 64,
++                        free >> 20,
++                        h0 >> 20,
++                        h1 >> 20,
++                        h2 >> 20,
++                        h3 >> 20,
++                        used + 64 + buffers + to_come,
++                        if block_room != 0 { "one may be made" } else { "none is made, textures take the free pieces" },
+                     );
+                 }
+                 let [looks, mapped, same, staged, all, made, views] =
+diff --git a/crates/victory-gpu/src/memory.rs b/crates/victory-gpu/src/memory.rs
+index 949c02d..6304e13 100644
+--- a/crates/victory-gpu/src/memory.rs
++++ b/crates/victory-gpu/src/memory.rs
+@@ -508,12 +508,15 @@ impl Memory {
+     }
+ 
+     /// Whether the card has room for another arena, by the rule its copy is
+-    /// made by ([`crate::shadow::by_address`]: under 97 hundredths of the
+-    /// budget; past it the arena lies in the PC's memory and every step of
++    /// made by ([`crate::shadow::by_address`], `crate::resource::by_address_room`:
++    /// under 97 hundredths of the budget with the render targets still to
++    /// come; past it the arena lies in the PC's memory and every step of
+     /// every ray crosses the bus). Asked once a frame.
+     fn card_room(&mut self) -> bool {
+         *self.room.get_or_insert_with(|| {
+-            host().and_then(|h| h.video_memory()).is_none_or(|[budget, used, ..]| used + ARENA < budget / 100 * 97)
++            host()
++                .and_then(|h| h.video_memory())
++                .is_none_or(|[budget, used, ..]| crate::resource::by_address_room(budget, used, ARENA))
+         })
+     }
+ 
+diff --git a/crates/victory-gpu/src/pool.rs b/crates/victory-gpu/src/pool.rs
+index f94df04..2e7a352 100644
+--- a/crates/victory-gpu/src/pool.rs
++++ b/crates/victory-gpu/src/pool.rs
+@@ -90,6 +90,155 @@ pub(crate) fn on() -> bool {
+     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_POOL").is_none_or(|v| v != "0"))
+ }
+ 
++/// Whether a new block of textures is made only while the card has room for
++/// it (on by default; `VICTORY_POOL_GATE=0`: whenever no block has room, as
++/// before).
++///
++/// A block is 64 MiB and goes back to the card only when its last texture
++/// does ([`Pool::reclaim`]). The texture queue and the sweep
++/// (`crate::resource::room`, `let_go_idle`) weighed the card's use *less the
++/// free part of the blocks*, so whenever a texture fitted no free piece
++/// (pieces rest for 2.5 s, and a large texture wants one unbroken range) a
++/// new block was made beside them and the card's use went up for good: run
++/// 423 stood 0.8 to 1.0 GB over its budget for seven minutes with 1.5 to
++/// 2.6 GB free inside the blocks, frames of 162 ms where sessions under the
++/// budget had 90. With this a block is made only while the card's whole
++/// use, with that block and with what is still to come of render targets
++/// and buffer copies, stays under the queue's line
++/// (`crate::resource::block_room`). Without that room a texture goes into a
++/// free piece of a block there is, or it waits: the texture pass leaves its
++/// slot due (`draw.rs` `heap_textures`; the slot shows what it showed), and
++/// the queue and the sweep then go by the free part of the blocks
++/// (`crate::resource::weighed`). A texture that cannot wait (a draw reads it
++/// through a table now, or a bake) still gets its block ([`PAST`]). Nothing
++/// is moved, and nothing is given back that was not before.
++pub(crate) fn gate() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_GATE").is_none_or(|v| v != "0"))
++}
++
++/// Whether a piece is cut from the fullest block that has room for it (on
++/// by default; `VICTORY_POOL_FULLEST=0`: from the first, as before).
++///
++/// Once no block can be made ([`gate`]) the blocks there are must do. A
++/// block that holds little gets nothing new while a fuller one has room: it
++/// keeps its long free ranges for the large textures, and it empties as its
++/// textures go, and an empty block goes back to the card by the rule there
++/// was ([`Pool::reclaim`]). From the first block with room, every block got
++/// small textures into its holes and stayed.
++fn fullest() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_FULLEST").is_none_or(|v| v != "0"))
++}
++
++/// What had no place: `known` if a piece of `len` bytes at `align` would
++/// have none where that had none, else this one.
++fn smaller(known: Option<(u64, u64)>, len: u64, align: u64) -> (u64, u64) {
++    match known {
++        Some((l, a)) if l <= len && a <= align => (l, a),
++        _ => (len, align),
++    }
++}
++
++/// Whether a block may be made for a piece that fits none ([`gate`]).
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum Grow {
++    /// The card has room: as before, and blocks ahead too.
++    Yes,
++    /// It has none, and the texture cannot wait: a block for it, none ahead.
++    Must,
++    /// It has none, and the texture can wait ([`waiting`]): no block.
++    No,
++}
++
++/// Since the start: blocks of textures made; times a block was not made for
++/// want of room on the card (a texture then waited); blocks made without
++/// that room for a texture that could not wait.
++pub(crate) static BLOCKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
++const MADE: usize = 0;
++const NOT_MADE: usize = 1;
++const PAST: usize = 2;
++
++/// Whether the card had no room for a new block when last asked
++/// (`crate::resource::block_room`): the free pieces of the blocks are then
++/// all the room there is for textures.
++static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// See [`FULL`].
++pub(crate) fn full() -> bool {
++    gate() && FULL.load(Ordering::Relaxed)
++}
++
++/// `crate::resource::block_room`'s answer, for [`full`].
++pub(crate) fn note_full(full: bool) {
++    FULL.store(full, Ordering::Relaxed);
++}
++
++/// Whether the card has room for a new block of textures
++/// (`crate::resource::block_room`), as it was at most a tenth of a second
++/// ago.
++fn may_grow() -> bool {
++    if !gate() {
++        return true;
++    }
++    // The tenth of a second of the last asking, counted from 1, and its
++    // answer in the lowest bit (as `crate::resource::room_lately`).
++    static LAST: AtomicU64 = AtomicU64::new(0);
++    let tenth = now() / 100 + 1;
++    let last = LAST.load(Ordering::Relaxed);
++    if last >> 1 == tenth {
++        return last & 1 != 0;
++    }
++    let room = crate::resource::block_room(crate::host::host().and_then(|h| h.video_memory()));
++    LAST.store((tenth << 1) | u64::from(room), Ordering::Relaxed);
++    room
++}
++
++thread_local! {
++    /// The texture being made on this thread can wait for a place
++    /// ([`waiting`]), and the last one asked for did ([`waits`]).
++    static CAN_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++    static WAITED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// Runs `make`, which may make a host texture that can wait: if no block
++/// has a place for it and the card has no room for a new block ([`gate`]),
++/// it is not made, and the second value returned says so. Only the pass
++/// over textures picked by index asks this way: it leaves the slot due.
++pub(crate) fn waiting<T>(make: impl FnOnce() -> T) -> (T, bool) {
++    let was = CAN_WAIT.replace(true);
++    WAITED.set(false);
++    let made = make();
++    CAN_WAIT.set(was);
++    (made, WAITED.replace(false))
++}
++
++/// Within [`waiting`]: whether the texture this thread just asked a block
++/// for ([`texture`]) was not made for want of a place. (False outside it.)
++pub(crate) fn waits() -> bool {
++    WAITED.get()
++}
++
++/// For the log: the blocks of textures and the bytes of them free now; by
++/// how full each is, the blocks that hold under a quarter of a block, a
++/// quarter to a half, a half to three quarters, and more, each with the
++/// bytes those blocks hold; and the blocks given back to the card since the
++/// start. (A piece given back counts as held until it has rested.)
++pub(crate) fn fill() -> [u64; 11] {
++    let pool = lock(&TEXTURES);
++    let mut f = [0u64; 11];
++    for block in pool.blocks.iter().flatten() {
++        let holds = BLOCK.saturating_sub(block.room);
++        f[0] += 1;
++        f[1] += block.room;
++        let quarter = (holds * 4 / BLOCK).min(3) as usize;
++        f[2 + 2 * quarter] += 1;
++        f[3 + 2 * quarter] += holds;
++    }
++    f[10] = pool.given;
++    f
++}
++
+ /// How many blocks of textures are made ahead, so that one has been there
+ /// for a while when its first piece is taken (`VICTORY_RIPE_BLOCKS`, 12;
+ /// 0: none, and new blocks are used at once, as before).
+@@ -114,15 +263,26 @@ struct Ripe {
+     started: u64,
+     finished: u64,
+     ahead: usize,
++    /// Whether a block may be made ([`gate`]), and whether the fullest
++    /// block with room is taken first ([`fullest`]).
++    grow: Grow,
++    fullest: bool,
+ }
+ 
+ impl Ripe {
+-    const ALL: Ripe = Ripe { started: 0, finished: 0, ahead: 0 };
++    const ALL: Ripe = Ripe { started: 0, finished: 0, ahead: 0, grow: Grow::Yes, fullest: false };
+ 
+     fn now() -> Ripe {
+         let (started, finished) = crate::host::submissions();
+         // Not more than are kept ([`room`]): they would go and be made again.
+-        Ripe { started, finished, ahead: ahead().min(SPARES.load(Ordering::Relaxed)) }
++        Ripe { started, finished, ahead: ahead().min(SPARES.load(Ordering::Relaxed)), grow: Grow::Yes, fullest: fullest() }
++    }
++
++    /// Whether a piece of `len` bytes is cut from a block at all.
++    fn pooled(self, len: u64) -> bool {
++        // With blocks made ahead, what would be an allocation of its own (and
++        // new when the card first reads it) lies in one of those too.
++        len != 0 && len <= if self.ahead > 0 { BLOCK } else { BLOCK / 2 }
+     }
+ 
+     fn is<B>(self, block: &Block<B>) -> bool {
+@@ -186,6 +346,13 @@ pub(crate) struct Piece {
+ struct Block<B> {
+     memory: B,
+     free: Ranges,
++    /// The bytes of `free`.
++    room: u64,
++    /// The smallest piece (bytes, alignment) its free ranges had no place
++    /// for since one last came free in it (as [`Pool::no_fit`]): a block
++    /// nearly full is asked first ([`fullest`]), and was looked through
++    /// for every piece.
++    no_fit: Option<(u64, u64)>,
+     /// The end of the highest piece ever taken: above it the memory is as
+     /// it was made (zeros).
+     used_to: u64,
+@@ -205,11 +372,18 @@ struct Pool<B> {
+     spare: usize,
+     most: usize,
+     retry_growth_at: u64,
++    /// The smallest piece (bytes, alignment) that fitted no block since a
++    /// piece last came free or a block was made: one as long and as aligned
++    /// fits none either and is not looked for again ([`gate`]: a texture
++    /// that waits asks again and again).
++    no_fit: Option<(u64, u64)>,
++    /// Blocks given back since the start.
++    given: u64,
+ }
+ 
+ impl<B: Clone> Pool<B> {
+     const fn new(most: usize) -> Pool<B> {
+-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
++        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, no_fit: None, given: 0 }
+     }
+ 
+     /// A piece of `len` bytes and the memory it lies in, and whether that
+@@ -228,23 +402,42 @@ impl<B: Clone> Pool<B> {
+         ripe: Ripe,
+         mut make: impl FnMut() -> Option<B>,
+     ) -> Option<(Piece, B, bool)> {
+-        // With blocks made ahead, what would be an allocation of its own (and
+-        // new when the card first reads it) lies in one of those too.
+-        if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
++        if !ripe.pooled(len) {
+             return None;
+         }
+         self.rested(now);
++        // Known to fit no block there is ([`Pool::no_fit`]).
++        let known = self.no_fit.is_some_and(|(l, a)| len >= l && align >= a);
+         let mut found = None;
+-        for (i, block) in self.blocks.iter_mut().enumerate() {
+-            if let Some(block) = block
+-                && ripe.is(block)
+-                && let Some(start) = block.free.take(len, align)
+-            {
+-                found = Some((i, start));
+-                break;
++        if known {
++            // Not looked for.
++        } else if ripe.fullest {
++            // The fullest block with room first ([`fullest`]); of two as
++            // full, the first.
++            let fits = |b: &&Block<B>| ripe.is(b) && b.room >= len && !b.no_fit.is_some_and(|(l, a)| len >= l && align >= a);
++            let mut order: Vec<(u64, usize)> =
++                self.blocks.iter().enumerate().filter_map(|(i, b)| b.as_ref().filter(fits).map(|b| (b.room, i))).collect();
++            order.sort_unstable();
++            for (_, i) in order {
++                let Some(block) = self.blocks[i].as_mut() else { continue };
++                if let Some(start) = block.free.take(len, align) {
++                    found = Some((i, start));
++                    break;
++                }
++                block.no_fit = Some(smaller(block.no_fit, len, align));
++            }
++        } else {
++            for (i, block) in self.blocks.iter_mut().enumerate() {
++                if let Some(block) = block
++                    && ripe.is(block)
++                    && let Some(start) = block.free.take(len, align)
++                {
++                    found = Some((i, start));
++                    break;
++                }
+             }
+         }
+-        if found.is_none() && ripe.ahead > 0 {
++        if found.is_none() && !known && ripe.ahead > 0 {
+             // The one that has been there the longest.
+             let mut unripe: Vec<(u64, usize)> =
+                 self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
+@@ -256,11 +449,24 @@ impl<B: Clone> Pool<B> {
+         let (i, start) = match found {
+             Some(found) => found,
+             None => {
++                if !known {
++                    // (Every block was looked at: all are ripe without
++                    // blocks ahead, and with them the oldest were asked.)
++                    self.no_fit = Some(smaller(self.no_fit, len, align));
++                }
++                // No block without room on the card for a texture that can
++                // wait ([`gate`]).
++                if ripe.grow == Grow::No {
++                    return None;
++                }
+                 let memory = self.grow(now, &mut make)?;
+                 let i = self.add(memory, ripe.started);
+                 (i, self.blocks[i].as_mut()?.free.take(len, align)?)
+             }
+         };
++        if let Some(block) = self.blocks[i].as_mut() {
++            block.room -= len;
++        }
+         if ripe.ahead > 0 {
+             if !ripe.is(self.blocks[i].as_ref()?) {
+                 let n = UNRIPE.fetch_add(1, Ordering::Relaxed) + 1;
+@@ -269,7 +475,9 @@ impl<B: Clone> Pool<B> {
+                 }
+             }
+             let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
++            // (None ahead without room on the card: [`gate`].)
+             if empty < ripe.ahead
++                && ripe.grow == Grow::Yes
+                 && let Some(memory) = self.grow(now, &mut make)
+             {
+                 self.add(memory, ripe.started);
+@@ -300,7 +508,9 @@ impl<B: Clone> Pool<B> {
+                 self.blocks.len() - 1
+             }
+         };
+-        self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms() });
++        self.blocks[i] =
++            Some(Block { memory, free: Ranges::new(BLOCK), room: BLOCK, no_fit: None, used_to: 0, made, since: crate::host::now_ms() });
++        self.no_fit = None;
+         i
+     }
+ 
+@@ -322,8 +532,11 @@ impl<B: Clone> Pool<B> {
+             self.resting.pop_front();
+             if let Some(block) = self.blocks[piece.block].as_mut() {
+                 block.free.give(piece.start, piece.len);
++                block.room += piece.len;
++                block.no_fit = None;
+                 any |= block.free.whole(BLOCK);
+             }
++            self.no_fit = None;
+         }
+         // (Without a piece given back too, once there is less room.)
+         let most = limit.min(self.most);
+@@ -335,6 +548,7 @@ impl<B: Clone> Pool<B> {
+                     spare += 1;
+                     if spare > most {
+                         *block = None;
++                        self.given += 1;
+                     }
+                 }
+             }
+@@ -822,8 +1036,15 @@ pub(crate) unsafe fn texture(
+     } else {
+         0
+     };
+-    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
++    // Whether a block may be made for it if it fits none ([`gate`]).
++    WAITED.set(false);
++    let mut ripe = Ripe::now();
++    ripe.grow = match (may_grow(), CAN_WAIT.get()) {
++        (true, _) => Grow::Yes,
++        (false, false) => Grow::Must,
++        (false, true) => Grow::No,
++    };
++    let taken = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), ripe, || {
+         let desc = D3D12_HEAP_DESC {
+             SizeInBytes: BLOCK,
+             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+@@ -842,8 +1063,29 @@ pub(crate) unsafe fn texture(
+             tracing::warn!(error = %e, "a block of texture memory is not resident");
+             return None;
+         }
++        if heap.is_some() {
++            BLOCKS[MADE].fetch_add(1, Ordering::Relaxed);
++            if ripe.grow == Grow::Must {
++                let n = BLOCKS[PAST].fetch_add(1, Ordering::Relaxed) + 1;
++                if n.is_power_of_two() {
++                    tracing::info!(
++                        "blocks of textures made without room on the card, for textures that could not wait (read through a \
++                         table now, or baked): {n}"
++                    );
++                }
++            }
++        }
+         heap
+-    })?;
++    });
++    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
++    let Some((piece, heap, again)) = taken else {
++        // Not made for want of a place (and not for its size): it waits.
++        if ripe.grow == Grow::No && ripe.pooled(info.SizeInBytes) {
++            BLOCKS[NOT_MADE].fetch_add(1, Ordering::Relaxed);
++            WAITED.set(true);
++        }
++        return None;
++    };
+     let mut made: Option<ID3D12Resource> = None;
+     // SAFETY: the piece is no one else's; the heap lives while a piece of
+     // it is taken.
+@@ -1011,7 +1253,7 @@ mod tests {
+             made.set(made.get() + 1);
+             Some(made.get())
+         };
+-        let at = |started, finished| Ripe { started, finished, ahead: 2 };
++        let at = |started, finished| Ripe { started, finished, ahead: 2, ..Ripe::ALL };
+         let take = |pool: &mut Pool<u64>, ripe| pool.take_ripe(BLOCK / 2, 65536, 0, ripe, make).unwrap().1;
+         // Nothing runs: at once, and two are made ahead, one a time.
+         assert_eq!(take(&mut pool, at(0, 0)), 1);
+@@ -1036,6 +1278,127 @@ mod tests {
+         assert!(pool.take(BLOCK, 65536, 0, make).is_none());
+     }
+ 
++    /// Without room on the card no block is made for a texture that can
++    /// wait: it gets a free piece of a block there is, or none; one that
++    /// cannot wait gets its block, and none is made ahead.
++    #[test]
++    fn no_block_is_made_without_room_for_a_texture_that_can_wait() {
++        let mut pool: Pool<u64> = Pool::new(SPARE_KEPT);
++        let made = std::cell::Cell::new(0);
++        let make = || {
++            made.set(made.get() + 1);
++            Some(made.get())
++        };
++        let ripe = |grow| Ripe { ahead: 2, grow, ..Ripe::ALL };
++        let quarter = BLOCK / 4;
++        // With room: a block for it and one ahead each time, as before.
++        let (first, _, _) = pool.take_ripe(quarter, 65536, 0, ripe(Grow::Yes), make).unwrap();
++        assert_eq!((pool.blocks(), made.get()), (2, 2));
++        // Without: the free pieces of the blocks there are, and no block
++        // ahead (the second block is the only empty one).
++        for _ in 0..7 {
++            assert!(pool.take_ripe(quarter, 65536, 0, ripe(Grow::No), make).is_some());
++        }
++        assert_eq!((pool.blocks(), made.get()), (2, 2));
++        // Nothing fits: it waits, and so does every piece as long, without
++        // a look at the blocks ([`Pool::no_fit`]); a smaller one is looked
++        // for.
++        assert!(pool.take_ripe(quarter, 65536, 0, ripe(Grow::No), make).is_none());
++        assert_eq!(pool.no_fit, Some((quarter, 65536)));
++        assert!(pool.take_ripe(2 * quarter, 65536, 0, ripe(Grow::No), make).is_none());
++        assert!(pool.take_ripe(65536, 65536, 0, ripe(Grow::No), make).is_none());
++        assert_eq!(pool.no_fit, Some((65536, 65536)));
++        assert_eq!((pool.blocks(), made.get()), (2, 2));
++        // One that cannot wait gets a block, and none ahead.
++        assert!(pool.take_ripe(quarter, 65536, 0, ripe(Grow::Must), make).is_some());
++        assert_eq!((pool.blocks(), made.get()), (3, 3));
++        assert_eq!(pool.no_fit, None);
++        // A piece that came free is found again.
++        for _ in 0..3 {
++            assert!(pool.take_ripe(quarter, 65536, 0, ripe(Grow::No), make).is_some());
++        }
++        assert!(pool.take_ripe(quarter, 65536, 0, ripe(Grow::No), make).is_none());
++        pool.give(first, 0);
++        assert!(pool.take_ripe(quarter, 65536, REST - 1, ripe(Grow::No), make).is_none());
++        let (again, _, _) = pool.take_ripe(quarter, 65536, REST, ripe(Grow::No), make).unwrap();
++        assert_eq!((again.block, again.start), (first.block, first.start));
++        assert_eq!((pool.blocks(), made.get()), (3, 3));
++        // Too big for a block is not a wait.
++        assert!(!ripe(Grow::No).pooled(BLOCK + 1));
++        assert!(ripe(Grow::No).pooled(BLOCK));
++        assert!(!Ripe::ALL.pooled(BLOCK));
++    }
++
++    /// A piece is cut from the fullest block that has room for it, so the
++    /// block that holds least empties and goes back; the bytes free in each
++    /// block are kept right.
++    #[test]
++    fn the_fullest_block_with_room_is_taken_first() {
++        let mut pool: Pool<u64> = Pool::new(0);
++        let made = std::cell::Cell::new(0);
++        let make = || {
++            made.set(made.get() + 1);
++            Some(made.get())
++        };
++        let ripe = Ripe { fullest: true, ..Ripe::ALL };
++        let piece = BLOCK / 8;
++        // Three full blocks.
++        let taken: Vec<Piece> = (0..24).map(|_| pool.take_ripe(piece, 65536, 0, ripe, make).unwrap().0).collect();
++        assert_eq!(pool.blocks(), 3);
++        // Block 0 keeps one piece, block 1 six, block 2 three.
++        let mut kept = Vec::new();
++        for (i, p) in taken.into_iter().enumerate() {
++            let keep = match p.block {
++                0 => i % 8 == 0,
++                1 => i % 8 < 6,
++                _ => i % 8 < 3,
++            };
++            if keep {
++                kept.push(p);
++            } else {
++                pool.give(p, 0);
++            }
++        }
++        pool.reclaim(REST, 0, true);
++        let rooms = |pool: &Pool<u64>| pool.blocks.iter().map(|b| b.as_ref().map_or(u64::MAX, |b| b.room / piece)).collect::<Vec<_>>();
++        assert_eq!(rooms(&pool), [7, 2, 5]);
++        // The fullest that has room: block 1 twice, then block 2; block 0,
++        // the first, gets nothing while they have room.
++        let blocks: Vec<usize> = (0..7).map(|_| pool.take_ripe(piece, 65536, REST, ripe, make).unwrap().0.block).collect();
++        assert_eq!(blocks, [1, 1, 2, 2, 2, 2, 2]);
++        assert_eq!(rooms(&pool), [7, 0, 0]);
++        // A piece too long for the fuller ones goes where it fits.
++        assert_eq!(pool.take_ripe(4 * piece, 65536, REST, ripe, make).unwrap().0.block, 0);
++        assert_eq!(made.get(), 3);
++        // A block with the bytes but no unbroken range for a piece is
++        // looked through once for it, until a piece comes free in it.
++        let mut holes: Pool<u64> = Pool::new(0);
++        let four: Vec<Piece> = (0..4).map(|_| holes.take_ripe(BLOCK / 4, 65536, 0, ripe, || Some(9)).unwrap().0).collect();
++        holes.give(four[0], 0);
++        holes.give(four[2], 0);
++        holes.reclaim(REST, 2, true);
++        assert!(holes.take_ripe(BLOCK / 2, 65536, REST, Ripe { grow: Grow::No, ..ripe }, || None).is_none());
++        assert_eq!(holes.blocks[0].as_ref().unwrap().no_fit, Some((BLOCK / 2, 65536)));
++        holes.give(four[1], REST);
++        holes.reclaim(2 * REST, 2, true);
++        assert_eq!(holes.blocks[0].as_ref().unwrap().no_fit, None);
++        assert_eq!(holes.take_ripe(BLOCK / 2, 65536, 2 * REST, Ripe { grow: Grow::No, ..ripe }, || None).unwrap().0.start, 0);
++        // From the first with room (off) the next piece goes to block 0.
++        for p in kept.iter().filter(|p| p.block == 1).take(1) {
++            pool.give(*p, REST);
++        }
++        pool.reclaim(2 * REST, 0, true);
++        assert_eq!(rooms(&pool), [3, 1, 0]);
++        assert_eq!(pool.take(piece, 65536, 2 * REST, make).unwrap().0.block, 0);
++        assert_eq!(pool.take_ripe(piece, 65536, 2 * REST, ripe, make).unwrap().0.block, 1);
++        // A block whose last texture went is given back and counted.
++        let mut other: Pool<u64> = Pool::new(0);
++        let only = other.take_ripe(piece, 65536, 0, ripe, make).unwrap().0;
++        other.give(only, 0);
++        other.reclaim(REST, 0, true);
++        assert_eq!((other.blocks(), other.given), (0, 1));
++    }
++
+     /// A pooled texture's piece comes back when its last reference goes, not
+     /// before; its staging piece begins as zeros.
+     #[test]
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index 597ede5..85619f1 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -1768,7 +1768,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
+             None => host_texture(&r.desc.levels_from(base), r.host.state, clear),
+         };
+         let Some(texture) = texture else {
+-            r.host.refused.store(true, Relaxed);
++            // (Not one that only waits for a place in a block,
++            // `crate::pool::waiting`: it is asked for again.)
++            if !crate::pool::waits() {
++                r.host.refused.store(true, Relaxed);
++            }
+             return None;
+         };
+         let twin = twin_texture(&r.desc, &texture);
+@@ -1885,14 +1889,134 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
+         // (`crate::shadow::card_room_kept`) and for the render targets a
+         // world makes in its first frame ([`targets_room_kept`]) counts as
+         // used.
+-        Some([budget, used, ..]) => {
+-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
+-                < room_line(budget)
+-        }
++        Some([budget, used, ..]) => weighed(budget, used) < room_line(budget),
+         None => filled < WITHOUT_BUDGET,
+     }
+ }
+ 
++/// What [`room`] and the sweep ([`let_go_idle`]) weigh against the line, in
++/// bytes of a budget of `budget` with `used` in use: the card's use less
++/// the free part of the texture blocks (new textures take that first), with
++/// what is kept for buffer copies and render targets.
++///
++/// And while the card has no room for a new block of textures
++/// ([`block_room`], `crate::pool::gate`) not less than [`blocks_full`]: the
++/// free part of the blocks is then all the room there is, whatever the
++/// card's use says. (The use less the free part can lie far under the line
++/// then: the reserve for render targets was given up, or the blocks were
++/// made under a larger budget. The queue would hand out textures that find
++/// no place, and the sweep would let none go.)
++#[cfg(windows)]
++fn weighed(budget: u64, used: u64) -> u64 {
++    let free = crate::pool::texture_room();
++    let by_use = used.saturating_sub(free) + crate::shadow::card_room_kept() + targets_room_kept();
++    if crate::pool::gate() && !block_room(Some([budget, used, 0, 0])) {
++        by_use.max(blocks_full(room_line(budget), free))
++    } else {
++        by_use
++    }
++}
++
++/// What is weighed against `line` while no block of textures can be made,
++/// with `free` bytes free in the blocks there are: under the line while
++/// more than a block's worth is free (the queue has room), and so that the
++/// sweep, which lets idle textures go from 2 % of the budget under the line
++/// until 5 % under it, keeps 2 to 5 % of the budget and a block's worth
++/// free in the blocks.
++#[cfg(any(windows, test))]
++fn blocks_full(line: u64, free: u64) -> u64 {
++    (line + POOL_BLOCK).saturating_sub(free)
++}
++
++/// A block of textures (`crate::pool`).
++#[cfg(any(windows, test))]
++const POOL_BLOCK: u64 = 64 << 20;
++
++/// Whether the card has room for one more block of textures
++/// (`crate::pool::gate`): its whole use (not less the free part of the
++/// blocks: a block made is the card's memory in use whatever lies in it),
++/// with the block, with what is kept for card copies of title buffers not
++/// made yet and with what is still to come of render targets
++/// ([`targets_to_come`]), stays within the queue's line ([`room_line`]).
++/// Always while the textures the title fills hold less than their floor
++/// ([`texture_floor_bytes`]), as [`room`]; and without the system's numbers.
++///
++/// The line and not the budget: the line is the budget less what is left
++/// for what the host makes with no room test, and the queue and the sweep
++/// steer to it. What is to come is counted because a block never comes back
++/// as a whole: made into room that render targets take minutes later, it
++/// puts the card over (run 423: the targets grew from 1,772 to 2,626 MB in
++/// seven minutes, the blocks were made in the first of them).
++#[cfg(windows)]
++pub(crate) fn block_room(memory: Option<[u64; 4]>) -> bool {
++    use std::sync::atomic::Ordering::Relaxed;
++    let Some([budget, used, ..]) = memory else {
++        return true;
++    };
++    let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
++    let room = filled < texture_floor_bytes(Some(budget))
++        || block_fits(used, crate::shadow::card_room_kept() + targets_to_come(), room_line(budget));
++    crate::pool::note_full(!room);
++    room
++}
++
++/// [`block_room`]'s sum: `used` bytes in use and `kept` to come, with one
++/// more block, within `line`.
++#[cfg(any(windows, test))]
++fn block_fits(used: u64, kept: u64, line: u64) -> bool {
++    used + kept + POOL_BLOCK <= line
++}
++
++/// Whether `len` more bytes of title memory by address (an arena of 64
++/// MiB, `crate::memory`) go into the card's own memory: while the card's
++/// use with them, and with what is still to come of render targets
++/// ([`targets_to_come`]), stays under 97 hundredths of `budget`.
++///
++/// The rule was the 97 hundredths alone. With the texture blocks held under
++/// the queue's line (`crate::pool::gate`) the card has room again, and the
++/// arenas would take it up to that mark at once (run 423 made 44 of them,
++/// 2.8 GB, and 14 fitted before the card was full); the render targets then
++/// grow for minutes with no room test (+850 MB in that run) and put the card
++/// over its budget again. An arena is not given back either.
++#[cfg(windows)]
++pub(crate) fn by_address_room(budget: u64, used: u64, len: u64) -> bool {
++    by_address_fits(budget, used, len, targets_to_come())
++}
++
++#[cfg(any(windows, test))]
++fn by_address_fits(budget: u64, used: u64, len: u64, to_come: u64) -> bool {
++    used + len + to_come < budget / 100 * 97
++}
++
++/// The bytes of render targets and other host copies the host itself
++/// writes that are still to come: [`targets_most`] less what such copies
++/// hold now. Not given up when they settle, as [`targets_room_kept`] is: it
++/// is weighed for what never comes back (a block of textures, an arena of
++/// title memory by address).
++#[cfg(windows)]
++pub(crate) fn targets_to_come() -> u64 {
++    targets_most().saturating_sub(targets_now())
++}
++
++/// `VICTORY_CARD_ROOM_FOR_TARGETS_MB` in bytes (3,072 MB; 0: none).
++#[cfg(windows)]
++fn targets_most() -> u64 {
++    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *MOST.get_or_init(|| {
++        std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
++    })
++}
++
++/// Every host texture's bytes less those of the copies the title fills.
++#[cfg(windows)]
++fn targets_now() -> u64 {
++    use std::sync::atomic::Ordering::Relaxed;
++    HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed))
++}
++
+ /// The bytes of the card's memory the texture queue leaves free for
+ /// render targets and other host copies the host itself writes that are
+ /// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (3,072; 0: none, as
+@@ -1923,13 +2047,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
+ #[cfg(windows)]
+ pub(crate) fn targets_room_kept() -> u64 {
+     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+-    let most = *MOST.get_or_init(|| {
+-        std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
+-            .ok()
+-            .and_then(|v| v.trim().parse::<u64>().ok())
+-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
+-    });
++    let most = targets_most();
+     static SETTLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+     let settle = *SETTLE.get_or_init(|| {
+         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS")
+@@ -1937,8 +2055,7 @@ pub(crate) fn targets_room_kept() -> u64 {
+             .and_then(|v| v.trim().parse::<u64>().ok())
+             .unwrap_or(20_000)
+     });
+-    // Every host texture's bytes less those of the copies the title fills.
+-    let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
++    let targets = targets_now();
+     // The targets' bytes at their last change of 64 MiB or more, and when
+     // they last grew by that much.
+     static GREW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+@@ -1980,26 +2097,33 @@ fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
+ 
+ /// What [`room`] weighs now, in MB, for the log: the card's budget, its
+ /// use, the free part of the texture blocks, what is kept for card copies
+-/// of title buffers and for render targets, and the line. `None` without
+-/// the system's numbers, or under `VICTORY_TEXTURE_BUDGET_MB` (which
+-/// weighs the textures' own bytes instead).
++/// of title buffers and for render targets, and the line; then what it
++/// comes to ([`weighed`]: more than those terms' sum while no block of
++/// textures can be made), what is still to come of render targets
++/// ([`targets_to_come`]), and whether the card has room for a new block
++/// ([`block_room`]; 1 or 0). `None` without the system's numbers, or under
++/// `VICTORY_TEXTURE_BUDGET_MB` (which weighs the textures' own bytes
++/// instead).
+ #[cfg(windows)]
+-pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 6]> {
++pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 9]> {
+     if std::env::var_os("VICTORY_TEXTURE_BUDGET_MB").is_some() {
+         return None;
+     }
+     let [budget, used, ..] = memory?;
+-    Some(
+-        [
+-            budget,
+-            used,
+-            crate::pool::texture_room(),
+-            crate::shadow::card_room_kept(),
+-            targets_room_kept(),
+-            room_line(budget),
+-        ]
+-        .map(|bytes| bytes >> 20),
+-    )
++    let mut terms = [
++        budget,
++        used,
++        crate::pool::texture_room(),
++        crate::shadow::card_room_kept(),
++        targets_room_kept(),
++        room_line(budget),
++        weighed(budget, used),
++        targets_to_come(),
++        0,
++    ]
++    .map(|bytes| bytes >> 20);
++    terms[8] = u64::from(block_room(memory));
++    Some(terms)
+ }
+ 
+ /// [`room`] as it was at most a tenth of a second ago, for a question
+@@ -2329,12 +2453,7 @@ pub(crate) fn let_go_idle() {
+     let keep = *KEEP
+         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
+     let (idle_ms, most) = match memory {
+-        Some([budget, used, ..]) if keep => {
+-            let used = used.saturating_sub(crate::pool::texture_room())
+-                + crate::shadow::card_room_kept()
+-                + targets_room_kept();
+-            crate::host::vram_keep_below(budget, used, room_line(budget))
+-        }
++        Some([budget, used, ..]) if keep => crate::host::vram_keep_below(budget, weighed(budget, used), room_line(budget)),
+         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
+     };
+     // For the trail (`crate::host::trail`): how many went, their bytes,
+@@ -3042,6 +3161,12 @@ fn host_texture_as(
+         });
+         return Some(t);
+     }
++    // No block has a place for it and the card has no room for a new one
++    // (`crate::pool::gate`), and it can wait: not made with memory of its
++    // own either, which would be the card's memory all the same.
++    if crate::pool::waits() {
++        return None;
++    }
+     let mut texture: Option<ID3D12Resource> = None;
+     let made = if reserved {
+         // The card's own layout of 64 KiB tiles, which a reserved texture
+@@ -5214,6 +5339,54 @@ float4 lit() : SV_Target { return 1.0; }
+ 
+     /// The room kept for render targets goes once the world's targets are
+     /// made and have stopped growing, and comes back when they grow again.
++    /// A block of textures is made only while the card's whole use, with
++    /// the block and what is still to come, stays within the line; and
++    /// while none can be made the free part of the blocks is what the queue
++    /// and the sweep go by.
++    #[test]
++    fn a_block_of_textures_wants_room_for_itself_and_for_what_is_to_come() {
++        const MB: u64 = 1 << 20;
++        // Run 423, 19:14:53: 8,909 MB in use, a line of 9,286, and the
++        // reserve for targets given up: a block fitted, and 1,681 MB of
++        // them were made in five seconds.
++        assert!(block_fits(8909 * MB, 0, 9286 * MB));
++        // With what was still to come of render targets (3,072 - 1,931).
++        assert!(!block_fits(8909 * MB, 1141 * MB, 9286 * MB));
++        // To the byte.
++        assert!(block_fits(1000 * MB, 100 * MB, 1164 * MB));
++        assert!(!block_fits(1000 * MB, 100 * MB, 1164 * MB - 1));
++        // No block can be made: room while more than a block's worth is
++        // free in the blocks there are, whatever the card's use says.
++        let line = 9520 * MB;
++        assert!(blocks_full(line, 65 * MB) < line);
++        assert!(blocks_full(line, 64 * MB) >= line);
++        assert!(blocks_full(line, 0) >= line);
++        // And the sweep (2 % under the line: none go; from there idle ones
++        // go until 5 % under it) keeps 2 to 5 % of the budget and a block
++        // free in them.
++        let budget = 10288 * MB;
++        let step = budget / 100;
++        let none_go = |free: u64| crate::host::vram_keep_below(budget, blocks_full(line, free), line).1 == u64::MAX;
++        assert!(none_go(64 * MB + 2 * step + MB));
++        assert!(!none_go(64 * MB + 2 * step));
++        assert_eq!(crate::host::vram_keep_below(budget, blocks_full(line, 64 * MB + 2 * step), line).1, 3 * step);
++        assert_eq!(crate::host::vram_keep_below(budget, blocks_full(line, 0), line).1, 64 * MB + 5 * step);
++    }
++
++    /// An arena of title memory by address goes to the card only while the
++    /// render targets still to come have room beside it.
++    #[test]
++    fn title_memory_by_address_leaves_room_for_the_targets_to_come() {
++        const MB: u64 = 1 << 20;
++        let budget = 10290 * MB;
++        // Under 97 hundredths of the budget (9,981 MB) with nothing to come.
++        assert!(by_address_fits(budget, 9900 * MB, 64 * MB, 0));
++        assert!(!by_address_fits(budget, 9920 * MB, 64 * MB, 0));
++        // With 1,141 MB of targets to come (run 423, 19:15:04): up to 8,775 MB.
++        assert!(by_address_fits(budget, 8700 * MB, 64 * MB, 1141 * MB));
++        assert!(!by_address_fits(budget, 8800 * MB, 64 * MB, 1141 * MB));
++    }
++
+     #[test]
+     fn room_for_targets_is_given_up_once_they_settle() {
+         const MIB: u64 = 1 << 20;
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index fb323a5..a315d2d 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -620,7 +620,8 @@ pub(crate) fn window_line() {
+         "windows outside buffers made since the start: {} with a side in the card's memory ({} MB), {} in the PC's memory alone \
+          ({} MB: the card reads those over the bus); of the latter {} ({} MB) because the card had less than {} % of its budget \
+          free (VICTORY_WINDOWS_LATE=1: 3 %), {} ({} MB) for want of room under {} MB (VICTORY_CARD_WINDOWS_MB); alive now on \
+-         the card with the memory by address: {} MB",
++         the card with the memory by address: {} MB; of the memory by address made since the start {} pieces ({} MB) lie in the \
++         card's own memory and {} ({} MB) in the PC's (counted with the card's in the number before)",
+         n(0),
+         n(1) >> 20,
+         n(2),
+@@ -631,7 +632,11 @@ pub(crate) fn window_line() {
+         n(6),
+         n(7) >> 20,
+         window_card_most() >> 20,
+-        WINDOW_CARD_BYTES.load(Ordering::Relaxed) >> 20
++        WINDOW_CARD_BYTES.load(Ordering::Relaxed) >> 20,
++        BY_ADDRESS[0].load(Ordering::Relaxed),
++        BY_ADDRESS[1].load(Ordering::Relaxed) >> 20,
++        BY_ADDRESS[2].load(Ordering::Relaxed),
++        BY_ADDRESS[3].load(Ordering::Relaxed) >> 20
+     );
+ }
+ 
+@@ -5792,13 +5797,19 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
+         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+         mb.unwrap_or(4096) << 20
+     });
+-    let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
++    // (And with room left for the render targets still to come:
++    // `crate::resource::by_address_room`.)
++    let room = host.video_memory().is_none_or(|[budget, used, ..]| crate::resource::by_address_room(budget, used, len));
+     let (staging, data) = host.shared_buffer(len)?;
+     let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
+         host.uav_buffer(len)
+     } else {
+         None
+     };
++    // Counted by where it lies: `WINDOW_CARD_BYTES` below takes both.
++    let place = usize::from(on_card.is_none());
++    BY_ADDRESS[2 * place].fetch_add(1, Ordering::Relaxed);
++    BY_ADDRESS[2 * place + 1].fetch_add(len, Ordering::Relaxed);
+     let buffer = match on_card {
+         Some(buffer) => buffer,
+         None => host.shared_buffer(len)?.0,
+@@ -5826,6 +5837,11 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
+     Some(shadow)
+ }
+ 
++/// Title memory by address made since the start ([`by_address`]): with its
++/// shaders' side in the card's own memory, how many and their bytes; then
++/// in the PC's memory, where every access of a shader crosses the bus.
++static BY_ADDRESS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
++
+ /// Copies of title memory outside buffers, by (start, length).
+ static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
+ 
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index 5f0d025..3c9967b 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -113,6 +113,7 @@ mod waterfall_tests;
+ #[cfg(all(test, windows))]
+ mod wave64_tests;
+ mod wave;
++mod water_tile_slots;
+ 
+ use crate::dxbc::{Container, FourCC};
+ use crate::native::{HwStage, NativeProgram, RootType};
+@@ -494,13 +495,24 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+     }
+ }
+ 
++/// Brings a console program into the form this host translates, where one differs from the
++/// program as the title has it: on a host of 32-lane waves the water light's tile lists take
++/// a slot a lane ([`water_tile_slots`]). [`translate`] does this itself; a caller that parses
++/// the container and calls [`emit`] calls this first. Returns whether the program changed.
++pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
++    lower::host_max_wave() == 32
++        && c.digest == water_tile_slots::CONTAINER
++        && water_tile_slots::on()
++        && water_tile_slots::rewrite(native)
++}
++
+ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
+     let c = Container::parse(container)?;
+     let dxil = c
+         .part(FourCC::DXIL)
+         .or(c.part(FourCC::ACCC))
+         .ok_or(ShaderError::Malformed("no DXIL part"))?;
+-    let native = crate::native_programs(dxil.data)?
++    let mut native = crate::native_programs(dxil.data)?
+         .into_iter()
+         .find(|p| {
+             matches!(
+@@ -512,6 +524,9 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
+             offset: 0,
+             what: "a container without a vertex, pixel, compute or mesh program",
+         })?;
++    // The water light's tile lists on a host of 32-lane waves: a slot a lane
++    // ([`water_tile_slots`]), so no tile is lost between the two host waves of a group.
++    host_form(&c, &mut native);
+     let p = crate::spill::build(&native)?;
+     // Structurisation first: tracing per-lane descriptors needs it (its
+     // failure is reported after the earlier stages').
+diff --git a/crates/victory-shader/src/emit/water_tile_slots.rs b/crates/victory-shader/src/emit/water_tile_slots.rs
+new file mode 100644
+index 0000000..1207372
+--- /dev/null
++++ b/crates/victory-shader/src/emit/water_tile_slots.rs
+@@ -0,0 +1,164 @@
++//! The water light's tile lists on a host of 32-lane waves: one list slot a lane.
++//!
++//! `water_shading:CS_TransmissionVolumetrics_GenerateTiles` (the title, 1.0.2.1) puts every water
++//! tile into one of two lists: tiles without lamps from the front, tiles with lamps from the
++//! back. The console takes the slots for a whole 64-lane wave at once: the wave's first lane
++//! adds the wave's count to the list's counter, and every lane's slot is that lane's rank
++//! among the wave's lanes on top of what the counter held. Run as two host waves, the rank of
++//! a lane of the second half needs the first half's lane mask, exchanged through group memory.
++//! On an RTX 4070 (run 421, frame 2822) the tiles the second half listed overwrote as many
++//! slots of the first half, a few slots in: those tiles got no light that frame and the water
++//! was dark there (blocks of 16 x 16 pixels around boats and piers).
++//!
++//! Here every lane of the list takes its own slot: it adds 1 to the counter and its slot is
++//! what the counter held. Slots are still each given once and the counters end the same; only
++//! the order within a list differs, which nothing reads. No lane mask, no first lane and no
++//! exchange between the halves is left in the two appends.
++//!
++//! The change is made in the console program's own code, before translation: the instructions
++//! kept are the program's (its atomic add, its waits, its load of the list's size), moved to
++//! the front of each append, with the rest of the append made no-operations. Branch targets
++//! and the code after the appends keep their places.
++//!
++//! After xss3009's "Fix transmission tile allocation on wave32 hosts" (Victory-NVIDIA forks,
++//! 69e7e00), written again for this tree. `VICTORY_WATER_TILE_SLOTS=0`: the program as it is.
++
++use crate::native::{HwStage, NativeProgram};
++
++/// The container's digest (bytes 4..20 of the container).
++pub(super) const CONTAINER: [u8; 16] = [
++    0xf5, 0xd1, 0x0c, 0xde, 0x74, 0x33, 0x37, 0x82, 0xf3, 0x0f, 0x9b, 0xb5, 0x56, 0xc0, 0x73, 0xd4,
++];
++/// The program's length and the FNV-1a hash of its bytes.
++const BYTES: usize = 2112;
++const CODE: u64 = 0x377a_8d97_4fb8_631f;
++
++/// `v_mov_b32 v5, 0` (its source becomes the constant 1) and a `s_nop`.
++const MOVE_ZERO: usize = 0x6c4;
++const NOP: usize = 0x6d8;
++
++/// An append: where it is, and the pieces of it that stay, in order.
++struct Append {
++    body: std::ops::Range<usize>,
++    kept: &'static [std::ops::Range<usize>],
++}
++
++/// Tiles without lamps: `buffer_atomic_add v5, .., 0 glc`, `s_waitcnt vmcnt(0)`.
++const FRONT: Append = Append { body: 0x6a8..0x704, kept: &[0x6dc..0x6e4, 0x6f0..0x6f4] };
++/// Tiles with lamps: `buffer_atomic_add v5, .., offset:32 glc`, the load of the list's size,
++/// `s_waitcnt vmcnt(0)`, `s_waitcnt lgkmcnt(0)`. The reversal of the slot that follows stays.
++const BACK: Append = Append {
++    body: 0x70c..0x774,
++    kept: &[0x740..0x748, 0x74c..0x754, 0x75c..0x760, 0x770..0x774],
++};
++
++pub(super) fn on() -> bool {
++    std::env::var_os("VICTORY_WATER_TILE_SLOTS").is_none_or(|v| v != "0")
++}
++
++fn fnv(bytes: &[u8]) -> u64 {
++    bytes
++        .iter()
++        .fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3))
++}
++
++/// Whether `native` is the program this change knows byte for byte.
++fn known(native: &NativeProgram) -> bool {
++    native.stage == HwStage::Cs && native.wave64 && native.code.len() == BYTES && fnv(&native.code) == CODE
++}
++
++/// Rewrites the two appends of the known program; any other program is left as it is.
++/// Returns whether it changed the program.
++pub(super) fn rewrite(native: &mut NativeProgram) -> bool {
++    if !known(native) {
++        return false;
++    }
++    let before = native.code.clone();
++    let mut one: [u8; 4] = before[MOVE_ZERO..MOVE_ZERO + 4].try_into().expect("four bytes");
++    // The source operand's nine bits: 0x80 is the constant 0, 0x81 the constant 1.
++    one[0] |= 1;
++    let nop: [u8; 4] = before[NOP..NOP + 4].try_into().expect("four bytes");
++    for append in [FRONT, BACK] {
++        let mut new = one.to_vec();
++        for piece in append.kept {
++            new.extend_from_slice(&before[piece.clone()]);
++        }
++        let body = &mut native.code[append.body];
++        debug_assert!(new.len() <= body.len() && body.len() % 4 == 0);
++        body[..new.len()].copy_from_slice(&new);
++        for word in body[new.len()..].chunks_exact_mut(4) {
++            word.copy_from_slice(&nop);
++        }
++    }
++    true
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// A program of the known length with the two instructions the rewrite copies and marks
++    /// in the pieces it keeps, so the result can be read back piece by piece.
++    fn stand_in() -> Vec<u8> {
++        let mut code = vec![0xaa; BYTES];
++        code[MOVE_ZERO..MOVE_ZERO + 4].copy_from_slice(&0x7e0a_0280u32.to_le_bytes());
++        code[NOP..NOP + 4].copy_from_slice(&0xbf80_0000u32.to_le_bytes());
++        for (n, piece) in FRONT.kept.iter().chain(BACK.kept).enumerate() {
++            code[piece.clone()].fill(n as u8 + 1);
++        }
++        code
++    }
++
++    #[test]
++    fn another_program_is_left_as_it_is() {
++        let code = stand_in();
++        let mut native = NativeProgram {
++            stage: HwStage::Cs,
++            wave64: true,
++            vgprs: 32,
++            layout: Vec::new(),
++            used: Vec::new(),
++            io: crate::native::StageIo::Cs(crate::native::ComputeIo { rsrc2: 0, threads: [8, 8, 1] }),
++            code: code.clone(),
++        };
++        assert!(!rewrite(&mut native));
++        assert_eq!(native.code, code);
++    }
++
++    #[test]
++    fn an_append_becomes_one_add_a_lane_and_keeps_its_length() {
++        let before = stand_in();
++        let mut code = before.clone();
++        let one = 0x7e0a_0281u32.to_le_bytes();
++        let nop = 0xbf80_0000u32.to_le_bytes();
++        // (the rewrite's body, without the identity test)
++        for append in [FRONT, BACK] {
++            let mut new = one.to_vec();
++            for piece in append.kept {
++                new.extend_from_slice(&before[piece.clone()]);
++            }
++            let body = &mut code[append.body];
++            body[..new.len()].copy_from_slice(&new);
++            for word in body[new.len()..].chunks_exact_mut(4) {
++                word.copy_from_slice(&nop);
++            }
++        }
++        assert_eq!(code.len(), before.len());
++        // Front: the move of 1, the add (8 bytes of mark 1), the wait (4 bytes of mark 2).
++        assert_eq!(&code[0x6a8..0x6ac], &one);
++        assert_eq!(&code[0x6ac..0x6b4], &[1; 8]);
++        assert_eq!(&code[0x6b4..0x6b8], &[2; 4]);
++        assert!(code[0x6b8..0x704].chunks_exact(4).all(|w| w == nop));
++        // Back: the move, the add (mark 3), the size (mark 4), the two waits (marks 5, 6).
++        assert_eq!(&code[0x70c..0x710], &one);
++        assert_eq!(&code[0x710..0x718], &[3; 8]);
++        assert_eq!(&code[0x718..0x720], &[4; 8]);
++        assert_eq!(&code[0x720..0x724], &[5; 4]);
++        assert_eq!(&code[0x724..0x728], &[6; 4]);
++        assert!(code[0x728..0x774].chunks_exact(4).all(|w| w == nop));
++        // Nothing outside the two appends moved.
++        assert_eq!(&code[..0x6a8], &before[..0x6a8]);
++        assert_eq!(&code[0x704..0x70c], &before[0x704..0x70c]);
++        assert_eq!(&code[0x774..], &before[0x774..]);
++    }
++}

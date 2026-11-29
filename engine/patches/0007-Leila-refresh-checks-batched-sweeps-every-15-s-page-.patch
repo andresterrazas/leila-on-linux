@@ -1,0 +1,651 @@
+From a9bc643a904e74f52595e7ea50e5198561bc73ca Mon Sep 17 00:00:00 2001
+From: ALi <159044754+tshadofr@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 04:47:05 +0300
+Subject: [PATCH 07/19] Leila: refresh checks batched, sweeps every 15 s,
+ page-file growth as commit left, frame-time spread
+
+None of these touches the translator, so cached translations stay valid.
+
+- No-op buffer refresh checks batched, less lock contention. Run 3 here:
+  28.0 ms a frame of the submitting thread's 94.7 went on refreshes, 6,654
+  of 7,608 of them known to copy nothing.
+- Sweeps behind flights every 15 s while memory is not pressed, instead of
+  every 1.5 s (each settles everything in the air: 36-82 ms frames on an
+  RTX 5070 Ti, p99 60 -> 39 ms); pressed from the texture room line.
+- What the page files can still grow by counts as commit left
+  (VICTORY_COMMIT_GROWTH=0: as before).
+- A line of the frame times' spread (median, p95, p99, longest, frames
+  over 50/100 ms) beside the frame-rate line.
+
+Tests: victory-gpu watch 48, shadow 37, residency 4 passed.
+---
+ crates/victory-gpu/Cargo.toml       |   2 +-
+ crates/victory-gpu/src/host.rs      |  91 ++++++++++++++--
+ crates/victory-gpu/src/residency.rs | 162 +++++++++++++++++++++++++++-
+ crates/victory-gpu/src/shadow.rs    |  96 ++++++++++++++++-
+ crates/victory-gpu/src/watch.rs     |  52 ++++++---
+ 5 files changed, 371 insertions(+), 32 deletions(-)
+
+diff --git a/crates/victory-gpu/Cargo.toml b/crates/victory-gpu/Cargo.toml
+index 2b4c5b0..1ffff95 100644
+--- a/crates/victory-gpu/Cargo.toml
++++ b/crates/victory-gpu/Cargo.toml
+@@ -30,7 +30,7 @@ diagnostics = []
+ workspace = true
+ 
+ [target.'cfg(windows)'.dependencies]
+-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_WinTrust", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
++windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_WinTrust", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+ windows = { workspace = true, features = [
+     "Win32_Graphics_Direct3D",
+     "Win32_Graphics_Direct3D_Fxc",
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 0ea3ad3..59b3693 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -6433,7 +6433,7 @@ impl Host {
+             }
+             sweep();
+             SWEPT.store(now_ms(), Ordering::Relaxed);
+-        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
++        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + self.sweep_every_ms() {
+             // With the present sent ahead nothing else brings a moment
+             // with nothing in the air: one is made for the sweep.
+             self.settle(&mut submitted, WHY_SYNC);
+@@ -9352,7 +9352,8 @@ impl Batch {
+         let many = spans.len() > FEW;
+         if !many {
+             let all = spans.len();
+-            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
++            let journal = crate::watch::read_journal();
++            spans.retain(|(shadow, from, to)| !shadow.nothing_new_with(&journal, *from, *to - *from));
+             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+         }
+         let ahead = spans.len() > 1;
+@@ -9495,7 +9496,10 @@ impl Batch {
+         if light && self.refreshes.len() <= FEW {
+             let started = std::time::Instant::now();
+             let all = self.refreshes.len();
+-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
++            {
++                let journal = crate::watch::read_journal();
++                self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_with(&journal, *from, *to - *from));
++            }
+             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
+         }
+@@ -9521,15 +9525,43 @@ impl Batch {
+             let before = PREPARING[0].load(Ordering::Relaxed);
+             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
+             if light {
+-                // A number to a free thread, not a job to each copy.
++                // Claim chunks of copies per atomic increment, hold one shared
++                // journal read guard across each chunk's `nothing_new` checks,
++                // drop the guard before any `update` (which may write the
++                // journal), and flush the skipped count once per chunk.
++                const CHUNK: usize = 32;
+                 let refreshes = std::mem::take(&mut self.refreshes);
+-                crate::shadow::wide_each(refreshes.len(), move |i| {
+-                    let (shadow, from, to) = &refreshes[i];
+-                    if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
+-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
++                let check_noop = refreshes.len() > FEW;
++                crate::shadow::wide_chunks(refreshes.len(), CHUNK, move |range| {
++                    if !check_noop {
++                        for i in range {
++                            let (shadow, from, to) = &refreshes[i];
++                            Self::update(shadow, *from, *to);
++                        }
+                         return;
+                     }
+-                    Self::update(shadow, *from, *to);
++                    let mut dirty = [0usize; CHUNK];
++                    let mut dirty_n = 0usize;
++                    let mut skipped = 0u64;
++                    {
++                        let journal = crate::watch::read_journal();
++                        for i in range {
++                            let (shadow, from, to) = &refreshes[i];
++                            if shadow.nothing_new_with(&journal, *from, *to - *from) {
++                                skipped += 1;
++                            } else {
++                                dirty[dirty_n] = i;
++                                dirty_n += 1;
++                            }
++                        }
++                    }
++                    if skipped > 0 {
++                        FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
++                    }
++                    for &i in &dirty[..dirty_n] {
++                        let (shadow, from, to) = &refreshes[i];
++                        Self::update(shadow, *from, *to);
++                    }
+                 });
+             } else {
+                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
+@@ -11173,6 +11205,47 @@ impl Host {
+     /// bytes: the budget and the use of the card's own memory, then of the
+     /// PC's memory shared with the card (where the system moves what does
+     /// not fit on the card).
++    /// How long between sweeps made behind flights ([`late_free_present`]).
++    /// Each settles everything in the air first, and that frame took 36 to
++    /// 82 ms instead of ~31 on an RTX 5070 Ti: at every 1.5 s, the 0.7
++    /// frames a second over 50 ms that made the prison stutter; without
++    /// sweeps, none. So while memory is not pressed they come every
++    /// `VICTORY_SWEEP_EVERY_MS` (15,000 by default; 1,500 as before), and
++    /// every 1.5 s while it is: the PC's memory under the residency
++    /// thresholds ([`crate::residency::pressured`]) or the card's use (less
++    /// the texture pool's free part) at the line textures are made up to
++    /// ([`crate::resource::room_line`]): textures are held back for room
++    /// then, and the sweep is what lets idle ones go (at 97% of the budget
++    /// instead, ~150,000 slots were held back a 5 s line for a minute of the
++    /// cutscene). Looked at twice a second.
++    fn sweep_every_ms(&self) -> u64 {
++        const PRESSED_MS: u64 = 1500;
++        static EVERY: OnceLock<u64> = OnceLock::new();
++        let every = *EVERY.get_or_init(|| {
++            std::env::var("VICTORY_SWEEP_EVERY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(15_000)
++        });
++        if every <= PRESSED_MS {
++            return every;
++        }
++        static LOOKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++        static PRESSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
++        let now = now_ms();
++        if now >= LOOKED.load(Ordering::Relaxed) + 500 {
++            LOOKED.store(now, Ordering::Relaxed);
++            crate::residency::refresh();
++            // The card past the line textures are made up to: textures are
++            // held back for room, and it is the sweep that lets idle ones go.
++            let card = self
++                .video_memory()
++                .is_none_or(|[budget, used, ..]| used.saturating_sub(crate::pool::texture_room()) >= crate::resource::room_line(budget));
++            let pressed = crate::residency::pressured() || card;
++            if PRESSED.swap(pressed, Ordering::Relaxed) != pressed {
++                tracing::info!(pressed, every_ms = if pressed { PRESSED_MS } else { every }, "sweeps behind flights");
++            }
++        }
++        if PRESSED.load(Ordering::Relaxed) { PRESSED_MS } else { every }
++    }
++
+     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
+         let adapter = self.adapter.as_ref()?;
+         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+diff --git a/crates/victory-gpu/src/residency.rs b/crates/victory-gpu/src/residency.rs
+index 0e701e5..b0492f3 100644
+--- a/crates/victory-gpu/src/residency.rs
++++ b/crates/victory-gpu/src/residency.rs
+@@ -15,6 +15,153 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
+     (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status)
+ }
+ 
++/// What is left to commit, as the layer's decisions count it: what is left
++/// under the system's commit limit now, plus what its pagefiles may still
++/// grow by ([`commit_growth`]).
++fn available_commit(status: &MEMORYSTATUSEX) -> u64 {
++    status.ullAvailPageFile.saturating_add(commit_growth(status))
++}
++
++/// How much more the system's commit limit can grow: Windows grows a
++/// system-managed pagefile (the default) when commit reaches the limit, up to
++/// three times the RAM (at least 4 GB) and an eighth of its volume, and a
++/// custom one up to its maximum. Counting only the limit of the moment, the
++/// layer declared "host memory pressure" with 0.9 GB left to commit while 23
++/// GB of RAM was free (RTX 5070 Ti PC, 61.6 GB RAM, a 7.9 GB system-managed
++/// pagefile that Windows grew to 13 GB in the same run), and then held
++/// texture uploads to 16 MB a frame (textures late) and swept
++/// every 1.5 s (stutter). What a pagefile can still grow by is also held to
++/// the free space of its volume, less 8 GB. Read from `HKLM\SYSTEM\
++/// CurrentControlSet\Control\Session Manager\Memory Management\PagingFiles`;
++/// the free space is looked at again every 5 s.
++/// `VICTORY_COMMIT_GROWTH=0`: the limit of the moment alone, as before.
++fn commit_growth(status: &MEMORYSTATUSEX) -> u64 {
++    static OFF: OnceLock<bool> = OnceLock::new();
++    if *OFF.get_or_init(|| std::env::var_os("VICTORY_COMMIT_GROWTH").is_some_and(|v| v == "0")) {
++        return 0;
++    }
++    static FILES: OnceLock<Vec<Pagefile>> = OnceLock::new();
++    let files = FILES.get_or_init(|| {
++        let files = pagefiles();
++        let said: Vec<String> = files
++            .iter()
++            .map(|f| match f.max_mb {
++                Some(mb) => format!("{} up to {mb} MB", f.root),
++                None => format!("{} system-managed", f.root),
++            })
++            .collect();
++        tracing::info!(
++            pagefiles = ?said,
++            commit_limit_mib = status.ullTotalPageFile >> 20,
++            "pagefiles: commit can grow beyond the limit of the moment (VICTORY_COMMIT_GROWTH=0: not counted)"
++        );
++        files
++    });
++    if files.is_empty() {
++        return 0;
++    }
++    static NEXT: AtomicU64 = AtomicU64::new(0);
++    static GROWTH: AtomicU64 = AtomicU64::new(0);
++    let now = crate::host::coarse_ms();
++    let next = NEXT.load(Ordering::Relaxed);
++    if now >= next && NEXT.compare_exchange(next, now.saturating_add(5000), Ordering::Relaxed, Ordering::Relaxed).is_ok() {
++        // The pagefiles' size now: the commit limit less the RAM (near enough).
++        let size_now = status.ullTotalPageFile.saturating_sub(status.ullTotalPhys);
++        let mut most = 0u64;
++        let mut room = 0u64;
++        let mut roots: Vec<&str> = Vec::new();
++        for file in files {
++            let Some((total, free)) = volume_space(&file.root) else { continue };
++            most += match file.max_mb {
++                Some(mb) => mb * MIB,
++                None => (3 * status.ullTotalPhys).max(4 * GIB).min(total / 8),
++            };
++            if !roots.contains(&file.root.as_str()) {
++                roots.push(&file.root);
++                room += free.saturating_sub(8 * GIB);
++            }
++        }
++        GROWTH.store(most.saturating_sub(size_now).min(room), Ordering::Relaxed);
++    }
++    GROWTH.load(Ordering::Relaxed)
++}
++
++/// A pagefile of the system's: its volume (`C:\`) and its largest size in MB
++/// (`None`: system-managed).
++struct Pagefile {
++    root: String,
++    max_mb: Option<u64>,
++}
++
++/// The system's pagefiles, from the registry (empty if it cannot be read).
++fn pagefiles() -> Vec<Pagefile> {
++    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ, RegGetValueW};
++    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
++    let key = wide(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management");
++    let value = wide("PagingFiles");
++    let mut bytes = 0u32;
++    // SAFETY: a size query, then the read into a buffer of that size.
++    let sized = unsafe {
++        RegGetValueW(
++            HKEY_LOCAL_MACHINE,
++            key.as_ptr(),
++            value.as_ptr(),
++            RRF_RT_REG_MULTI_SZ,
++            std::ptr::null_mut(),
++            std::ptr::null_mut(),
++            &mut bytes,
++        )
++    };
++    if sized != 0 || bytes == 0 {
++        return Vec::new();
++    }
++    let mut buffer = vec![0u16; (bytes as usize).div_ceil(2)];
++    // SAFETY: as above; the buffer holds `bytes` bytes.
++    let read = unsafe {
++        RegGetValueW(
++            HKEY_LOCAL_MACHINE,
++            key.as_ptr(),
++            value.as_ptr(),
++            RRF_RT_REG_MULTI_SZ,
++            std::ptr::null_mut(),
++            buffer.as_mut_ptr().cast(),
++            &mut bytes,
++        )
++    };
++    if read != 0 {
++        return Vec::new();
++    }
++    let system_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
++    let len = (bytes as usize / 2).min(buffer.len());
++    String::from_utf16_lossy(&buffer[..len]).split('\0').filter_map(|entry| parse_pagefile(entry, &system_drive)).collect()
++}
++
++/// One `PagingFiles` entry: `<path> [<initial MB> <max MB>]`. No sizes, or a
++/// maximum of 0: system-managed; `?:\pagefile.sys`: managed automatically,
++/// on the system drive.
++fn parse_pagefile(entry: &str, system_drive: &str) -> Option<Pagefile> {
++    let mut parts = entry.split_whitespace();
++    let path = parts.next()?;
++    let drive = path.get(..2).filter(|d| d.ends_with(':'))?;
++    let drive = if drive.starts_with('?') { system_drive.get(..2)? } else { drive };
++    let sizes: Vec<u64> = parts.filter_map(|p| p.parse().ok()).collect();
++    let max_mb = match sizes.as_slice() {
++        [_, max] if *max > 0 => Some(*max),
++        _ => None,
++    };
++    Some(Pagefile { root: format!(r"{}\", drive.to_ascii_uppercase()), max_mb })
++}
++
++/// A volume's size and its free space, in bytes.
++fn volume_space(root: &str) -> Option<(u64, u64)> {
++    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
++    let wide: Vec<u16> = root.encode_utf16().chain([0]).collect();
++    let (mut free, mut total, mut total_free) = (0u64, 0u64, 0u64);
++    // SAFETY: a path and three out-values of ours.
++    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, &mut total_free) } != 0;
++    ok.then_some((total, free))
++}
++
+ // The texture sweep may run for seconds inside a single submitted frame.
+ static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
+ static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+@@ -50,7 +197,7 @@ fn sample_commit(now: u64) -> u64 {
+             .is_ok()
+         && let Some(status) = memory_status()
+     {
+-        AVAILABLE_COMMIT.store(status.ullAvailPageFile, Ordering::Relaxed);
++        AVAILABLE_COMMIT.store(available_commit(&status), Ordering::Relaxed);
+     }
+     AVAILABLE_COMMIT.load(Ordering::Relaxed)
+ }
+@@ -106,7 +253,7 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+ /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
+ pub(crate) fn refresh() {
+     let Some(status) = memory_status() else { return };
+-    let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
++    let (physical, commit) = (status.ullAvailPhys, available_commit(&status));
+     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
+     let was = pressured();
+     let pressure = next_pressure(was, physical, commit);
+@@ -162,6 +309,17 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn pagefile_entries_say_their_volume_and_largest_size() {
++        let f = parse_pagefile(r"?:\pagefile.sys", "C:").unwrap();
++        assert_eq!((f.root.as_str(), f.max_mb), (r"C:\", None));
++        let f = parse_pagefile(r"d:\pagefile.sys 0 0", "C:").unwrap();
++        assert_eq!((f.root.as_str(), f.max_mb), (r"D:\", None));
++        let f = parse_pagefile(r"C:\pagefile.sys 16384 49152", "C:").unwrap();
++        assert_eq!((f.root.as_str(), f.max_mb), (r"C:\", Some(49152)));
++        assert!(parse_pagefile("", "C:").is_none());
++    }
++
+     #[test]
+     fn bake_and_lookahead_leave_room_for_live_game_allocations() {
+         for (commit, bake, lookahead, growth) in [
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index a315d2d..91d8bba 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -16,7 +16,7 @@
+ //! indexed heaps keep what their first use copied.
+ 
+ use std::collections::BTreeMap;
+-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+ use std::sync::{Arc, Mutex, RwLock};
+ 
+ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+@@ -51,11 +51,17 @@ pub(crate) struct Shadow {
+     /// a range holds in part cannot say so in `copied`. Locked inside
+     /// `copied`'s lock.
+     ranged: Mutex<[(usize, usize, u64); 2]>,
++    /// Fast-path flag: `true` once `ranged` holds any non-zero range, avoiding
++    /// the `ranged` mutex lock on buffers that never recorded a partial-page range.
++    ranged_any: AtomicBool,
+     /// Whether the memory is write-watched: unknown, yes, no.
+     watched: AtomicU8,
+     /// Ranges shaders of a submission not yet copied back may be writing:
+     /// title memory there is older than the copy.
+     pending: Mutex<Vec<(usize, usize)>>,
++    /// Fast-path flag: `true` while `pending` is non-empty, avoiding the
++    /// `pending` mutex lock on read-only buffers during refreshes.
++    pending_any: AtomicBool,
+     /// With [`relay`]: how many submissions not yet copied back declared
+     /// each range of `pending` ([`Flights`]). Locked inside `pending`'s
+     /// lock.
+@@ -1893,6 +1899,35 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static)
+     wide(jobs);
+ }
+ 
++/// Calls `work` with disjoint contiguous chunks of `0..n` of size up to
++/// `chunk`, claimed per worker with a single atomic increment: reduces
++/// cache-line contention on `next` and allows per-chunk amortization of
++/// shared read locks and counters.
++pub(crate) fn wide_chunks(n: usize, chunk: usize, work: impl Fn(std::ops::Range<usize>) + Send + Sync + 'static) {
++    if n == 0 {
++        return;
++    }
++    let chunk = chunk.max(1);
++    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
++    let work = Arc::new(work);
++    let threads = (wide_threads() + 1).min(n.div_ceil(chunk));
++    let jobs = (0..threads)
++        .map(|_| {
++            let (next, work) = (next.clone(), work.clone());
++            Box::new(move || {
++                loop {
++                    let start = next.fetch_add(chunk, Ordering::Relaxed);
++                    if start >= n {
++                        break;
++                    }
++                    work(start..(start + chunk).min(n));
++                }
++            }) as Job
++        })
++        .collect();
++    wide(jobs);
++}
++
+ /// About this many bytes to a piece of work for [`wide`].
+ const WIDE_JOB: usize = 1 << 20;
+ 
+@@ -3502,8 +3537,10 @@ impl Shadow {
+             len,
+             copied: Mutex::new(vec![0; pages as usize]),
+             ranged: Mutex::default(),
++            ranged_any: AtomicBool::new(false),
+             watched: AtomicU8::new(0),
+             pending: Mutex::default(),
++            pending_any: AtomicBool::new(false),
+             flights: Mutex::default(),
+             before: Mutex::default(),
+             merging: RwLock::default(),
+@@ -3616,6 +3653,7 @@ impl Shadow {
+         // lists).
+         if self.card.is_some() {
+             pending.push(range);
++            self.pending_any.store(true, Ordering::Release);
+             return;
+         }
+         // The parts no declared range holds yet: their bytes are taken now,
+@@ -3640,6 +3678,7 @@ impl Shadow {
+             parts = rest;
+         }
+         pending.push(range);
++        self.pending_any.store(true, Ordering::Release);
+         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
+         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
+         let total = self.len as usize;
+@@ -3929,6 +3968,7 @@ impl Shadow {
+         } else {
+             pending.retain(|r| !ranges.contains(r));
+         }
++        self.pending_any.store(!pending.is_empty(), Ordering::Release);
+         if !pending.is_empty() || self.card.is_some() {
+             return;
+         }
+@@ -3986,12 +4026,15 @@ impl Shadow {
+     /// Whether shaders of a submission not yet copied back may be writing
+     /// the copy.
+     pub(crate) fn writes_pending(&self) -> bool {
+-        !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
++        self.pending_any.load(Ordering::Acquire)
+     }
+ 
+     /// Whether one of those submissions may be writing in title memory
+     /// `[from, to)`.
+     pub(crate) fn writes_pending_in(&self, from: usize, to: usize) -> bool {
++        if !self.pending_any.load(Ordering::Acquire) {
++            return false;
++        }
+         self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+     }
+ 
+@@ -4281,6 +4324,13 @@ impl Shadow {
+     /// nothing, and knows it without asking anything
+     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
+     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
++        let journal = crate::watch::read_journal();
++        self.nothing_new_with(&journal, address, len)
++    }
++
++    /// As [`Shadow::nothing_new`], reusing a caller-held [`crate::watch::JournalRead`]
++    /// to avoid per-buffer `RwLock::read` traffic across large refresh batches.
++    pub(crate) fn nothing_new_with(&self, journal: &crate::watch::JournalRead, address: usize, len: usize) -> bool {
+         if self.place.is_some() {
+             return true;
+         }
+@@ -4293,11 +4343,13 @@ impl Shadow {
+             return false;
+         }
+         // Around ranges shaders are writing the refresh asks gap by gap.
+-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
++        if self.pending_any.load(Ordering::Acquire)
++            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
++        {
+             return false;
+         }
+         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
++        let same = journal.nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
+         #[cfg(feature = "diagnostics")]
+         if same {
+             use crate::copystat::{C, add};
+@@ -4310,6 +4362,9 @@ impl Shadow {
+     /// The latest asking after which a range that holds `[from, to)` was
+     /// taken whole (0: none is known). The caller holds `copied`'s lock.
+     fn ranged(&self, from: usize, to: usize) -> u64 {
++        if !self.ranged_any.load(Ordering::Acquire) {
++            return 0;
++        }
+         let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
+         ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+     }
+@@ -4464,6 +4519,7 @@ impl Shadow {
+             if to - from >= ranged[1].1 - ranged[1].0 {
+                 ranged[1] = (from, to, now);
+             }
++            self.ranged_any.store(true, Ordering::Release);
+         }
+         bytes
+     }
+@@ -5259,6 +5315,7 @@ mod land_tests {
+             return; // no host GPU
+         };
+         shadow.pending.lock().unwrap().push((title, title + LEN));
++        shadow.pending_any.store(true, Ordering::Release);
+         // SAFETY: committed, aligned; touched as atomics or by the landing's
+         // stores of whole dwords.
+         let dword = |i: usize| unsafe { &*((title + i * 4) as *const AtomicU32) };
+@@ -5312,6 +5369,37 @@ mod land_tests {
+             assert!((1..LEN / 4).step_by(4 * 331).all(|i| dword(i).load(Ordering::Relaxed) == last));
+         });
+     }
++
++    #[test]
++    fn wide_chunks_visits_every_index_once() {
++        for &(n, chunk) in &[(0usize, 32usize), (1, 32), (5, 32), (32, 32), (64, 32), (1000, 32), (257, 17)] {
++            let hits: std::sync::Arc<Vec<std::sync::atomic::AtomicUsize>> =
++                std::sync::Arc::new((0..n).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect());
++            let hits_work = hits.clone();
++            super::wide_chunks(n, chunk, move |range| {
++                let (lo, hi) = (range.start, range.end);
++                assert!(lo < hi, "empty chunk ({lo}..{hi}) for n={n}");
++                assert!(hi <= n, "out of bounds ({lo}..{hi}) for n={n}");
++                assert!(hi - lo <= chunk, "oversized chunk ({lo}..{hi}) > {chunk}");
++                for slot in &hits_work[lo..hi] {
++                    slot.fetch_add(1, Ordering::Relaxed);
++                }
++            });
++            for (i, slot) in hits.iter().enumerate() {
++                assert_eq!(slot.load(Ordering::Relaxed), 1, "index {i} for n={n}, chunk={chunk}");
++            }
++        }
++    }
++
++    #[test]
++    fn journal_read_matches_watch_nothing_new() {
++        let journal = crate::watch::read_journal();
++        let copied = [u64::MAX];
++        assert_eq!(
++            journal.nothing_new(0x1000, 0x2000, 0x1000, &copied, u64::MAX),
++            crate::watch::nothing_new(0x1000, 0x2000, 0x1000, &copied, u64::MAX),
++        );
++    }
+ }
+ 
+ struct Entry {
+diff --git a/crates/victory-gpu/src/watch.rs b/crates/victory-gpu/src/watch.rs
+index 1e63f34..f958cc4 100644
+--- a/crates/victory-gpu/src/watch.rs
++++ b/crates/victory-gpu/src/watch.rs
+@@ -750,29 +750,49 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
+     Some(answer)
+ }
+ 
++/// Shared read handle to the write-watch [`Journal`], allowing callers to
++/// amortize the `RwLock::read` acquire/release across a batch of
++/// [`JournalRead::nothing_new`] checks. Must be dropped before calling
++/// [`writes`] or any other function that acquires the journal for writing.
++pub(crate) struct JournalRead(std::sync::RwLockReadGuard<'static, Journal>);
++
++/// Acquires a shared read handle to the write-watch journal for batched
++/// [`JournalRead::nothing_new`] checks.
++pub(crate) fn read_journal() -> JournalRead {
++    JournalRead(journal())
++}
++
++impl JournalRead {
++    /// As [`nothing_new`], reusing this shared journal guard.
++    pub(crate) fn nothing_new(&self, start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
++        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
++        // The bits first, then the journal, as in `writes`.
++        let known = published(start, end);
++        #[cfg(feature = "diagnostics")]
++        if known {
++            crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
++        }
++        let j = &self.0;
++        if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
++            return false;
++        }
++        let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
++            return false;
++        };
++        (ranged != 0 || taken.iter().all(|&at| at != 0))
++            && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
++    }
++}
++
+ /// Whether nothing of `[start, end)` was written that a copy with the notes
+ /// `copied` (the asking after which each page from page `base` on was taken)
+ /// and `ranged` (the asking after which a range that holds this one was
+ /// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
+ /// asked: the submission's asking covers the range, or its blocks are known
+ /// by their bits. `false` if something would have to be asked.
++#[cfg(test)]
+ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+-    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+-    // The bits first, then the journal, as in `writes`.
+-    let known = published(start, end);
+-    #[cfg(feature = "diagnostics")]
+-    if known {
+-        crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+-    }
+-    let j = journal();
+-    if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+-        return false;
+-    }
+-    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+-        return false;
+-    };
+-    (ranged != 0 || taken.iter().all(|&at| at != 0))
+-        && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
++    read_journal().nothing_new(start, end, base, copied, ranged)
+ }
+ 
+ impl Tracked {
