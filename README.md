@@ -75,7 +75,13 @@ Measured in game with the engine's own frame counter:
 
 ## Building
 
+Only needed if you build Leila yourself. Players just download `leila.exe`.
+
 You need Windows, Git, [Rust](https://rustup.rs), [Node.js](https://nodejs.org) 20.19 or newer, and the Visual Studio Build Tools with "Desktop development with C++".
+
+- **Rust** builds the engine and the launcher.
+- **Visual Studio Build Tools** give Rust the Windows linker it needs.
+- **Node.js** only builds the launcher's interface. The launcher is a [Tauri](https://tauri.app) app: its window is a small web page that Windows shows with WebView2, which comes with Windows 10 and 11. Node turns that page into plain HTML and JavaScript, which is packed into `leila.exe`. Node is not part of the exe.
 
 ```powershell
 git clone https://github.com/tshadofr/Leila
