@@ -11,11 +11,11 @@
 
 <p align="center">
   <a href="https://github.com/tshadofr/Leila/releases/latest"><img src="https://img.shields.io/badge/Download-leila.exe-111111?style=for-the-badge&logo=windows&logoColor=white" alt="Download leila.exe"></a>
-  <a href="https://discord.com/invite/ChNUW3GF7M"><img src="https://img.shields.io/badge/Discord-Join%20the%20Leila%20server-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the Leila Discord"></a>
+  <a href="https://discord.gg/5TTPDJ26z"><img src="https://img.shields.io/badge/Discord-Join%20the%20Leila%20server-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the Leila Discord"></a>
 </p>
 
 <p align="center">
-  <b>Discord: <a href="https://discord.com/invite/ChNUW3GF7M">discord.com/invite/ChNUW3GF7M</a></b>
+  <b>Discord: <a href="https://discord.gg/5TTPDJ26z">discord.gg/5TTPDJ26z</a></b>
 </p>
 
 ## How to use
@@ -146,7 +146,7 @@ If the hash is not the one in the release notes, do not run the file. Leila is o
 
 ## Community and bugs
 
-- Discord: **https://discord.com/invite/ChNUW3GF7M**
+- Discord: **https://discord.gg/5TTPDJ26z**
 - Bugs: open an issue on this repository's [Issues](https://github.com/tshadofr/Leila/issues) page with what happened, your PC (CPU, GPU, RAM, Windows version), your Leila version and the newest log from the `logs` folder in the install folder (Settings, Engine, Open logs).
 
 ## License
