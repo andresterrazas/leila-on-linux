@@ -179,7 +179,7 @@ pub fn measured(dirs: &[PathBuf]) -> Option<Measured> {
     logs.iter().take(12).find_map(|(_, p)| measure_file(p))
 }
 
-fn rtx_series(gpu: &Gpu) -> Option<u32> {
+pub fn rtx_series(gpu: &Gpu) -> Option<u32> {
     if gpu.vendor != "NVIDIA" {
         return None;
     }
@@ -212,8 +212,8 @@ pub fn estimate(specs: &Specs, measured: Option<Measured>) -> Estimate {
     }
     notes.push("Your CPU limits the frame rate more than graphics settings do.".into());
     notes.push("The game runs at 30 fps at most.".into());
-    if series.is_some_and(|s| s < 4) {
-        notes.push("DLSS frame generation needs an RTX 40 or 50. FSR 3 works with DLSS on.".into());
+    if matches!(series, Some(2 | 3)) {
+        notes.push("DLSS frame generation on RTX 20 and 30 uses MFG Unlocker, a community mod (experimental).".into());
     }
 
     let references = REFERENCES.iter().map(|(pc, fps)| Reference { pc: (*pc).into(), fps: (*fps).into() }).collect();

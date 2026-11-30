@@ -98,6 +98,7 @@ export function Settings({
   const gpu = report?.specs.gpu;
   const rtx = Boolean(gpu && gpu.vendor === "NVIDIA" && gpu.name.toUpperCase().includes("RTX"));
   const rtx40 = Boolean(gpu && /RTX\s*(40|50)\d\d/i.test(gpu.name));
+  const rtx2030 = Boolean(gpu && /RTX\s*(20|30)\d\d/i.test(gpu.name));
   const rtx50 = Boolean(gpu && /RTX\s*50\d\d/i.test(gpu.name));
   const set = (patch: Partial<Options>) => onChange({ ...o, ...patch });
   const setG = (patch: Partial<Graphics>) => onChange({ ...o, preset: "custom", graphics: { ...g, ...patch } });
@@ -243,14 +244,21 @@ export function Settings({
                     )}
                   </Card>
                   <Card title="Frames">
-                    <Row title="Frame generation" hint="DLSS needs an RTX 40 or 50. FSR 3 needs DLSS on.">
+                    <Row
+                      title="Frame generation"
+                      hint={
+                        rtx2030
+                          ? "DLSS on RTX 20 and 30 uses MFG Unlocker, a community mod fetched when you pick it (experimental). FSR 3 needs DLSS on."
+                          : "DLSS needs an RTX 40 or 50. FSR 3 needs DLSS on."
+                      }
+                    >
                       <Choice
                         value={o.frameGen}
                         disabled={!rtx || o.dlss === "off"}
                         onChange={(v) => set({ frameGen: v })}
                         options={[
                           { value: "off", label: "Off" },
-                          { value: "dlss", label: "DLSS", disabled: !rtx40 },
+                          { value: "dlss", label: "DLSS", disabled: !(rtx40 || rtx2030) },
                           { value: "fsr", label: "FSR 3" },
                         ]}
                       />

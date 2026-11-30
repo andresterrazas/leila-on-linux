@@ -109,6 +109,18 @@ pub fn wants_dlss(cfg: &Config, specs: &system::Specs) -> bool {
     cfg.options.dlss != "off" && specs.gpu.as_ref().is_some_and(|g| g.vendor == "NVIDIA")
 }
 
+fn rtx_series(specs: &system::Specs) -> Option<u32> {
+    specs.gpu.as_ref().and_then(system::rtx_series)
+}
+
+pub fn wants_mfg_unlocker(cfg: &Config, specs: &system::Specs) -> bool {
+    wants_dlss(cfg, specs) && cfg.options.frame_gen == "dlss" && matches!(rtx_series(specs), Some(2 | 3))
+}
+
+pub fn mfg_unlocker_dir(cfg: &Config) -> std::path::PathBuf {
+    cfg.home_dir().join("mfg-unlocker")
+}
+
 pub fn environment(cfg: &Config, specs: &system::Specs) -> Vec<(String, String)> {
     let o = &cfg.options;
     let mut env: Vec<(String, String)> = BASE.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
@@ -159,9 +171,15 @@ pub fn environment(cfg: &Config, specs: &system::Specs) -> Vec<(String, String)>
         set("VICTORY_DLSS_MODE", o.dlss.clone());
         set("VICTORY_STREAMLINE_DIR", sl.to_string_lossy().into_owned());
     }
+    let mfg = if dlss && wants_mfg_unlocker(cfg, specs) { download::mfg_unlocker_ready(&mfg_unlocker_dir(cfg)) } else { None };
+    if let Some(dll) = &mfg {
+        set("VICTORY_MFG_UNLOCKER", "1".into());
+        set("VICTORY_MFG_UNLOCKER_DLL", dll.to_string_lossy().into_owned());
+    }
+    let dlss_framegen = rtx_series(specs).is_some_and(|s| s >= 4) || mfg.is_some();
     let times = o.frame_gen_x.clamp(2, 4).to_string();
     match o.frame_gen.as_str() {
-        "dlss" if dlss => {
+        "dlss" if dlss && dlss_framegen => {
             set("VICTORY_FRAMEGEN", "1".into());
             set("VICTORY_FRAMEGEN_X", times);
             set("VICTORY_TEXTURE_ROOM_PERCENT", "80".into());
@@ -342,6 +360,18 @@ fn steps(app: &AppHandle, shared: &Shared) -> Result<(), String> {
             emit_progress(app, "download", "DLSS files could not be downloaded", e, 0, 0);
         }
     }
+    if wants_mfg_unlocker(&cfg, &specs) && download::streamline_ready(&sl) {
+        let dir = mfg_unlocker_dir(&cfg);
+        if download::mfg_unlocker_ready(&dir).is_none() {
+            emit_progress(app, "download", "Downloading MFG Unlocker", "Connecting".into(), 0, 0);
+            let mut report = |got: u64, total: u64| {
+                emit_progress(app, "download", "Downloading MFG Unlocker", format!("{} of {}", mb(got), mb(total)), got, total);
+            };
+            if let Err(e) = download::mfg_unlocker(&dir, &mut report) {
+                emit_progress(app, "download", "MFG Unlocker could not be downloaded: no DLSS frame generation this time", e, 0, 0);
+            }
+        }
+    }
 
     // Windows 10's own Direct3D 12 refuses the translated shaders (shader model 6.6, descriptor heaps
     // indexed directly): every pipeline fails and the game closes within seconds. The engine fetches
@@ -391,5 +421,44 @@ pub fn stop(shared: &Shared) {
             .args(["/T", "/F", "/PID", &child.id().to_string()])
             .creation_flags(CREATE_NO_WINDOW)
             .status();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn specs(card: &str) -> system::Specs {
+        system::Specs {
+            cpu: "test".into(),
+            threads: 8,
+            ram_mb: 16_000,
+            gpu: Some(system::Gpu { name: card.into(), vram_mb: 8_000, vendor: "NVIDIA".into() }),
+            os: "Windows 11".into(),
+            os_build: 26_200,
+        }
+    }
+
+    #[test]
+    fn mfg_unlocker_is_wanted_for_dlss_frame_generation_on_rtx_20_and_30_only() {
+        let mut cfg = Config::default();
+        cfg.options.frame_gen = "dlss".into();
+        assert!(wants_mfg_unlocker(&cfg, &specs("NVIDIA GeForce RTX 2060 SUPER")));
+        assert!(wants_mfg_unlocker(&cfg, &specs("NVIDIA GeForce RTX 3080")));
+        assert!(!wants_mfg_unlocker(&cfg, &specs("NVIDIA GeForce RTX 4070")));
+        cfg.options.frame_gen = "fsr".into();
+        assert!(!wants_mfg_unlocker(&cfg, &specs("NVIDIA GeForce RTX 3080")));
+        cfg.options.frame_gen = "dlss".into();
+        cfg.options.dlss = "off".into();
+        assert!(!wants_mfg_unlocker(&cfg, &specs("NVIDIA GeForce RTX 3080")));
+    }
+
+    #[test]
+    fn without_the_mod_an_rtx_30_gets_no_dlss_frame_generation() {
+        let mut cfg = Config::default();
+        cfg.install_dir = std::env::temp_dir().join(format!("leila-test-{}", std::process::id()));
+        cfg.options.frame_gen = "dlss".into();
+        let env = environment(&cfg, &specs("NVIDIA GeForce RTX 3080"));
+        assert!(!env.iter().any(|(k, _)| k == "VICTORY_MFG_UNLOCKER" || k == "VICTORY_FRAMEGEN"));
     }
 }

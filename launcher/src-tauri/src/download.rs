@@ -1,8 +1,13 @@
+use crate::update::sha256;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use ureq::ResponseExt;
 
 pub const STREAMLINE_TAG: &str = "v2.14.16";
+pub const MFG_UNLOCKER_VERSION: &str = "v1.7.2";
+pub const MFG_UNLOCKER_DLL: &str = "MFGUnlocker.dll";
+const MFG_UNLOCKER_ZIP_SHA256: &str = "e002d624e3e7ba5cedab7211043c096fe8f555c30ff43500235a0686c7893f22";
+const MFG_UNLOCKER_DLL_SHA256: &str = "a9b1c01727fa72763bef8f604e44ec165ce1c98272de00719572b766a11cf28f";
 pub const STREAMLINE_FILES: [&str; 8] = [
     "sl.interposer.dll",
     "sl.common.dll",
@@ -153,6 +158,44 @@ pub fn streamline(into: &Path, report: &mut dyn FnMut(u64, u64)) -> Result<(), S
 
 pub fn streamline_ready(dir: &Path) -> bool {
     STREAMLINE_FILES.iter().all(|f| dir.join(f).is_file())
+}
+
+pub fn mfg_unlocker_ready(dir: &Path) -> Option<PathBuf> {
+    let dll = dir.join(MFG_UNLOCKER_DLL);
+    sha256(&dll).ok().filter(|h| h == MFG_UNLOCKER_DLL_SHA256).map(|_| dll)
+}
+
+pub fn mfg_unlocker(dir: &Path, report: &mut dyn FnMut(u64, u64)) -> Result<PathBuf, String> {
+    if let Some(dll) = mfg_unlocker_ready(dir) {
+        return Ok(dll);
+    }
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let zip_path = dir.join(format!("MFGUnlocker-{MFG_UNLOCKER_VERSION}.zip"));
+    let url = format!("https://github.com/dashdogy/MFG-Unlocker/releases/download/{MFG_UNLOCKER_VERSION}/MFGUnlocker-{MFG_UNLOCKER_VERSION}.zip");
+    file(&url, &zip_path, report)?;
+    let checked = (|| {
+        if sha256(&zip_path)? != MFG_UNLOCKER_ZIP_SHA256 {
+            return Err("MFG Unlocker's download is not the release's own file".to_string());
+        }
+        let archive = std::fs::File::open(&zip_path).map_err(|e| e.to_string())?;
+        let mut archive = zip::ZipArchive::new(archive).map_err(|e| e.to_string())?;
+        let mut entry = archive.by_name(MFG_UNLOCKER_DLL).map_err(|e| format!("{MFG_UNLOCKER_DLL} is not in the release: {e}"))?;
+        let part = dir.join(format!("{MFG_UNLOCKER_DLL}.part"));
+        let mut out = std::fs::File::create(&part).map_err(|e| e.to_string())?;
+        std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+        out.flush().map_err(|e| e.to_string())?;
+        drop(out);
+        if sha256(&part)? != MFG_UNLOCKER_DLL_SHA256 {
+            let _ = std::fs::remove_file(&part);
+            return Err(format!("{MFG_UNLOCKER_DLL} is not the release's own file"));
+        }
+        let dll = dir.join(MFG_UNLOCKER_DLL);
+        let _ = std::fs::remove_file(&dll);
+        std::fs::rename(&part, &dll).map_err(|e| e.to_string())?;
+        Ok(dll)
+    })();
+    let _ = std::fs::remove_file(&zip_path);
+    checked
 }
 
 pub fn file(url: &str, to: &Path, report: &mut dyn FnMut(u64, u64)) -> Result<(), String> {

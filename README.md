@@ -40,6 +40,7 @@ Leila does not include the game or any of its files. You need your own copy.
 - Shaders are translated before the first start, with progress shown, and again only when an update changes the shader translator. Pipelines your runs used while loading are built ahead too; the rest are built the first time the game meets them.
 - Graphics settings are written into the game's `settings.xml` before every start (the game writes its defaults back when it closes).
 - NVIDIA DLSS files are downloaded from NVIDIA's own Streamline release when they are needed.
+- DLSS frame generation on RTX 20 and 30 cards through [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker), a community mod, fetched from its release only when you pick DLSS frame generation and checked against fixed SHA-256 hashes (experimental, not supported by NVIDIA).
 - On Windows 10, Microsoft's Direct3D 12 runtime (Agility SDK) is fetched once, since Windows 10's own runtime refuses the game's translated shaders.
 - A prerequisites check (Visual C++ runtime, drivers, memory, page file, free space, DLSS files) with one-click fixes where possible.
 - A frame rate estimate from your own past runs, read from the engine's logs.
@@ -132,7 +133,8 @@ Leila is made by tshado. It stands on these open projects:
 
 - Engine: [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) (trustno1-coder and contributors), based on [Marvisak/VIctory](https://github.com/Marvisak/VIctory).
 - Fixes brought in from [fxceless/victory-fork](https://github.com/fxceless/victory-fork), [ProjectLeonida/mandy](https://github.com/ProjectLeonida/mandy) (also the game code addresses the mod menu calls), [advantyx/VIctyx](https://github.com/advantyx/VIctyx), and VIctory-NVIDIA pull requests and commits by ballsimulation, wike1701, shawn, ByFxbian, fxceless, PsyloZ, Eduardo Oliveira, JoeY54, Wiktorxd-1, Kyle Soderlund, Walid ben miled, qlfu and icdmkg2.
-- Downloaded at run time, not part of this repository: NVIDIA DLSS (Streamline), AMD FidelityFX, Microsoft's Direct3D 12 Agility SDK, each under its own licence.
+- DLSS frame generation on RTX 20 and 30: [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) by dashdogy, brought into Leila by nexpid.
+- Downloaded at run time, not part of this repository: NVIDIA DLSS (Streamline), AMD FidelityFX, Microsoft's Direct3D 12 Agility SDK and MFG Unlocker, each under its own licence.
 
 ## Check your download
 
