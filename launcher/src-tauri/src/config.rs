@@ -112,6 +112,7 @@ pub struct Options {
     pub mouse_keyboard: bool,
     /// The US English keyboard layout while the game has the focus, where Windows has it.
     pub english_keyboard: bool,
+    pub starter_pipelines: Option<bool>,
     pub graphics: Graphics,
 }
 
@@ -133,6 +134,7 @@ impl Default for Options {
             fullscreen: true,
             mouse_keyboard: true,
             english_keyboard: true,
+            starter_pipelines: None,
             graphics: Graphics::default(),
         }
     }
@@ -145,11 +147,12 @@ pub struct Config {
     pub install_dir: PathBuf,
     pub options: Options,
     pub preloaded: Option<String>,
+    pub starter_done: Option<String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { game_dir: None, install_dir: default_install_dir(), options: Options::default(), preloaded: None }
+        Config { game_dir: None, install_dir: default_install_dir(), options: Options::default(), preloaded: None, starter_done: None }
     }
 }
 

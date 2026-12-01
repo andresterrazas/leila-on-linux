@@ -58,6 +58,11 @@ pub fn unpack(install: &Path) -> Result<bool, String> {
         std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
         std::fs::write(&icon, GAME_ICON).map_err(|e| e.to_string())?;
     }
+    let mfg_menu = root.join("RTX40MFG-UI.ini");
+    if !mfg_menu.exists() {
+        std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        std::fs::write(&mfg_menu, "[Overlay]\r\nFirstLaunchMenuShown=1\r\n").map_err(|e| e.to_string())?;
+    }
     if ready(install) {
         return Ok(false);
     }

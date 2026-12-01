@@ -248,7 +248,7 @@ export function Settings({
                       title="Frame generation"
                       hint={
                         rtx2030
-                          ? "DLSS on RTX 20 and 30 uses MFG Unlocker, a community mod fetched when you pick it (experimental). FSR 3 needs DLSS on."
+                          ? "DLSS on RTX 20 and 30 uses MFG Unlocker, a community mod fetched when you pick it (experimental). Leila sets it up; its own menu (Backspace) is not needed. FSR 3 needs DLSS on."
                           : "DLSS needs an RTX 40 or 50. FSR 3 needs DLSS on."
                       }
                     >
@@ -381,6 +381,14 @@ export function Settings({
                 <>
                   <Card title="Stability">
                     <Toggle title="Don't close on slow loads" hint="Recommended on slower PCs." checked={o.watchdogOff} onChange={(v) => set({ watchdogOff: v })} />
+                  </Card>
+                  <Card title="Starter pipelines">
+                    <Toggle
+                      title="Build loading pipelines ahead"
+                      hint="Leila's list of the pipelines the game uses while loading, built before your first session so it plays smoothly. Names and settings only; the shaders come from your own game files."
+                      checked={o.starterPipelines === true}
+                      onChange={(v) => set({ starterPipelines: v })}
+                    />
                   </Card>
                   <Card title="Mod menu">
                     <Toggle title="Leila mod menu" hint="F4 in the game opens it. Off: nothing of it is in the game." checked={o.modMenu} onChange={(v) => set({ modMenu: v })} />

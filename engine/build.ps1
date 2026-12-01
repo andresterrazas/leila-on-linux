@@ -28,6 +28,7 @@ try {
     New-Item -ItemType Directory -Force $Out | Out-Null
     Copy-Item 'target\release\victory.exe' (Join-Path $Out 'victory.exe') -Force
     Copy-Item 'LICENSE' (Join-Path $Out 'LICENSE.txt') -Force
+    Copy-Item (Join-Path $PSScriptRoot 'starter-pipelines.bin') (Join-Path $Out 'starter-pipelines.bin') -Force
 }
 finally { Pop-Location }
 

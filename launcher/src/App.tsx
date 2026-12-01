@@ -91,7 +91,29 @@ export default function App() {
     }
   };
 
+  const [starterAsk, setStarterAsk] = useState<null | "launch" | "build">(null);
+
+  const answerStarter = async (yes: boolean) => {
+    const then = starterAsk;
+    setStarterAsk(null);
+    if (!view) return;
+    window.clearTimeout(saveTimer.current);
+    setView(await api.saveOptions({ ...view.config.options, starterPipelines: yes }));
+    if (then === "launch") void startLaunch();
+    if (then === "build") void startBuild();
+  };
+
   const launch = async () => {
+    if (view && view.config.options.starterPipelines == null) return setStarterAsk("launch");
+    await startLaunch();
+  };
+
+  const buildShaders = async () => {
+    if (view && view.config.options.starterPipelines == null) return setStarterAsk("build");
+    await startBuild();
+  };
+
+  const startLaunch = async () => {
     setStatus({ state: "preparing", message: "Getting ready" });
     setProgress({ stage: "start", label: "Getting ready", detail: "", current: 0, total: 0 });
     try {
@@ -101,7 +123,7 @@ export default function App() {
     }
   };
 
-  const buildShaders = async () => {
+  const startBuild = async () => {
     setStatus({ state: "preparing", message: "Building shaders" });
     setProgress({ stage: "start", label: "Building shaders", detail: "", current: 0, total: 0 });
     try {
@@ -205,6 +227,30 @@ export default function App() {
           />
         )}
         {credits && <Credits onClose={() => setCredits(false)} />}
+        {starterAsk && (
+          <Dialog title="Build loading pipelines ahead?" onClose={() => setStarterAsk(null)}>
+            <div className="dialog-body">
+              <p>
+                Without this, your first game session builds what the game needs as you play: stutters, missing objects and grey textures
+                until the next launch.
+              </p>
+              <p>
+                Leila comes with a list of the pipelines the game uses while it loads. With it, they are built before your first session, so
+                the first one plays like the second. The list holds names and settings only, no game files: the shaders come from your own
+                copy.
+              </p>
+              <p className="muted">The first preload takes a few minutes longer. You can change this in Settings, Engine.</p>
+              <div className="flex gap-2">
+                <button className="primary-button" onClick={() => void answerStarter(true)}>
+                  Yes, build them
+                </button>
+                <button className="secondary-button" onClick={() => void answerStarter(false)}>
+                  No thanks
+                </button>
+              </div>
+            </div>
+          </Dialog>
+        )}
 
         <AnimatePresence>
           {notice && (

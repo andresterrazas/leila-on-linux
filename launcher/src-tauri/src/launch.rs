@@ -61,6 +61,8 @@ const BASE: &[(&str, &str)] = &[
     // upload memory").
     ("VICTORY_FILL_TITLE", "1"),
     ("VICTORY_PLACED_TITLE", "1"),
+    ("VICTORY_RAM_SOFT_FLOOR_MB", "1024"),
+    ("VICTORY_TRIM_BELOW_MB", "1536"),
 ];
 
 #[derive(Clone, Serialize)]
@@ -229,6 +231,11 @@ fn preload(app: &AppHandle, shared: &Shared, cfg: &Config, specs: &system::Specs
     let (_, mut log) = log_file(cfg, "preload")?;
     let mut cmd = command(cfg, specs, &exe);
     cmd.arg("preload").arg(game_dir).stdout(Stdio::piped()).stderr(Stdio::null());
+    let starter = engine::dir(&cfg.install_dir).join("starter-pipelines.bin");
+    let use_starter = cfg.options.starter_pipelines == Some(true) && starter.is_file();
+    if use_starter {
+        cmd.env("VICTORY_STARTER", &starter);
+    }
     let mut child = cmd.spawn().map_err(|e| format!("could not start the engine: {e}"))?;
     let stdout = child.stdout.take().ok_or("no output from the engine")?;
     *shared.child.lock().unwrap() = Some(child);
@@ -239,11 +246,17 @@ fn preload(app: &AppHandle, shared: &Shared, cfg: &Config, specs: &system::Specs
     let library_total = Regex::new(r"^into the pipeline library: (\d+) pipelines").unwrap();
     let library = Regex::new(r"^(\d+) of (\d+) in the library").unwrap();
     let mut pipelines_total = 0u64;
-    emit_progress(app, "preload", "Translating shaders", "Starting".into(), 0, 0);
+    if use_starter {
+        emit_progress(app, "preload", "Adding starter pipelines", "Finding their shaders in your game files".into(), 0, 0);
+    } else {
+        emit_progress(app, "preload", "Translating shaders", "Starting".into(), 0, 0);
+    }
     for line in BufReader::new(stdout).lines().map_while(Result::ok) {
         let _ = writeln!(log, "{line}");
         let line = line.trim();
-        if let Some(c) = shaders.captures(line) {
+        if line.starts_with("starter pipelines:") {
+            emit_progress(app, "preload", "Translating shaders", "Starting".into(), 0, 0);
+        } else if let Some(c) = shaders.captures(line) {
             let n: u64 = c[1].parse().unwrap_or(0);
             emit_progress(app, "preload", "Translating shaders", format!("{n} shaders translated so far (about 25,800 in all)"), n, 0);
         } else if let Some(c) = to_make.captures(line) {
@@ -298,7 +311,7 @@ fn play(app: &AppHandle, shared: &Shared, cfg: &Config, specs: &system::Specs, g
         emit_status(
             app,
             "running",
-            if first && !restarted { "Playing. The first start of a new version restarts once after it loads." } else { "Playing" },
+            if first && !restarted { "Playing. First start after an update: about 10 seconds into the game it closes and opens again by itself, once. That is normal, not a crash." } else { "Playing" },
         );
         loop {
             std::thread::sleep(std::time::Duration::from_millis(500));
@@ -315,7 +328,7 @@ fn play(app: &AppHandle, shared: &Shared, cfg: &Config, specs: &system::Specs, g
         if first && !restarted && mark.exists() {
             restarted = true;
             let _ = game_settings::apply(&cfg.data_dir(), &cfg.options);
-            emit_status(app, "preparing", "Restarting once after the first start");
+            emit_status(app, "preparing", "Opening the game again (once after an update, for frame generation). Nothing went wrong.");
             std::thread::sleep(std::time::Duration::from_secs(3));
             continue;
         }
@@ -398,11 +411,15 @@ fn steps(app: &AppHandle, shared: &Shared, start_game: bool) -> Result<(), Strin
 
     let version = engine::version().unwrap_or_default();
     let translator = engine::translator().unwrap_or_default();
-    let done = cfg.preloaded.as_deref().is_some_and(|p| p == translator || p == version);
+    let starter_wanted = cfg.options.starter_pipelines == Some(true) && cfg.starter_done.as_deref() != Some(translator.as_str());
+    let done = cfg.preloaded.as_deref().is_some_and(|p| p == translator || p == version) && !starter_wanted;
     if !done {
         emit_status(app, "preparing", "Preloading shaders. The first time takes a while.");
         preload(app, shared, &cfg, &specs, &game_dir)?;
         cfg = Config::load();
+        if cfg.options.starter_pipelines == Some(true) {
+            cfg.starter_done = Some(translator.clone());
+        }
         cfg.preloaded = Some(translator);
         cfg.save()?;
     } else if cfg.preloaded.as_deref() != Some(translator.as_str()) {

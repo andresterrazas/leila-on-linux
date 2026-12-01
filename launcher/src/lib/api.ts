@@ -40,6 +40,7 @@ export type Options = {
   fullscreen: boolean;
   mouseKeyboard: boolean;
   englishKeyboard: boolean;
+  starterPipelines: boolean | null;
   graphics: Graphics;
 };
 
@@ -48,6 +49,7 @@ export type Config = {
   installDir: string;
   options: Options;
   preloaded: string | null;
+  starterDone: string | null;
 };
 
 export type View = {
