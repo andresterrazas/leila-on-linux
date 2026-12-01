@@ -15,6 +15,7 @@ root=$(cd "$here/.." && pwd)
 work=${LEILA_WORK:-$here/work}
 out=${LEILA_OUT:-$root/dist/leila-linux}
 upstream=https://github.com/trustno1-coder/VIctory-NVIDIA.git
+mirror=${LEILA_MIRROR:-https://github.com/andresterrazas/leila-on-linux.git}
 base=$(tr -d '[:space:]' <"$here/BASE")
 install=0
 
@@ -36,13 +37,23 @@ need python3 "install python (pacman -S python)"
 need curl "install curl"
 need sha256sum "install coreutils"
 
+# Never stop to ask for a GitHub login (Bazzite's KDE askpass is not inside the distrobox).
+export GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/true SSH_ASKPASS=/bin/true
+
 say "Engine at $base"
-if [[ ! -d $work/.git ]]; then
-    git clone --quiet --filter=blob:none "$upstream" "$work"
-fi
-git -C "$work" fetch --quiet origin "$base" || die "could not fetch $base"
+[[ -d $work/.git ]] || git init --quiet "$work"
 git -C "$work" am --abort >/dev/null 2>&1 || true
-git -C "$work" checkout --quiet --force -B leila "$base"
+# The engine's own repository first; if it is unreachable (taken down, renamed, private), the
+# same tree kept in this repository's engine-base branch (a snapshot of engine/BASE).
+if git -C "$work" fetch --quiet --depth 1 "$upstream" "$base" 2>/dev/null; then
+    start=$base
+elif git -C "$work" fetch --quiet --depth 1 "$mirror" engine-base 2>/dev/null; then
+    say "$upstream is unreachable: using the engine-base snapshot from $mirror"
+    start=FETCH_HEAD
+else
+    die "could not get the engine from $upstream nor from $mirror (engine-base)"
+fi
+git -C "$work" checkout --quiet --force -B leila "$start"
 git -C "$work" clean -fdq -e target
 
 n=0
