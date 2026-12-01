@@ -3,7 +3,8 @@ import { motion } from "motion/react";
 import { GlowCard } from "../components/GlowCard";
 import logo from "../assets/logo.png";
 import { LaunchCard } from "../components/LaunchCard";
-import { Progress, Status, View } from "../lib/api";
+import { QuickSettings } from "../components/QuickSettings";
+import { Options, Progress, Report, Status, View } from "../lib/api";
 
 const heroArt = Object.values(import.meta.glob<string>("../assets/local/hero.*", { eager: true, query: "?url", import: "default" }))[0];
 
@@ -13,6 +14,7 @@ const rise = (delay: number) => ({ initial: { opacity: 0, y: 20 }, animate: { op
 
 export function Play({
   view,
+  report,
   status,
   progress,
   onLibrary,
@@ -21,8 +23,11 @@ export function Play({
   onLaunch,
   onBuildShaders,
   onStop,
+  onOptions,
+  onPreset,
 }: {
   view: View;
+  report: Report | null;
   status: Status;
   progress: Progress | null;
   onLibrary: () => void;
@@ -31,6 +36,8 @@ export function Play({
   onLaunch: () => void;
   onBuildShaders: () => void;
   onStop: () => void;
+  onOptions: (o: Options) => void;
+  onPreset: (name: string) => void;
 }) {
   const o = view.config.options;
   const hasBuild = Boolean(view.config.gameDir);
@@ -87,6 +94,7 @@ export function Play({
           </div>
         </GlowCard>
         {heroArt && <img className="home-banner-art" src={heroArt} alt="" />}
+        <QuickSettings options={o} report={report} locked={running || preparing} onChange={onOptions} onPreset={onPreset} onMore={onSettings} />
         <div className="home-launch-card">
           <LaunchCard
             mode={running ? "running" : preparing ? "busy" : hasBuild ? "launch" : "add"}

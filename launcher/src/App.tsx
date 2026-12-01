@@ -138,6 +138,9 @@ export default function App() {
                   (screen === "play" ? (
                     <Play
                       view={view}
+                      report={report}
+                      onOptions={changeOptions}
+                      onPreset={(n) => void applyPreset(n)}
                       status={status}
                       progress={progress}
                       onLibrary={() => setScreen("library")}
