@@ -21,6 +21,7 @@ struct View {
     engine_bundled: bool,
     engine_ready: bool,
     engine_version: Option<String>,
+    shaders_ready: bool,
     dlss_ready: bool,
     busy: bool,
     settings_found: bool,
@@ -33,6 +34,7 @@ fn view(shared: &Shared) -> View {
         engine_bundled: engine::bundled(),
         engine_ready: engine::ready(&config.install_dir),
         engine_version: engine::version().map(|v| v.chars().take(12).collect()),
+        shaders_ready: engine::translator().is_some_and(|t| config.preloaded.as_deref() == Some(t.as_str())),
         dlss_ready: download::streamline_ready(&launch::streamline_dir(&config)),
         busy: *shared.busy.lock().unwrap(),
         settings_found: !game_settings::files(&config.data_dir()).is_empty(),
@@ -127,7 +129,17 @@ fn launch(app: AppHandle, shared: State<Arc<Shared>>) -> Result<(), String> {
         return Err("Already running.".into());
     }
     let shared = shared.inner().clone();
-    std::thread::spawn(move || launch::run(app, shared));
+    std::thread::spawn(move || launch::run(app, shared, true));
+    Ok(())
+}
+
+#[tauri::command]
+fn build_shaders(app: AppHandle, shared: State<Arc<Shared>>) -> Result<(), String> {
+    if *shared.busy.lock().unwrap() {
+        return Err("Already running.".into());
+    }
+    let shared = shared.inner().clone();
+    std::thread::spawn(move || launch::run(app, shared, false));
     Ok(())
 }
 
@@ -208,6 +220,7 @@ pub fn run() {
             prerequisites,
             fix,
             launch,
+            build_shaders,
             stop,
             preload_again,
             open_folder,

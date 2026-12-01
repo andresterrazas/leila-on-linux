@@ -135,6 +135,8 @@ html[data-motion=reduced] button{translate:none!important}html[data-motion=reduc
 @keyframes dot-pulse{0%,100%{scale:1;opacity:.7}50%{scale:1.25;opacity:1}}
 .home-stop{display:inline-flex;align-items:center;gap:7px;height:46px;padding:0 16px;border-radius:10px;font-size:12px;font-weight:650;color:#e9dce4;background:#ffffff0d;border:1px solid #ffffff1c;cursor:pointer;transition:background .2s}
 .home-stop:hover{background:#ffffff1a}
+.home-build:disabled{opacity:.6;cursor:default}
+.home-build.needed{color:#fff;background:linear-gradient(90deg,var(--pink),var(--accent));border-color:transparent}
 .home-launch-card{position:absolute;left:38px;bottom:26px;z-index:4;animation:card-float 5s ease-in-out infinite}
 @keyframes card-float{0%,100%{translate:0 0}50%{translate:0 -6px}}
 .launch-card{display:block;width:210px;height:318px;padding:0;border:0;background:none;cursor:pointer;perspective:900px;font-family:inherit;color:#fff}

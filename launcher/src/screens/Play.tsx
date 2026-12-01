@@ -1,4 +1,4 @@
-import { ArrowUpRight, Gauge, Gamepad2, ListChecks, Square } from "lucide-react";
+import { ArrowUpRight, Check, Cpu, Gauge, Gamepad2, ListChecks, Square } from "lucide-react";
 import { motion } from "motion/react";
 import { GlowCard } from "../components/GlowCard";
 import logo from "../assets/logo.png";
@@ -19,6 +19,7 @@ export function Play({
   onSettings,
   onPrerequisites,
   onLaunch,
+  onBuildShaders,
   onStop,
 }: {
   view: View;
@@ -28,6 +29,7 @@ export function Play({
   onSettings: () => void;
   onPrerequisites: () => void;
   onLaunch: () => void;
+  onBuildShaders: () => void;
   onStop: () => void;
 }) {
   const o = view.config.options;
@@ -47,8 +49,8 @@ export function Play({
           ? status.message
           : !hasBuild
             ? "Add your build in the Library first."
-            : view.config.preloaded == null
-              ? "The first launch builds shaders. This takes a while."
+            : !view.shadersReady
+              ? "Build shaders first, or press Launch and they build before the game starts."
               : "Ready";
 
   const label = running ? "Running" : preparing ? (pct != null ? `${pct.toFixed(0)}%` : progress?.label ?? "Getting ready") : hasBuild ? "Launch" : "Add build";
@@ -71,6 +73,13 @@ export function Play({
               <div className="home-banner-actions">
                 <button className="home-stop" onClick={onStop}>
                   <Square size={12} fill="currentColor" /> {preparing ? "Cancel" : "Stop"}
+                </button>
+              </div>
+            )}
+            {!running && !preparing && hasBuild && view.engineBundled && (
+              <div className="home-banner-actions">
+                <button className={`home-stop home-build ${view.shadersReady ? "" : "needed"}`} onClick={onBuildShaders} disabled={view.shadersReady}>
+                  {view.shadersReady ? <Check size={14} /> : <Cpu size={14} />} {view.shadersReady ? "Shaders ready" : "Build shaders"}
                 </button>
               </div>
             )}

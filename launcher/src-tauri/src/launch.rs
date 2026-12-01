@@ -273,9 +273,10 @@ fn play(app: &AppHandle, shared: &Shared, cfg: &Config, specs: &system::Specs, g
     let exe = engine::exe(&cfg.install_dir);
     let version = engine::version().unwrap_or_default();
     let mark = cfg.home_dir().join("warmed").join(format!("{}.txt", &version[..version.len().min(16)]));
+    let framegen = environment(cfg, specs).iter().any(|(k, v)| k == "VICTORY_FRAMEGEN" && v == "1");
     let mut restarted = false;
     loop {
-        let first = !mark.exists();
+        let first = framegen && !mark.exists();
         let (_, log) = log_file(cfg, "game")?;
         let err = log.try_clone().map_err(|e| e.to_string())?;
         let mut cmd = command(cfg, specs, &exe);
@@ -322,7 +323,7 @@ fn play(app: &AppHandle, shared: &Shared, cfg: &Config, specs: &system::Specs, g
     }
 }
 
-pub fn run(app: AppHandle, shared: Arc<Shared>) {
+pub fn run(app: AppHandle, shared: Arc<Shared>, start_game: bool) {
     {
         let mut busy = shared.busy.lock().unwrap();
         if *busy {
@@ -330,15 +331,15 @@ pub fn run(app: AppHandle, shared: Arc<Shared>) {
         }
         *busy = true;
     }
-    let result = steps(&app, &shared);
+    let result = steps(&app, &shared, start_game);
     *shared.busy.lock().unwrap() = false;
     match result {
-        Ok(()) => emit_status(&app, "idle", "Ready"),
+        Ok(()) => emit_status(&app, "idle", if start_game { "Ready" } else { "Shaders ready" }),
         Err(e) => emit_status(&app, "error", e),
     }
 }
 
-fn steps(app: &AppHandle, shared: &Shared) -> Result<(), String> {
+fn steps(app: &AppHandle, shared: &Shared, start_game: bool) -> Result<(), String> {
     let mut cfg = Config::load();
     let game_dir = cfg.game_dir.clone().ok_or("Add your build first.")?;
     if !game_dir.join(GAME_EXE).is_file() {
@@ -409,6 +410,9 @@ fn steps(app: &AppHandle, shared: &Shared) -> Result<(), String> {
         cfg.save()?;
     }
 
+    if !start_game {
+        return Ok(());
+    }
     emit_progress(app, "game", "Starting the game", String::new(), 0, 0);
     play(app, shared, &cfg, &specs, &game_dir)?;
     let _ = game_settings::apply(&cfg.data_dir(), &cfg.options);

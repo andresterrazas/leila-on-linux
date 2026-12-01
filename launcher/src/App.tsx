@@ -101,6 +101,16 @@ export default function App() {
     }
   };
 
+  const buildShaders = async () => {
+    setStatus({ state: "preparing", message: "Building shaders" });
+    setProgress({ stage: "start", label: "Building shaders", detail: "", current: 0, total: 0 });
+    try {
+      await api.buildShaders();
+    } catch (e) {
+      setStatus({ state: "error", message: String(e) });
+    }
+  };
+
   const applyPreset = async (name: string) => {
     if (!view) return;
     const graphics = await api.preset(name);
@@ -134,6 +144,7 @@ export default function App() {
                       onSettings={() => setScreen("settings")}
                       onPrerequisites={() => setPrereqs(true)}
                       onLaunch={() => void launch()}
+                      onBuildShaders={() => void buildShaders()}
                       onStop={() => void api.stop()}
                     />
                   ) : screen === "library" ? (

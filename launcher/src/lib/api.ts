@@ -55,6 +55,7 @@ export type View = {
   engineBundled: boolean;
   engineReady: boolean;
   engineVersion: string | null;
+  shadersReady: boolean;
   dlssReady: boolean;
   busy: boolean;
   settingsFound: boolean;
@@ -98,6 +99,7 @@ export const api = {
   prerequisites: () => invoke<Check[]>("prerequisites"),
   fix: (id: string) => invoke<void>("fix", { id }),
   launch: () => invoke<void>("launch"),
+  buildShaders: () => invoke<void>("build_shaders"),
   stop: () => invoke<void>("stop"),
   preloadAgain: () => invoke<View>("preload_again"),
   openFolder: (which: string) => invoke<void>("open_folder", { which }),
