@@ -93,7 +93,7 @@ npm ci
 npm run release
 ```
 
-`engine\build.ps1` clones the V build at the commit in `engine\BASE`, applies the patches in `engine\patches` in order and builds the engine with its own pinned Rust toolchain. It also downloads AMD's FidelityFX frame generation DLLs, checked against fixed SHA-256 hashes. Both go into `launcher\src-tauri\resources\engine`, from where they are built into the launcher.
+`engine\build.ps1` clones the V engine at the commit in `engine\BASE`, applies the patches in `engine\patches` in order and builds the engine with its own pinned Rust toolchain. It also downloads AMD's FidelityFX frame generation DLLs, checked against fixed SHA-256 hashes. Both go into `launcher\src-tauri\resources\engine`, from where they are built into the launcher.
 
 The exe ends up in `launcher\src-tauri\target\release\leila.exe`. For live reload while working on the interface, run `npm run app` in `launcher`.
 
@@ -131,7 +131,7 @@ Every change is a readable patch in [`engine/patches`](engine/patches), applied 
 
 Leila is made by tshado. It stands on these open projects:
 
-- Engine: the V build.
+- Engine: the V engine.
 - DLSS frame generation on RTX 20 and 30: [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) by dashdogy, brought into Leila by nexpid.
 - Downloaded at run time, not part of this repository: NVIDIA DLSS (Streamline), AMD FidelityFX, Microsoft's Direct3D 12 Agility SDK and MFG Unlocker, each under its own licence.
 
