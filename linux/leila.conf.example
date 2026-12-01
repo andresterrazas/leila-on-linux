@@ -1,0 +1,42 @@
+# Leila on Linux settings: copy to ~/.config/leila/leila.conf and edit.
+# Read by leila.sh at every start (it is a bash file: NAME=value, no spaces around =).
+# The defaults are tuned for a Ryzen 5 5600X, an RTX 4060 8 GB and 16 GB of RAM on Bazzite.
+
+# The folder with game_scarlett_master.exe in it (your own Xbox Series dump, v1.0.2.1).
+GAME_DIR="$HOME/Games/GTA"
+
+# series-s: 1080p output, less memory and fewer draws a frame. The one that fits 8 GB of VRAM and
+# 16 GB of RAM. series-x: more detail, needs more of both (pair it with RESOLUTION below).
+CONSOLE=series-s
+# Series X only: 1080to1440 (renders 1080p, shows 1440p; the lighter one) or 1440 (native).
+RESOLUTION=1080to1440
+
+# Graphics preset written into the game's settings.xml before every start: low, medium or high.
+# The frame rate is held by the CPU, and low cuts the most CPU work (detail distance, grass, objects).
+PRESET=low
+
+# Frame rate cap (0: none; the game itself runs at 30 at most).
+FPS_CAP=0
+
+# NVIDIA Smooth Motion (driver frame generation, RTX 40 and later): doubles the frames shown.
+SMOOTH_MOTION=1
+
+# Run the game under Feral GameMode (gamemoderun) when it is installed (Bazzite has it).
+GAMEMODE=1
+
+# Build the starter pipelines with the first preload (fewer stalls the first time you play).
+STARTER_PIPELINES=1
+
+# In the game.
+MOD_MENU=1            # F4
+MOUSE_KEYBOARD=1
+FULLSCREEN=1
+WATER_LIGHT=1
+AMBIENT=0.8
+RAY_TRACING=0         # the game's own ray tracing: about 3 GB more memory; not for 16 GB
+
+# Pipeline workers (empty: the engine picks, 8 on a 12-thread CPU with 16 GB).
+PIPELINE_WORKERS=
+
+# Any other engine switch, one per line: EXTRA+=(VICTORY_NAME=value)
+EXTRA=()

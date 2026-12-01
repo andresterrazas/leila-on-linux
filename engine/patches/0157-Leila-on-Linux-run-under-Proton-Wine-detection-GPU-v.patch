@@ -1,0 +1,3651 @@
+From e892a59c3bf9c651f085a633c3944290dc4189c4 Mon Sep 17 00:00:00 2001
+From: leila <leila@localhost>
+Date: Tue, 1 Dec 2026 14:38:40 -0600
+Subject: [PATCH 157/158] Leila-on-Linux: run under Proton (Wine detection, GPU
+ vendor, helper root signatures)
+
+Ported from oreo1298/VIctory-NVIDIA-Proton (PR #1, 'run under Proton on
+Linux with NVIDIA'), by way of the Lite+Proton merge tested on Bazzite:
+
+- victory-core/wine.rs: Wine detection (VICTORY_PROTON), Unix paths read
+  as Z: under Wine.
+- victory-gpu/vendor.rs: the card's real vendor under Wine. Without NVAPI,
+  DXVK reports an NVIDIA card as AMD, and the engine then took the AMD and
+  RDNA paths on it. indirect::amd and indirect::vendor (and so
+  set_host_rdna / set_host_nvidia) now ask vendor::of.
+- victory-gpu/rootsig.rs: helper root signatures built in code, because
+  Wine's d3dcompiler_47 ignores [RootSignature] (the indirect clamp failed
+  and every indirect draw was dropped).
+- victory-gpu/proton.rs: Wine diagnostics at start.
+- apps/victory: hlsl-check; play and fetchers without PowerShell under Wine.
+- scripts/build-linux.sh (cargo-xwin) and scripts/play-nvidia.sh.
+- docs/linux-proton.md, docs/proton-audit.md.
+---
+ .gitignore                                |    2 +
+ Cargo.lock                                |    2 +
+ apps/victory/src/main.rs                  |   21 +
+ apps/victory/src/play.rs                  |   35 +-
+ apps/victory/src/run.rs                   |    2 +
+ crates/victory-core/src/config.rs         |   15 +-
+ crates/victory-core/src/lib.rs            |    2 +
+ crates/victory-core/src/policy.rs         |    6 +-
+ crates/victory-core/src/wine.rs           |  175 +++
+ crates/victory-gpu/Cargo.toml             |    1 +
+ crates/victory-gpu/src/ambient.rs         |    4 +-
+ crates/victory-gpu/src/compose.rs         |    4 +-
+ crates/victory-gpu/src/cores.rs           |    3 +
+ crates/victory-gpu/src/descriptor/host.rs |    9 +-
+ crates/victory-gpu/src/host.rs            |   12 +-
+ crates/victory-gpu/src/host/awake.rs      |    4 +-
+ crates/victory-gpu/src/host/menu.rs       |   14 +
+ crates/victory-gpu/src/host/send.rs       |    4 +-
+ crates/victory-gpu/src/host/upcheck.rs    |    4 +-
+ crates/victory-gpu/src/indirect.rs        |   36 +-
+ crates/victory-gpu/src/inplace.rs         |    2 +-
+ crates/victory-gpu/src/lib.rs             |   16 +
+ crates/victory-gpu/src/proton.rs          |  185 ++++
+ crates/victory-gpu/src/rootsig.rs         | 1190 +++++++++++++++++++++
+ crates/victory-gpu/src/safecopy.rs        |    8 +
+ crates/victory-gpu/src/streamline.rs      |   22 +
+ crates/victory-gpu/src/vendor.rs          |  218 ++++
+ crates/victory-hle/Cargo.toml             |    1 +
+ crates/victory-hle/src/lib.rs             |    6 +
+ crates/victory-hle/src/modules/xmem.rs    |   14 +-
+ docs/linux-proton.md                      |  325 ++++--
+ docs/proton-audit.md                      |  129 +++
+ scripts/build-linux.sh                    |   77 ++
+ scripts/play-nvidia.sh                    |  467 ++++++++
+ 34 files changed, 2901 insertions(+), 114 deletions(-)
+ create mode 100644 crates/victory-core/src/wine.rs
+ create mode 100644 crates/victory-gpu/src/proton.rs
+ create mode 100644 crates/victory-gpu/src/rootsig.rs
+ create mode 100644 crates/victory-gpu/src/vendor.rs
+ create mode 100644 docs/proton-audit.md
+ create mode 100755 scripts/build-linux.sh
+ create mode 100755 scripts/play-nvidia.sh
+
+diff --git a/.gitignore b/.gitignore
+index 65e781a..a09a013 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -9,6 +9,8 @@
+ 
+ # Build output
+ /target/
++# vkd3d-proton's shader cache (translations of the game's shaders) if it lands in the current folder
++vkd3d-proton.cache*
+ /tests/fixtures/*/target/
+ 
+ # Local configuration (contains paths to YOUR files)
+diff --git a/Cargo.lock b/Cargo.lock
+index 7bff067..21fa6ce 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -679,6 +679,7 @@ dependencies = [
+  "opus-pure",
+  "tempfile",
+  "tracing",
++ "victory-core",
+  "victory-formats",
+  "victory-pipeline",
+  "victory-shader",
+@@ -694,6 +695,7 @@ dependencies = [
+  "opus-pure",
+  "tempfile",
+  "tracing",
++ "victory-core",
+  "victory-formats",
+  "victory-gpu",
+  "victory-loader",
+diff --git a/apps/victory/src/main.rs b/apps/victory/src/main.rs
+index 0ca522e..b7be7d8 100644
+--- a/apps/victory/src/main.rs
++++ b/apps/victory/src/main.rs
+@@ -335,6 +335,15 @@ enum Command {
+     /// it by itself then.
+     #[cfg(windows)]
+     GetMfg,
++    /// Compile every helper shader of the runtime with the system's HLSL
++    /// compiler (under Wine/Proton, Wine's own) and say whether each compiles
++    /// and how its root signature is made. CPU only, unless --device.
++    #[cfg(windows)]
++    HlslCheck {
++        /// Also make each root signature on the host GPU's device.
++        #[arg(long)]
++        device: bool,
++    },
+     /// Print the highest shader model the default GPU runs here (`play`
+     /// asks it in a process of its own).
+     #[cfg(windows)]
+@@ -426,6 +435,7 @@ fn main() -> Result<()> {
+                 play::preload(&ready.exe);
+             }
+             victory_core::logging::init("info");
++            victory_hle::proton::log_start();
+             // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
+             play::load_mfg();
+             let console = if ready.series_s { Console::SeriesS } else { Console::SeriesX };
+@@ -440,6 +450,10 @@ fn main() -> Result<()> {
+         return done;
+     }
+     victory_core::logging::init("info");
++    // Under Wine: which Wine, and what its write watching costs (a log line
++    // or two; nothing on Windows).
++    #[cfg(windows)]
++    victory_hle::proton::log_start();
+     match cli.command {
+         Command::Inspect {
+             file,
+@@ -511,6 +525,13 @@ fn main() -> Result<()> {
+         #[cfg(windows)]
+         Command::GetMfg => play::get_mfg(),
+         #[cfg(windows)]
++        Command::HlslCheck { device } => {
++            for line in victory_hle::hlsl_check(device) {
++                println!("{line}");
++            }
++            Ok(())
++        }
++        #[cfg(windows)]
+         Command::ShaderModel => {
+             let model = victory_hle::streamline::highest_shader_model();
+             if let Some(core) = victory_hle::streamline::d3d12_core_path() {
+diff --git a/apps/victory/src/play.rs b/apps/victory/src/play.rs
+index dd1b888..4cabbcf 100644
+--- a/apps/victory/src/play.rs
++++ b/apps/victory/src/play.rs
+@@ -527,7 +527,18 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
+ const LOG_PREFIX: &str = "victory-nvidia-play-";
+ 
+ /// Runs the fetcher: NVIDIA's files from NVIDIA's GitHub into `to`.
++/// The fetchers are Windows PowerShell scripts; Wine has no PowerShell.
++fn no_powershell_under_wine(what: &str) -> Result<()> {
++    anyhow::ensure!(
++        !victory_core::wine::is_wine(),
++        "{what} is fetched with Windows PowerShell, which Wine and Proton do not have: fetch it on Windows, or as \
++         docs/linux-proton.md says (Set up)"
++    );
++    Ok(())
++}
++
+ fn fetch(to: &Path) -> Result<()> {
++    no_powershell_under_wine("NVIDIA's Streamline")?;
+     std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
+     let script = to.join("get-nvidia-sdks.ps1");
+     std::fs::write(&script, FETCH).with_context(|| format!("writing {}", script.display()))?;
+@@ -570,6 +581,10 @@ fn offer_dlss(picked: bool) {
+         return;
+     }
+     let declined = to.join("declined");
++    if victory_core::wine::is_wine() {
++        println!("No NVIDIA files: running without DLSS and frame generation (docs/linux-proton.md, Set up, says how to add them).");
++        return;
++    }
+     if declined.exists() || !std::io::stdin().is_terminal() {
+         println!("No NVIDIA files: running without DLSS and frame generation (`victory get-dlss` fetches them).");
+         return;
+@@ -591,6 +606,7 @@ fn offer_dlss(picked: bool) {
+ 
+ /// Runs the AMD fetcher: AMD's FSR 3 files from AMD's GitHub into `to`.
+ fn fetch_fsr(to: &Path) -> Result<()> {
++    no_powershell_under_wine("AMD's FidelityFX")?;
+     std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
+     let script = to.join("get-amd-fsr.ps1");
+     std::fs::write(&script, FETCH_FSR).with_context(|| format!("writing {}", script.display()))?;
+@@ -620,7 +636,7 @@ pub(crate) fn get_fsr() -> Result<()> {
+ fn offer_fsr(card: &str) {
+     let Ok(to) = amd_home() else { return };
+     let declined = to.join("declined");
+-    if declined.exists() || !std::io::stdin().is_terminal() {
++    if declined.exists() || !std::io::stdin().is_terminal() || victory_core::wine::is_wine() {
+         println!("No AMD FSR 3 files: frame generation stays off on this card (`victory get-fsr` fetches them).");
+         return;
+     }
+@@ -668,6 +684,7 @@ fn older_rtx(name: &str) -> bool {
+ 
+ /// Runs the fetcher: MFG Unlocker from its author's GitHub release into `to`.
+ fn fetch_mfg(to: &Path) -> Result<()> {
++    no_powershell_under_wine("MFG Unlocker")?;
+     std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
+     let script = to.join("get-mfg-unlocker.ps1");
+     std::fs::write(&script, FETCH_MFG).with_context(|| format!("writing {}", script.display()))?;
+@@ -701,7 +718,7 @@ pub(crate) fn get_mfg() -> Result<()> {
+ fn offer_mfg(card: &str, menu_file: &Path) -> bool {
+     let Ok(to) = mfg_home() else { return false };
+     let declined = to.join("declined");
+-    if declined.exists() || !std::io::stdin().is_terminal() {
++    if declined.exists() || !std::io::stdin().is_terminal() || victory_core::wine::is_wine() {
+         return false;
+     }
+     println!("This card ({card}) runs DLSS, but NVIDIA's DLSS frame generation only on RTX 40 and later.");
+@@ -785,6 +802,7 @@ fn shader_model() -> Option<(u32, u32)> {
+ 
+ /// Runs the fetcher: Microsoft's D3D12Core.dll from nuget.org into `to`.
+ fn fetch_d3d12(to: &Path) -> Result<()> {
++    no_powershell_under_wine("Microsoft's Direct3D 12 runtime")?;
+     std::fs::create_dir_all(to).with_context(|| format!("creating {} (beside victory.exe)", to.display()))?;
+     let script = std::env::temp_dir().join(format!("victory-get-d3d12-{}.ps1", std::process::id()));
+     std::fs::write(&script, FETCH_D3D12).with_context(|| format!("writing {}", script.display()))?;
+@@ -823,6 +841,19 @@ pub(crate) fn get_d3d12() -> Result<()> {
+ fn check_shader_model() -> Result<()> {
+     let needed = victory_hle::streamline::SHADER_MODEL_NEEDED;
+     let Some(found) = shader_model() else { return Ok(()) };
++    // Under Wine (Proton), Direct3D 12 is vkd3d-proton: Microsoft's runtime does
++    // not apply, Proton says it is Windows 10 whatever runs, and there is no
++    // PowerShell to fetch anything with. Only the shader model counts.
++    if victory_core::wine::is_wine() {
++        anyhow::ensure!(
++            found >= needed,
++            "Direct3D 12 here (vkd3d-proton) runs shader model {}.{}, and the game needs 6.6: update Proton \
++             (proton-cachyos, GE-Proton or Proton 10 or later) and the graphics driver",
++            found.0,
++            found.1
++        );
++        return Ok(());
++    }
+     let to = d3d12_dir()?;
+     let had = to.join("D3D12Core.dll").is_file();
+     let windows_10 = !had && crate::windows_build().is_some_and(|build| build < 22000);
+diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
+index 8dcddd2..04cb44f 100644
+--- a/apps/victory/src/run.rs
++++ b/apps/victory/src/run.rs
+@@ -116,6 +116,8 @@ pub fn run(
+ 
+     if execute {
+         check_cpu_features()?;
++        // Under Wine: warns before Linux's limit on mappings is reached.
++        victory_hle::proton::watch_map_count();
+     }
+     // A title that relaunched itself: the old process must be gone first.
+     victory_hle::modules::lifecycle::wait_for_previous();
+diff --git a/crates/victory-core/src/config.rs b/crates/victory-core/src/config.rs
+index 9ba316c..81d70d9 100644
+--- a/crates/victory-core/src/config.rs
++++ b/crates/victory-core/src/config.rs
+@@ -78,10 +78,21 @@ impl Config {
+         source: Option<PathBuf>,
+         env: impl Fn(&str) -> Option<std::ffi::OsString>,
+     ) -> Result<Self> {
+-        let env_path = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
++        // Under Wine an absolute Unix path (from the environment or from
++        // victory.toml, which a Linux user may write by hand) is turned into
++        // its `Z:` form, so it means the same whatever the current drive.
++        let dos = |p: PathBuf| crate::wine::windows_path(&p);
++        let env_path = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from).map(dos);
++        let file = FilePaths {
++            game_dir: file.game_dir.map(dos),
++            cache_dir: file.cache_dir.map(dos),
++            data_dir: file.data_dir.map(dos),
++            test_titles: file.test_titles.into_iter().map(dos).collect(),
++        };
+         let test_titles = match env("VICTORY_TEST_TITLES") {
+             Some(v) if !v.is_empty() => std::env::split_paths(&v)
+                 .filter(|p| !p.as_os_str().is_empty())
++                .map(dos)
+                 .collect(),
+             _ => file.test_titles,
+         };
+@@ -146,7 +157,7 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
+ /// downloads) when `VICTORY_HOME` names one: for a full C: drive, e.g.
+ /// `setx VICTORY_HOME D:\victory`. Else `%LOCALAPPDATA%\victory`.
+ pub fn home_override() -> Option<PathBuf> {
+-    std::env::var_os("VICTORY_HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
++    std::env::var_os("VICTORY_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).map(|p| crate::wine::windows_path(&p))
+ }
+ 
+ /// `%LOCALAPPDATA%/victory/<name>` (elsewhere the XDG or home cache), or
+diff --git a/crates/victory-core/src/lib.rs b/crates/victory-core/src/lib.rs
+index 011df7e..91ddcc3 100644
+--- a/crates/victory-core/src/lib.rs
++++ b/crates/victory-core/src/lib.rs
+@@ -4,10 +4,12 @@
+ //! * [`policy`]: the runtime half of rule #1, refusing to write
+ //!   game-derived data into the source tree.
+ //! * [`logging`]: one tracing setup for all binaries.
++//! * [`wine`]: whether we run under Wine/Proton (`VICTORY_PROTON`).
+ 
+ pub mod config;
+ pub mod logging;
+ pub mod policy;
++pub mod wine;
+ 
+ pub use config::Config;
+ pub use policy::{PolicyError, ensure_outside_repo};
+diff --git a/crates/victory-core/src/policy.rs b/crates/victory-core/src/policy.rs
+index 5eb388d..d6aa6da 100644
+--- a/crates/victory-core/src/policy.rs
++++ b/crates/victory-core/src/policy.rs
+@@ -13,8 +13,10 @@ pub const ROOT_MARKER: &str = ".victory-root";
+ 
+ /// The source tree this binary was compiled from.
+ fn compiled_workspace_root() -> PathBuf {
+-    // crates/victory-core -> workspace root
+-    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
++    // crates/victory-core -> workspace root. Built on Linux (cross-compiled)
++    // and run under Wine, this is a Unix path: its `Z:` form names it from
++    // any current drive.
++    crate::wine::windows_path(Path::new(env!("CARGO_MANIFEST_DIR"))).join("..").join("..")
+ }
+ 
+ #[derive(Debug, thiserror::Error)]
+diff --git a/crates/victory-core/src/wine.rs b/crates/victory-core/src/wine.rs
+new file mode 100644
+index 0000000..fd0f1c8
+--- /dev/null
++++ b/crates/victory-core/src/wine.rs
+@@ -0,0 +1,175 @@
++//! Whether this Windows program runs under Wine (Proton, umu-launcher, plain
++//! Wine), and what Wine says of itself. Every behaviour that must differ under
++//! Wine asks [`is_wine`], so one switch turns all of it on or off:
++//!
++//! `VICTORY_PROTON=1`: behave as under Wine whatever the detection says;
++//! `VICTORY_PROTON=0`: behave as on Windows even under Wine; unset (or any
++//! other value): detect. Detection is Wine's own ntdll export
++//! `wine_get_version`, which Windows' ntdll does not have. The override is
++//! for testing either path; under real Wine, `VICTORY_PROTON=0` brings back
++//! the Windows paths with their costs there (docs/proton-audit.md).
++//!
++//! Nothing here runs title code or changes anything; it only reads.
++
++use std::path::{Path, PathBuf};
++use std::sync::OnceLock;
++
++/// What Wine says of itself ([`host`]).
++#[derive(Debug, Clone, Default)]
++pub struct WineHost {
++    /// `wine_get_version`, e.g. `10.0`.
++    pub version: String,
++    /// `wine_get_build_id`, e.g. `wine-10.0 (Proton-10.0-3)`, where exported.
++    pub build: Option<String>,
++    /// `wine_get_host_version`: the Unix system and its release, e.g.
++    /// `Linux` and `6.17.8-2-cachyos`.
++    pub system: Option<String>,
++    pub release: Option<String>,
++}
++
++/// Wine's own description of itself, if this process runs under Wine
++/// (whatever `VICTORY_PROTON` says): looked up once.
++pub fn host() -> Option<&'static WineHost> {
++    static HOST: OnceLock<Option<WineHost>> = OnceLock::new();
++    HOST.get_or_init(detect).as_ref()
++}
++
++/// Whether Proton-specific behaviour is on: `VICTORY_PROTON` if it is `0` or
++/// `1` (read once), else whether Wine was detected ([`host`]). Always false
++/// in a build for another OS than Windows (the tests' host).
++pub fn is_wine() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(
++        || match std::env::var("VICTORY_PROTON").as_deref().map(str::trim) {
++            Ok("1") => cfg!(windows),
++            Ok("0") => false,
++            _ => host().is_some(),
++        },
++    )
++}
++
++/// One line for the log saying what was detected and the environment that
++/// matters under Proton (NVAPI, the Proton build the launcher used); `None`
++/// on Windows. (Logged by `victory-gpu`'s `proton` module: this crate has no
++/// logger of its own.)
++pub fn describe() -> Option<String> {
++    let host = host()?;
++    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
++    Some(format!(
++        "Wine {} (build {}) on {} {}; Proton {}; PROTON_ENABLE_NVAPI={} DXVK_ENABLE_NVAPI={}; Proton paths {} (VICTORY_PROTON=0|1 overrides)",
++        host.version,
++        host.build.as_deref().unwrap_or("-"),
++        host.system.as_deref().unwrap_or("-"),
++        host.release.as_deref().unwrap_or("-"),
++        env("PROTONPATH")
++            .or_else(|| env("STEAM_COMPAT_TOOL_PATHS"))
++            .as_deref()
++            .unwrap_or("-"),
++        env("PROTON_ENABLE_NVAPI").as_deref().unwrap_or("unset"),
++        env("DXVK_ENABLE_NVAPI").as_deref().unwrap_or("unset"),
++        if is_wine() { "on" } else { "off" },
++    ))
++}
++
++/// `path` as Windows code under Wine reads it: an absolute Unix path
++/// (`/home/me/x`) becomes `Z:\home\me\x`, since Wine and Proton map `Z:` to
++/// `/`. Anything else, and everything when not [`is_wine`], is returned as
++/// it is. (A bare Unix path means "the root of the current drive" to Windows
++/// code, which is right only while the current folder is on `Z:`.)
++pub fn windows_path(path: &Path) -> PathBuf {
++    if !is_wine() {
++        return path.to_path_buf();
++    }
++    match path.to_str().and_then(unix_to_dos) {
++        Some(dos) => PathBuf::from(dos),
++        None => path.to_path_buf(),
++    }
++}
++
++/// `Z:` + the path with `\` for `/`, for an absolute Unix path (one `/`
++/// first, not two: `//server/share` is a Windows UNC name).
++pub fn unix_to_dos(path: &str) -> Option<String> {
++    (path.starts_with('/') && !path.starts_with("//"))
++        .then(|| format!("Z:{}", path.replace('/', "\\")))
++}
++
++#[cfg(windows)]
++fn detect() -> Option<WineHost> {
++    use std::ffi::{CStr, c_char, c_void};
++    #[link(name = "kernel32")]
++    unsafe extern "system" {
++        fn GetModuleHandleA(name: *const c_char) -> *mut c_void;
++        fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
++    }
++    type Text = unsafe extern "C" fn() -> *const c_char;
++    type HostVersion = unsafe extern "C" fn(*mut *const c_char, *mut *const c_char);
++    let text = |p: *const c_char| {
++        // SAFETY: Wine returns static NUL-terminated strings, or null.
++        (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
++    };
++    // SAFETY: plain lookups in ntdll, which every process has loaded; the
++    // exports' signatures are Wine's (`include/wine/library.h`, ntdll.spec).
++    unsafe {
++        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr());
++        if ntdll.is_null() {
++            return None;
++        }
++        let version = GetProcAddress(ntdll, c"wine_get_version".as_ptr());
++        if version.is_null() {
++            return None;
++        }
++        let version: Text = std::mem::transmute(version);
++        let build = GetProcAddress(ntdll, c"wine_get_build_id".as_ptr());
++        let build = (!build.is_null()).then(|| std::mem::transmute::<*mut c_void, Text>(build));
++        let mut host = WineHost {
++            version: text(version()).unwrap_or_default(),
++            build: build.and_then(|f| text(f())),
++            ..Default::default()
++        };
++        let host_version = GetProcAddress(ntdll, c"wine_get_host_version".as_ptr());
++        if !host_version.is_null() {
++            let host_version: HostVersion = std::mem::transmute(host_version);
++            let (mut system, mut release) = (std::ptr::null(), std::ptr::null());
++            host_version(&mut system, &mut release);
++            host.system = text(system);
++            host.release = text(release);
++        }
++        Some(host)
++    }
++}
++
++#[cfg(not(windows))]
++fn detect() -> Option<WineHost> {
++    None
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn unix_paths_become_drive_z() {
++        assert_eq!(
++            unix_to_dos("/home/me/Games/dump").as_deref(),
++            Some(r"Z:\home\me\Games\dump")
++        );
++        assert_eq!(unix_to_dos("/").as_deref(), Some(r"Z:\"));
++        // Windows paths, UNC names and relative paths are left alone.
++        assert_eq!(unix_to_dos(r"D:\Games\dump"), None);
++        assert_eq!(unix_to_dos("//server/share"), None);
++        assert_eq!(unix_to_dos("relative/dir"), None);
++        assert_eq!(unix_to_dos(r"Z:\already"), None);
++    }
++
++    #[test]
++    fn nothing_changes_off_wine() {
++        // The tests run on the build host, never under Wine.
++        if host().is_none() && std::env::var_os("VICTORY_PROTON").is_none() {
++            assert!(!is_wine());
++            assert_eq!(
++                windows_path(Path::new("/home/me")),
++                PathBuf::from("/home/me")
++            );
++        }
++    }
++}
+diff --git a/crates/victory-gpu/Cargo.toml b/crates/victory-gpu/Cargo.toml
+index b902ca5..2370647 100644
+--- a/crates/victory-gpu/Cargo.toml
++++ b/crates/victory-gpu/Cargo.toml
+@@ -8,6 +8,7 @@ license.workspace = true
+ publish.workspace = true
+ 
+ [dependencies]
++victory-core.workspace = true
+ blake3.workspace = true
+ zlib-rs.workspace = true
+ opus-pure.workspace = true
+diff --git a/crates/victory-gpu/src/ambient.rs b/crates/victory-gpu/src/ambient.rs
+index d2d65ba..1692859 100644
+--- a/crates/victory-gpu/src/ambient.rs
++++ b/crates/victory-gpu/src/ambient.rs
+@@ -212,7 +212,7 @@ fn shade() -> [f32; 2] {
+     })
+ }
+ 
+-const SOURCE: &str = r#"
++pub(crate) const SOURCE: &str = r#"
+ // The depth range is volatile: the keep and mean programs (Radiance, Air)
+ // read no depth, and the table they are given there is the image's, a UAV
+ // (D3D12 debug layer message 646 with a static range).
+@@ -533,7 +533,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
+         // SAFETY: the root signature is inside the shader; plain creations.
+         unsafe {
+             if root.is_none() {
+-                root = Some(device.CreateRootSignature(0, &code)?);
++                root = Some(crate::rootsig::create(device, &code, SOURCE)?);
+             }
+             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                 pRootSignature: std::mem::transmute_copy(&root),
+diff --git a/crates/victory-gpu/src/compose.rs b/crates/victory-gpu/src/compose.rs
+index 84c27ba..f1ec234 100644
+--- a/crates/victory-gpu/src/compose.rs
++++ b/crates/victory-gpu/src/compose.rs
+@@ -10,7 +10,7 @@ use windows::core::{PCSTR, s};
+ 
+ use crate::host::Host;
+ 
+-const SOURCE: &str = r#"
++pub(crate) const SOURCE: &str = r#"
+ #define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+ Texture2D<float4> scene : register(t0);
+ Texture2D<float4> over : register(t1);
+@@ -76,7 +76,7 @@ impl Composer {
+                 std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
+             };
+             let device = &host.device;
+-            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes(&vs))?;
++            let root: ID3D12RootSignature = crate::rootsig::create(device, bytes(&vs), SOURCE)?;
+             let code = |b: &ID3DBlob| D3D12_SHADER_BYTECODE {
+                 pShaderBytecode: b.GetBufferPointer(),
+                 BytecodeLength: b.GetBufferSize(),
+diff --git a/crates/victory-gpu/src/cores.rs b/crates/victory-gpu/src/cores.rs
+index b0a6e13..a79b2e0 100644
+--- a/crates/victory-gpu/src/cores.rs
++++ b/crates/victory-gpu/src/cores.rs
+@@ -106,6 +106,9 @@ fn ask(what: &str, from: u32) {
+     let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), fast.as_ptr(), fast.len() as u32) };
+     if ok == 0 {
+         tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on the fast cores");
++    } else if victory_core::wine::is_wine() {
++        // Wine's SetThreadSelectedCpuSets is a stub that succeeds.
++        tracing::info!(what, fast = fast.len(), of, "fast cores asked for; under Wine the request does nothing (taskset does)");
+     } else {
+         tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
+     }
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index f118ee9..18a9b5a 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -2369,8 +2369,15 @@ pub(crate) fn probe_view_limit() {
+             RAW_TWINS
+         } else if fits(UNCAPPED_VIEWS) {
+             UNCAPPED_VIEWS
+-        } else {
++        } else if !victory_core::wine::is_wine() || fits(PORTABLE_VIEWS) {
+             PORTABLE_VIEWS
++        } else {
++            // vkd3d-proton takes its limit from the Vulkan driver's; where
++            // even D3D12's tier-2 1,000,000 does not fit, the largest heap
++            // that does (in steps of 2^16 views).
++            let most = (1..PORTABLE_VIEWS >> 16).rev().map(|k| k << 16).find(|&n| fits(n)).unwrap_or(1 << 16);
++            tracing::warn!(views = most, "the host refuses a view heap of 1,000,000 views; view heaps take the most it allows");
++            most
+         };
+         tracing::info!(
+             views,
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 8a9632d..6cc3326 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -1752,12 +1752,12 @@ struct TwinUse {
+ /// the host turns the same float into the same 24 bits. The step divided
+ /// by 65535 is another float for 512 of the 65,536 steps (none under 257),
+ /// and lands in another 24-bit step for 127 of them (none under 385).
+-const PLANE_CORNERS: &str = r#"
++pub(crate) const PLANE_CORNERS: &str = r#"
+ float4 corner(uint i : SV_VertexID) : SV_Position {
+     return float4(float(i & 1) * 4.0 - 1.0, float(i >> 1) * 4.0 - 1.0, 0.0, 1.0);
+ }
+ "#;
+-const PLANE_STEPS: &str = r#"
++pub(crate) const PLANE_STEPS: &str = r#"
+ #define RS "DescriptorTable(SRV(t0), visibility = SHADER_VISIBILITY_PIXEL)"
+ Texture2DArray<uint> twin : register(t0);
+ [RootSignature(RS)]
+@@ -1765,7 +1765,7 @@ float plane(float4 p : SV_Position) : SV_Depth {
+     return float(twin.Load(int4(int2(p.xy), 0, 0))) * asfloat(0x37800080);
+ }
+ "#;
+-const PLANE_FLOATS: &str = r#"
++pub(crate) const PLANE_FLOATS: &str = r#"
+ #define RS "DescriptorTable(SRV(t0), visibility = SHADER_VISIBILITY_PIXEL)"
+ Texture2DArray<float> twin : register(t0);
+ [RootSignature(RS)]
+@@ -1964,7 +1964,7 @@ impl PlanePass {
+         // SAFETY: the root signature is inside the pixel shader; the
+         // description points at live data and never releases its pointer.
+         unsafe {
+-            let root: ID3D12RootSignature = device.CreateRootSignature(0, &ps[..])?;
++            let root: ID3D12RootSignature = crate::rootsig::create(device, &ps[..], source)?;
+             let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                 pRootSignature: std::mem::transmute_copy(&root),
+                 VS: code(&vs[..]),
+@@ -4842,7 +4842,7 @@ pub(crate) mod aurora;
+ mod menu;
+ mod panel;
+ mod place;
+-mod send;
++pub(crate) mod send;
+ pub(crate) use send::{goes_as_words, words_under};
+ #[cfg(feature = "diagnostics")]
+ pub(crate) mod spans;
+@@ -5383,7 +5383,7 @@ impl Host {
+         // shader.
+         unsafe {
+             let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+-            let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
++            let root: ID3D12RootSignature = crate::rootsig::create(&self.device, bytes, CARD_COMPARE)?;
+             let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                 pRootSignature: std::mem::transmute_copy(&root),
+                 CS: D3D12_SHADER_BYTECODE {
+diff --git a/crates/victory-gpu/src/host/awake.rs b/crates/victory-gpu/src/host/awake.rs
+index 14f6ea5..574b23b 100644
+--- a/crates/victory-gpu/src/host/awake.rs
++++ b/crates/victory-gpu/src/host/awake.rs
+@@ -22,7 +22,7 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
+ use windows::core::Interface;
+ 
+ /// About 2 ms at full clocks: 500 sends a second.
+-const COUNT: &str = r#"
++pub(crate) const COUNT: &str = r#"
+ #define RS "UAV(u0)"
+ RWByteAddressBuffer sum : register(u0);
+ [RootSignature(RS)]
+@@ -126,7 +126,7 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
+     // root signature is inside it. Two closed lists, sent in turn, whose
+     // objects live until what was sent last has run.
+     unsafe {
+-        let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
++        let root: ID3D12RootSignature = crate::rootsig::create(device, &code, COUNT)?;
+         let pso: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+             pRootSignature: std::mem::transmute_copy(&root),
+             CS: D3D12_SHADER_BYTECODE {
+diff --git a/crates/victory-gpu/src/host/menu.rs b/crates/victory-gpu/src/host/menu.rs
+index 8ea23cd..a2e1331 100644
+--- a/crates/victory-gpu/src/host/menu.rs
++++ b/crates/victory-gpu/src/host/menu.rs
+@@ -808,6 +808,20 @@ impl Menu {
+     /// Starts the launcher again in a new console, a few seconds on, and ends this run.
+     /// `preload`: the launcher makes every shader first (`VICTORY_PRELOAD=1`, for that start alone).
+     fn restart(&mut self, preload: bool) {
++        // `VICTORY_RESTART_EXIT_CODE=<n>` (scripts/play-nvidia.sh sets it; Wine
++        // has no PowerShell to start a launcher with): this run ends with exit
++        // code n, or n + 1 to preload first, and the launcher that waits for
++        // it starts the game again. Unset: as below.
++        if let Some(code) = std::env::var("VICTORY_RESTART_EXIT_CODE").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
++            let code = code + u32::from(preload);
++            tracing::info!(code, preload, "settings menu: ending this run for the launcher to start it again");
++            // SAFETY: this process, with nothing of its own left to save (as below).
++            unsafe {
++                use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
++                TerminateProcess(GetCurrentProcess(), code);
++            }
++            std::process::exit(code as i32);
++        }
+         let Some(play) = std::env::var_os("VICTORY_MENU_PLAY") else {
+             self.note = "SAVED. START THE LAUNCHER AGAIN YOURSELF".to_owned();
+             return;
+diff --git a/crates/victory-gpu/src/host/send.rs b/crates/victory-gpu/src/host/send.rs
+index 68e9967..01c8567 100644
+--- a/crates/victory-gpu/src/host/send.rs
++++ b/crates/victory-gpu/src/host/send.rs
+@@ -60,7 +60,7 @@ pub(crate) fn words_under() -> bool {
+     *ON.get_or_init(|| own() && std::env::var_os("VICTORY_UNDER_WORDS").is_none_or(|v| v != "0"))
+ }
+ 
+-const SCATTER: &str = r#"
++pub(crate) const SCATTER: &str = r#"
+ #define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0)"
+ cbuffer Part : register(b0) { uint at; uint count; };
+ ByteAddressBuffer pairs : register(t0);
+@@ -86,7 +86,7 @@ fn pass(host: &Host) -> Option<&'static Pass> {
+         // SAFETY: the code lives through the calls; the root signature is
+         // inside it.
+         unsafe {
+-            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
++            let root: ID3D12RootSignature = crate::rootsig::create(&host.device, &code, SCATTER).ok()?;
+             let pso: ID3D12PipelineState = host
+                 .device
+                 .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+diff --git a/crates/victory-gpu/src/host/upcheck.rs b/crates/victory-gpu/src/host/upcheck.rs
+index c50daf1..4506e4d 100644
+--- a/crates/victory-gpu/src/host/upcheck.rs
++++ b/crates/victory-gpu/src/host/upcheck.rs
+@@ -38,7 +38,7 @@ pub(crate) fn on() -> bool {
+ /// be alike) and `new` (what the title has there now). Where the two are
+ /// equal and the card's word is another one, it is counted, and the first
+ /// found is kept: its offset, the card's value, the CPU's.
+-const SOURCE: &str = r#"
++pub(crate) const SOURCE: &str = r#"
+ #define RS "RootConstants(num32BitConstants=5, b0), SRV(t0), SRV(t1), UAV(u0)"
+ cbuffer Look : register(b0) { uint at; uint words; uint was; uint now; uint found_at; };
+ ByteAddressBuffer card : register(t0);
+@@ -72,7 +72,7 @@ fn pass(host: &Host) -> Option<&'static Pass> {
+         // SAFETY: the code lives through the calls; the root signature is
+         // inside it.
+         unsafe {
+-            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
++            let root: ID3D12RootSignature = crate::rootsig::create(&host.device, &code, SOURCE).ok()?;
+             let pso: ID3D12PipelineState = host
+                 .device
+                 .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+diff --git a/crates/victory-gpu/src/indirect.rs b/crates/victory-gpu/src/indirect.rs
+index 4d7a132..92e47aa 100644
+--- a/crates/victory-gpu/src/indirect.rs
++++ b/crates/victory-gpu/src/indirect.rs
+@@ -43,7 +43,7 @@ use crate::host::{HostList, host, transition};
+ pub(crate) mod batch;
+ pub(crate) mod merge;
+ 
+-const SOURCE: &str = r#"
++pub(crate) const SOURCE: &str = r#"
+ #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+ cbuffer Record : register(b0) {
+     uint kind;
+@@ -282,21 +282,29 @@ fn widest(amd: bool) -> u32 {
+     if amd && on { 1 << 20 } else { 65_535 }
+ }
+ 
++/// The clamp's HLSL as it is compiled: `source` with its two settings
++/// ([`widest`], [`rest`]) before it.
++pub(crate) fn clamp_source(source: &str, amd: bool) -> String {
++    format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd), rest())
++}
++
+ /// Whether `device` is an AMD card's.
++/// DXGI's vendor ID on Windows; under Wine the card's own, which DXVK hides
++/// without NVAPI; `VICTORY_GPU_VENDOR` overrides (`crate::vendor`).
+ pub(crate) fn amd(device: &ID3D12Device) -> bool {
+-    vendor(device) == Some(0x1002)
++    crate::vendor::of(device) == crate::vendor::Vendor::Amd
+ }
+ 
+-/// The PCI vendor of the device's adapter (0x1002 AMD, 0x10DE NVIDIA).
++/// The PCI vendor of the device's adapter (0x1002 AMD, 0x10DE NVIDIA), as
++/// [`crate::vendor::of`] finds it: under Wine without NVAPI DXGI reports an
++/// NVIDIA card as AMD, and the RDNA paths must not be taken on it.
+ pub(crate) fn vendor(device: &ID3D12Device) -> Option<u32> {
+-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
+-    // SAFETY: plain queries.
+-    unsafe {
+-        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+-            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
+-            .and_then(|a| a.GetDesc1())
+-            .ok()
+-            .map(|d| d.VendorId)
++    use crate::vendor::Vendor;
++    match crate::vendor::of(device) {
++        Vendor::Nvidia => Some(0x10DE),
++        Vendor::Amd => Some(0x1002),
++        Vendor::Intel => Some(0x8086),
++        Vendor::Other => None,
+     }
+ }
+ 
+@@ -311,7 +319,9 @@ fn rest() -> u32 {
+ /// The clamp compiled from `source` (ours, or in the benchmark the one it
+ /// replaced).
+ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
++    #[cfg(feature = "diagnostics")]
++    let batched = source == batch::SOURCE;
++    let source = &clamp_source(source, amd(device));
+     let mut code: Option<ID3DBlob> = None;
+     let mut errors: Option<ID3DBlob> = None;
+     // SAFETY: the source and names live through the call; out pointers ours.
+@@ -348,7 +358,7 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
+     unsafe {
+         let bytes =
+             std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+-        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
++        let root: ID3D12RootSignature = crate::rootsig::create(device, bytes, source)?;
+         let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+             pRootSignature: std::mem::transmute_copy(&root),
+             CS: D3D12_SHADER_BYTECODE {
+diff --git a/crates/victory-gpu/src/inplace.rs b/crates/victory-gpu/src/inplace.rs
+index 4bb00c4..0fdaa9d 100644
+--- a/crates/victory-gpu/src/inplace.rs
++++ b/crates/victory-gpu/src/inplace.rs
+@@ -767,7 +767,7 @@ impl Rig {
+             D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("inplace"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, None)?;
+             let code = code.ok_or_else(windows::core::Error::empty)?;
+             let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+-            let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
++            let root: ID3D12RootSignature = crate::rootsig::create(&self.device, bytes, SOURCE)?;
+             let pso = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                 pRootSignature: std::mem::transmute_copy(&root),
+                 CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index 6906f16..4728a45 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -137,6 +137,14 @@ pub mod timeline;
+ pub mod titlewrite;
+ #[cfg(windows)]
+ mod upload;
++/// Wine and Proton: what a run says of the Wine it runs on.
++#[cfg(windows)]
++pub mod proton;
++/// Helper shaders' root signatures when the HLSL compiler leaves them out.
++mod rootsig;
++/// The host card's vendor (`VICTORY_GPU_VENDOR`).
++#[cfg(windows)]
++pub mod vendor;
+ #[cfg(windows)]
+ mod watch;
+ #[cfg(windows)]
+@@ -158,6 +166,14 @@ pub use host::leila::{Actions as LeilaActions, Ask as LeilaAsk, Status as LeilaS
+ #[cfg(windows)]
+ pub use upload::reserve_space as reserve_upload_space;
+ 
++/// `victory hlsl-check`: every helper shader through the system's HLSL
++/// compiler, and whether its root signature can be made (with `device`, on
++/// the host device). One line each.
++#[cfg(windows)]
++pub fn hlsl_check(device: bool) -> Vec<String> {
++    rootsig::check(device)
++}
++
+ /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
+ /// off while the title runs (`ab`).
+ #[cfg(all(windows, feature = "diagnostics"))]
+diff --git a/crates/victory-gpu/src/proton.rs b/crates/victory-gpu/src/proton.rs
+new file mode 100644
+index 0000000..473170a
+--- /dev/null
++++ b/crates/victory-gpu/src/proton.rs
+@@ -0,0 +1,185 @@
++//! What a run under Wine (Proton) says about itself, beside the Windows run's
++//! lines: what Wine it is, which kind of write watching Wine gives (the cost
++//! of noticing the title's writes, docs/proton-audit.md L9), and how close the
++//! process comes to Linux's limit on memory mappings (L11). Nothing here runs
++//! on Windows, or under Wine with `VICTORY_PROTON=0`; nothing here changes
++//! what the layer does.
++
++use std::time::{Duration, Instant};
++
++/// Logs, once, what Wine says of itself and measures its write watching.
++/// Under Wine only; cheap (about 16 MiB touched twice).
++pub fn log_start() {
++    static ONCE: std::sync::Once = std::sync::Once::new();
++    ONCE.call_once(|| {
++        let Some(line) = victory_core::wine::describe() else {
++            return;
++        };
++        tracing::info!("{line}");
++        if victory_core::wine::is_wine() {
++            write_watch_test();
++        }
++    });
++}
++
++/// Writes a page of each of 4,096 pages of write-watched memory after the
++/// watch was reset, and a second time without: the difference is what a
++/// first write costs. Wine gives write watches in the kernel (userfaultfd
++/// with asynchronous write protection and `PAGEMAP_SCAN`, Linux 6.7 and a
++/// Wine built with them): a minor fault in the kernel, well under 2 us. Or it
++/// write-protects the pages and takes a signal for each first write: several
++/// us each, under one lock for the whole process, and a split mapping each.
++/// Also checks that the watch named every page written.
++fn write_watch_test() {
++    use windows_sys::Win32::System::Memory::{
++        GetWriteWatch, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, ResetWriteWatch,
++        VirtualAlloc, VirtualFree,
++    };
++    const MEM_WRITE_WATCH: u32 = 0x20_0000;
++    const PAGES: usize = 4096;
++    const PAGE: usize = 4096;
++    let size = PAGES * PAGE;
++    // SAFETY: a fresh allocation of ours, written only inside, freed at the end.
++    unsafe {
++        let at = VirtualAlloc(
++            std::ptr::null(),
++            size,
++            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
++            PAGE_READWRITE,
++        )
++        .cast::<u8>();
++        if at.is_null() {
++            tracing::warn!(error = %std::io::Error::last_os_error(), "write watch test: no write-watched memory");
++            return;
++        }
++        let touch = |value: u8| {
++            let began = Instant::now();
++            for page in 0..PAGES {
++                at.add(page * PAGE).write_volatile(value);
++            }
++            began.elapsed()
++        };
++        touch(1); // the pages are there now
++        ResetWriteWatch(at.cast(), size);
++        let watched = touch(2);
++        let plain = touch(3);
++        let mut found = vec![std::ptr::null_mut(); PAGES + 1];
++        let (mut count, mut granularity) = (found.len(), 0u32);
++        let asked = GetWriteWatch(
++            0,
++            at.cast(),
++            size,
++            found.as_mut_ptr(),
++            &mut count,
++            &mut granularity,
++        );
++        VirtualFree(at.cast(), 0, MEM_RELEASE);
++        let per_page = watched.saturating_sub(plain).as_secs_f64() * 1e6 / PAGES as f64;
++        let kernel = per_page < 1.5;
++        tracing::info!(
++            first_write_us = format!("{per_page:.2}"),
++            pages = PAGES,
++            noticed = if asked == 0 { count } else { 0 },
++            "Wine write watches: {}",
++            if kernel {
++                "in the kernel (userfaultfd), cheap"
++            } else {
++                "by write protection and a signal per first write"
++            }
++        );
++        if !kernel {
++            tracing::warn!(
++                "every first write of the title to its GPU memory after a copy costs a signal here ({per_page:.1} us; \
++                 several thousand a frame). Kernel write watches make them cheap: Linux 6.7 or later and a Wine \
++                 that has them (upstream since 10.7, commit c52eab90; current proton-cachyos and GE-Proton builds \
++                 are expected to)"
++            );
++        }
++        if asked != 0 || count < PAGES {
++            tracing::warn!(
++                noticed = count,
++                of = PAGES,
++                "write watches did not name every page written: the GPU may read stale title data"
++            );
++        }
++    }
++}
++
++/// Under Wine, starts a thread that looks at the process's memory mappings
++/// every 10 s and warns once past half and past four fifths of
++/// `vm.max_map_count`: past it Linux refuses new mappings and protection
++/// changes, and title memory is then not mapped, or a write to it not
++/// noticed. (Each view of the title's memory is a mapping of its own, and so
++/// is each guarded block inside one.)
++pub fn watch_map_count() {
++    static ONCE: std::sync::Once = std::sync::Once::new();
++    if !victory_core::wine::is_wine() {
++        return;
++    }
++    ONCE.call_once(|| {
++        let _ = std::thread::Builder::new().name("victory map count".into()).spawn(|| {
++            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
++            // SAFETY: this thread's own priority.
++            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
++            let Some(limit) = std::fs::read_to_string(r"Z:\proc\sys\vm\max_map_count")
++                .ok()
++                .and_then(|t| t.trim().parse::<u64>().ok())
++            else {
++                tracing::info!("no vm.max_map_count to watch (Z:\\proc not readable)");
++                return;
++            };
++            let mut said = 0u64;
++            let mut first = true;
++            loop {
++                let Some(count) = mappings() else { return };
++                if first {
++                    tracing::info!(mappings = count, limit, "memory mappings of the process (vm.max_map_count)");
++                    first = false;
++                }
++                for (share, what) in [(50, "half"), (80, "four fifths")] {
++                    if count * 100 >= limit * share && said < share {
++                        said = share;
++                        tracing::warn!(
++                            mappings = count,
++                            limit,
++                            "the process uses {what} of vm.max_map_count; past it mappings fail. Raise it: \
++                             sudo sysctl -w vm.max_map_count=2147483642 (and in /etc/sysctl.d/ to keep it)"
++                        );
++                    }
++                }
++                std::thread::sleep(Duration::from_secs(10));
++            }
++        });
++    });
++}
++
++/// How many mappings the process has: the lines of `/proc/self/maps`, read
++/// in pieces without keeping them.
++fn mappings() -> Option<u64> {
++    use std::io::Read;
++    let mut file = std::fs::File::open(r"Z:\proc\self\maps").ok()?;
++    let mut buffer = vec![0u8; 1 << 16];
++    let mut lines = 0u64;
++    loop {
++        match file.read(&mut buffer) {
++            Ok(0) => break,
++            Ok(n) => lines += buffer[..n].iter().filter(|&&b| b == b'\n').count() as u64,
++            Err(_) => return None,
++        }
++    }
++    Some(lines)
++}
++
++#[cfg(test)]
++mod tests {
++    /// Under Wine, the process's mappings are read through `Z:\proc` (on
++    /// Windows there is nothing to read, and the test says so).
++    #[test]
++    fn mappings_are_counted_under_wine() {
++        if !victory_core::wine::is_wine() {
++            assert!(super::mappings().is_none());
++            return;
++        }
++        assert!(super::mappings().is_some_and(|n| n > 10));
++    }
++}
+diff --git a/crates/victory-gpu/src/rootsig.rs b/crates/victory-gpu/src/rootsig.rs
+new file mode 100644
+index 0000000..bd14e2a
+--- /dev/null
++++ b/crates/victory-gpu/src/rootsig.rs
+@@ -0,0 +1,1190 @@
++//! Root signatures of our own helper shaders when the system's HLSL compiler
++//! leaves them out (Wine/Proton).
++//!
++//! Every helper shader of the runtime (the indirect-argument clamp, the
++//! interface plane, the light estimate, the copies' compare on the card and
++//! the others) states its root signature in its HLSL source, as
++//! `#define RS "..."` and `[RootSignature(RS)]`, and the root signature is
++//! made from the compiled code (`CreateRootSignature(0, code)`). Microsoft's
++//! compiler puts it there as the code's `RTS0` part. Under Wine, `D3DCompile`
++//! is Wine's own `d3dcompiler_47`, which is vkd3d-shader's HLSL compiler:
++//! that ignores the attribute ("Unrecognized attribute", vkd3d
++//! `libs/vkd3d-shader/hlsl.y`), so the code has no `RTS0` part, the root
++//! signature is refused, and the helper is not made. Without the clamp every
++//! indirect draw and dispatch was dropped.
++//!
++//! [`create`] tries the code first, as before. Only under Wine
++//! (`victory_core::wine::is_wine`), and only when the code has no `RTS0`
++//! part, the `#define RS` string of the shader's own source is read here
++//! ([`parse`]), turned into a version 1.1 description with the flags HLSL
++//! gives by default, serialised and made. On Windows nothing changes.
++//!
++//! The grammar read is the part of HLSL's root signature language the
++//! runtime's shaders use: `RootFlags`, `RootConstants`, root `CBV`, `SRV`
++//! and `UAV`, `DescriptorTable` of `CBV`, `SRV`, `UAV` and `Sampler`
++//! ranges, and `StaticSampler`, with the usual named arguments. Anything
++//! else is refused with a message, and the helper is not made, as before.
++
++/// The `#define RS "..."` string of an HLSL source (the first one).
++pub(crate) fn source_string(source: &str) -> Option<&str> {
++    let at = source.find("#define RS")?;
++    let rest = source[at + "#define RS".len()..].trim_start();
++    let rest = rest.strip_prefix('"')?;
++    Some(&rest[..rest.find('"')?])
++}
++
++/// Whether DXBC or DXIL container `code` has a part named `name`.
++pub(crate) fn has_part(code: &[u8], name: &[u8; 4]) -> bool {
++    let word = |at: usize| {
++        code.get(at..at + 4)
++            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
++    };
++    if code.get(..4) != Some(b"DXBC") {
++        return false;
++    }
++    let Some(count) = word(28) else { return false };
++    (0..count.min(64))
++        .any(|i| word(32 + 4 * i).and_then(|at| code.get(at..at + 4)) == Some(&name[..]))
++}
++
++/// A shader register: kind letter (`b`, `t`, `u`, `s`) and number.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) struct Register {
++    pub kind: char,
++    pub number: u32,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum Kind {
++    Cbv,
++    Srv,
++    Uav,
++    Sampler,
++}
++
++#[derive(Debug, Clone, PartialEq)]
++pub(crate) enum Parameter {
++    Constants {
++        register: u32,
++        space: u32,
++        count: u32,
++        visibility: u32,
++    },
++    Descriptor {
++        kind: Kind,
++        register: u32,
++        space: u32,
++        visibility: u32,
++        flags: Option<u32>,
++    },
++    Table {
++        ranges: Vec<Range>,
++        visibility: u32,
++    },
++}
++
++#[derive(Debug, Clone, PartialEq)]
++pub(crate) struct Range {
++    pub kind: Kind,
++    pub register: u32,
++    pub space: u32,
++    /// `u32::MAX`: unbounded.
++    pub count: u32,
++    /// `u32::MAX`: appended after the range before.
++    pub offset: u32,
++    pub flags: Option<u32>,
++}
++
++#[derive(Debug, Clone, PartialEq)]
++pub(crate) struct Sampler {
++    pub register: u32,
++    pub space: u32,
++    pub visibility: u32,
++    pub filter: u32,
++    pub address: [u32; 3],
++    pub mip_lod_bias: f32,
++    pub max_anisotropy: u32,
++    pub comparison: u32,
++    pub border: u32,
++    pub min_lod: f32,
++    pub max_lod: f32,
++}
++
++/// A root signature as its HLSL string says it.
++#[derive(Debug, Clone, Default, PartialEq)]
++pub(crate) struct RootSignature {
++    pub flags: u32,
++    pub parameters: Vec<Parameter>,
++    pub samplers: Vec<Sampler>,
++}
++
++#[derive(Debug, Clone, PartialEq)]
++enum Token {
++    Word(String),
++    Number(f64),
++    Open,
++    Close,
++    Comma,
++    Equals,
++    Bar,
++}
++
++fn tokens(text: &str) -> Result<Vec<Token>, String> {
++    let mut out = Vec::new();
++    let chars: Vec<char> = text.chars().collect();
++    let mut i = 0;
++    while i < chars.len() {
++        let c = chars[i];
++        match c {
++            ' ' | '\t' | '\r' | '\n' => i += 1,
++            '(' | ')' | ',' | '=' | '|' => {
++                out.push(match c {
++                    '(' => Token::Open,
++                    ')' => Token::Close,
++                    ',' => Token::Comma,
++                    '=' => Token::Equals,
++                    _ => Token::Bar,
++                });
++                i += 1;
++            }
++            c if c.is_ascii_alphabetic() || c == '_' => {
++                let start = i;
++                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
++                    i += 1;
++                }
++                out.push(Token::Word(chars[start..i].iter().collect()));
++            }
++            c if c.is_ascii_digit() || c == '-' || c == '+' || c == '.' => {
++                let start = i;
++                i += 1;
++                while i < chars.len()
++                    && (chars[i].is_ascii_alphanumeric()
++                        || chars[i] == '.'
++                        || chars[i] == '-'
++                        || chars[i] == '+')
++                {
++                    i += 1;
++                }
++                let word: String = chars[start..i].iter().collect();
++                let word = word.trim_end_matches(['f', 'F']);
++                let value = match word.strip_prefix("0x").or_else(|| word.strip_prefix("0X")) {
++                    Some(hex) => u64::from_str_radix(hex, 16).map(|v| v as f64).ok(),
++                    None => word.parse::<f64>().ok(),
++                };
++                out.push(Token::Number(
++                    value.ok_or_else(|| format!("not a number: {word}"))?,
++                ));
++            }
++            other => return Err(format!("unexpected '{other}'")),
++        }
++    }
++    Ok(out)
++}
++
++/// A clause `Name(args)`; an argument is a register, `name = value` (a
++/// value may be `A | B`), or a nested clause.
++#[derive(Debug, Clone)]
++enum Item {
++    Clause(Clause),
++    Register(Register),
++    Named(String, Vec<Value>),
++}
++
++#[derive(Debug, Clone)]
++enum Value {
++    Word(String),
++    Number(f64),
++}
++
++#[derive(Debug, Clone)]
++struct Clause {
++    name: String,
++    items: Vec<Item>,
++}
++
++struct Reader {
++    tokens: Vec<Token>,
++    at: usize,
++}
++
++impl Reader {
++    fn peek(&self) -> Option<&Token> {
++        self.tokens.get(self.at)
++    }
++
++    fn next(&mut self) -> Option<Token> {
++        let t = self.tokens.get(self.at).cloned();
++        self.at += 1;
++        t
++    }
++
++    fn expect(&mut self, want: Token) -> Result<(), String> {
++        match self.next() {
++            Some(t) if t == want => Ok(()),
++            got => Err(format!("expected {want:?}, found {got:?}")),
++        }
++    }
++
++    fn clauses(&mut self) -> Result<Vec<Clause>, String> {
++        let mut out = Vec::new();
++        while self.peek().is_some() {
++            out.push(self.clause()?);
++            match self.peek() {
++                Some(Token::Comma) => {
++                    self.next();
++                }
++                None => break,
++                got => return Err(format!("expected ',' between clauses, found {got:?}")),
++            }
++        }
++        Ok(out)
++    }
++
++    fn clause(&mut self) -> Result<Clause, String> {
++        let Some(Token::Word(name)) = self.next() else {
++            return Err("expected a clause name".into());
++        };
++        self.expect(Token::Open)?;
++        let mut items = Vec::new();
++        if self.peek() == Some(&Token::Close) {
++            self.next();
++            return Ok(Clause { name, items });
++        }
++        loop {
++            items.push(self.item()?);
++            match self.next() {
++                Some(Token::Comma) => continue,
++                Some(Token::Close) => break,
++                got => return Err(format!("in {name}: expected ',' or ')', found {got:?}")),
++            }
++        }
++        Ok(Clause { name, items })
++    }
++
++    fn item(&mut self) -> Result<Item, String> {
++        match (
++            self.tokens.get(self.at).cloned(),
++            self.tokens.get(self.at + 1).cloned(),
++        ) {
++            (Some(Token::Word(_)), Some(Token::Open)) => Ok(Item::Clause(self.clause()?)),
++            (Some(Token::Word(name)), Some(Token::Equals)) => {
++                self.at += 2;
++                let mut values = vec![self.value()?];
++                while self.peek() == Some(&Token::Bar) {
++                    self.next();
++                    values.push(self.value()?);
++                }
++                Ok(Item::Named(name.to_ascii_lowercase(), values))
++            }
++            (Some(Token::Word(word)), next)
++                if next != Some(Token::Bar) && register(&word).is_some() =>
++            {
++                self.next();
++                register(&word)
++                    .map(Item::Register)
++                    .ok_or_else(|| format!("not a register: {word}"))
++            }
++            (Some(Token::Word(_) | Token::Number(_)), _) => {
++                // A bare value, or flags `A | B` (`RootFlags(0)`,
++                // `RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT | ...)`).
++                let mut values = vec![self.value()?];
++                while self.peek() == Some(&Token::Bar) {
++                    self.next();
++                    values.push(self.value()?);
++                }
++                Ok(Item::Named("value".into(), values))
++            }
++            (got, _) => Err(format!("unexpected {got:?}")),
++        }
++    }
++
++    fn value(&mut self) -> Result<Value, String> {
++        match self.next() {
++            Some(Token::Word(w)) => Ok(Value::Word(w)),
++            Some(Token::Number(n)) => Ok(Value::Number(n)),
++            got => Err(format!("expected a value, found {got:?}")),
++        }
++    }
++}
++
++fn register(word: &str) -> Option<Register> {
++    let mut chars = word.chars();
++    let kind = chars.next()?.to_ascii_lowercase();
++    let number = chars.as_str().parse().ok()?;
++    matches!(kind, 'b' | 't' | 'u' | 's').then_some(Register { kind, number })
++}
++
++/// The flags or enumerators of `values`, or'ed, by `names`.
++fn flags(values: &[Value], names: &[(&str, u32)]) -> Result<u32, String> {
++    values.iter().try_fold(0, |all, v| {
++        let one = match v {
++            Value::Number(n) => *n as u32,
++            Value::Word(w) => names
++                .iter()
++                .find(|(name, _)| name.eq_ignore_ascii_case(w))
++                .map(|(_, bits)| *bits)
++                .ok_or_else(|| format!("unknown value {w}"))?,
++        };
++        Ok(all | one)
++    })
++}
++
++fn number(values: &[Value]) -> Result<f64, String> {
++    match values {
++        [Value::Number(n)] => Ok(*n),
++        [Value::Word(w)] if w.eq_ignore_ascii_case("unbounded") => Ok(u32::MAX as f64),
++        [Value::Word(w)] if w.eq_ignore_ascii_case("DESCRIPTOR_RANGE_OFFSET_APPEND") => {
++            Ok(u32::MAX as f64)
++        }
++        other => Err(format!("expected a number, found {other:?}")),
++    }
++}
++
++const VISIBILITY: &[(&str, u32)] = &[
++    ("SHADER_VISIBILITY_ALL", 0),
++    ("SHADER_VISIBILITY_VERTEX", 1),
++    ("SHADER_VISIBILITY_HULL", 2),
++    ("SHADER_VISIBILITY_DOMAIN", 3),
++    ("SHADER_VISIBILITY_GEOMETRY", 4),
++    ("SHADER_VISIBILITY_PIXEL", 5),
++    ("SHADER_VISIBILITY_AMPLIFICATION", 6),
++    ("SHADER_VISIBILITY_MESH", 7),
++];
++
++const ROOT_FLAGS: &[(&str, u32)] = &[
++    ("ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT", 0x1),
++    ("DENY_VERTEX_SHADER_ROOT_ACCESS", 0x2),
++    ("DENY_HULL_SHADER_ROOT_ACCESS", 0x4),
++    ("DENY_DOMAIN_SHADER_ROOT_ACCESS", 0x8),
++    ("DENY_GEOMETRY_SHADER_ROOT_ACCESS", 0x10),
++    ("DENY_PIXEL_SHADER_ROOT_ACCESS", 0x20),
++    ("ALLOW_STREAM_OUTPUT", 0x40),
++    ("LOCAL_ROOT_SIGNATURE", 0x80),
++    ("DENY_AMPLIFICATION_SHADER_ROOT_ACCESS", 0x100),
++    ("DENY_MESH_SHADER_ROOT_ACCESS", 0x200),
++    ("CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED", 0x400),
++    ("SAMPLER_HEAP_DIRECTLY_INDEXED", 0x800),
++];
++
++/// `D3D12_DESCRIPTOR_RANGE_FLAGS` and `D3D12_ROOT_DESCRIPTOR_FLAGS` (the
++/// latter use the same bits).
++const RANGE_FLAGS: &[(&str, u32)] = &[
++    ("NONE", 0),
++    ("DESCRIPTORS_VOLATILE", 0x1),
++    ("DATA_VOLATILE", 0x2),
++    ("DATA_STATIC_WHILE_SET_AT_EXECUTE", 0x4),
++    ("DATA_STATIC", 0x8),
++    ("DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS", 0x10000),
++];
++
++const FILTERS: &[(&str, u32)] = &[
++    ("FILTER_MIN_MAG_MIP_POINT", 0x0),
++    ("FILTER_MIN_MAG_POINT_MIP_LINEAR", 0x1),
++    ("FILTER_MIN_POINT_MAG_LINEAR_MIP_POINT", 0x4),
++    ("FILTER_MIN_POINT_MAG_MIP_LINEAR", 0x5),
++    ("FILTER_MIN_LINEAR_MAG_MIP_POINT", 0x10),
++    ("FILTER_MIN_LINEAR_MAG_POINT_MIP_LINEAR", 0x11),
++    ("FILTER_MIN_MAG_LINEAR_MIP_POINT", 0x14),
++    ("FILTER_MIN_MAG_MIP_LINEAR", 0x15),
++    ("FILTER_ANISOTROPIC", 0x55),
++    ("FILTER_COMPARISON_MIN_MAG_MIP_POINT", 0x80),
++    ("FILTER_COMPARISON_MIN_MAG_MIP_LINEAR", 0x95),
++    ("FILTER_COMPARISON_ANISOTROPIC", 0xd5),
++];
++
++const ADDRESS: &[(&str, u32)] = &[
++    ("TEXTURE_ADDRESS_WRAP", 1),
++    ("TEXTURE_ADDRESS_MIRROR", 2),
++    ("TEXTURE_ADDRESS_CLAMP", 3),
++    ("TEXTURE_ADDRESS_BORDER", 4),
++    ("TEXTURE_ADDRESS_MIRROR_ONCE", 5),
++];
++
++const COMPARISON: &[(&str, u32)] = &[
++    ("COMPARISON_NEVER", 1),
++    ("COMPARISON_LESS", 2),
++    ("COMPARISON_EQUAL", 3),
++    ("COMPARISON_LESS_EQUAL", 4),
++    ("COMPARISON_GREATER", 5),
++    ("COMPARISON_NOT_EQUAL", 6),
++    ("COMPARISON_GREATER_EQUAL", 7),
++    ("COMPARISON_ALWAYS", 8),
++];
++
++const BORDER: &[(&str, u32)] = &[
++    ("STATIC_BORDER_COLOR_TRANSPARENT_BLACK", 0),
++    ("STATIC_BORDER_COLOR_OPAQUE_BLACK", 1),
++    ("STATIC_BORDER_COLOR_OPAQUE_WHITE", 2),
++];
++
++fn kind_of(name: &str) -> Option<Kind> {
++    match name.to_ascii_uppercase().as_str() {
++        "CBV" => Some(Kind::Cbv),
++        "SRV" => Some(Kind::Srv),
++        "UAV" => Some(Kind::Uav),
++        "SAMPLER" => Some(Kind::Sampler),
++        _ => None,
++    }
++}
++
++fn letter(kind: Kind) -> char {
++    match kind {
++        Kind::Cbv => 'b',
++        Kind::Srv => 't',
++        Kind::Uav => 'u',
++        Kind::Sampler => 's',
++    }
++}
++
++/// The register of a clause, which must be of `kind`'s letter.
++fn the_register(clause: &Clause, kind: char) -> Result<u32, String> {
++    clause
++        .items
++        .iter()
++        .find_map(|i| match i {
++            Item::Register(r) => Some(*r),
++            _ => None,
++        })
++        .filter(|r| r.kind == kind)
++        .map(|r| r.number)
++        .ok_or_else(|| format!("{}: no {kind} register", clause.name))
++}
++
++fn named<'a>(clause: &'a Clause, name: &str) -> Option<&'a [Value]> {
++    clause.items.iter().find_map(|i| match i {
++        Item::Named(n, v) if n == name => Some(&v[..]),
++        _ => None,
++    })
++}
++
++fn visibility(clause: &Clause) -> Result<u32, String> {
++    named(clause, "visibility").map_or(Ok(0), |v| flags(v, VISIBILITY))
++}
++
++fn space(clause: &Clause) -> Result<u32, String> {
++    named(clause, "space").map_or(Ok(0), |v| number(v).map(|n| n as u32))
++}
++
++fn known(clause: &Clause, names: &[&str]) -> Result<(), String> {
++    for item in &clause.items {
++        match item {
++            Item::Named(n, _) if !names.contains(&n.as_str()) => {
++                return Err(format!("{}: unknown argument {n}", clause.name));
++            }
++            Item::Clause(c) if clause.name != "DescriptorTable" => {
++                return Err(format!("{}: unexpected {}", clause.name, c.name));
++            }
++            _ => {}
++        }
++    }
++    Ok(())
++}
++
++/// Reads an HLSL root signature string.
++pub(crate) fn parse(text: &str) -> Result<RootSignature, String> {
++    let mut reader = Reader {
++        tokens: tokens(text)?,
++        at: 0,
++    };
++    let mut out = RootSignature::default();
++    for clause in reader.clauses()? {
++        match clause.name.as_str() {
++            "RootFlags" => {
++                known(&clause, &["value"])?;
++                out.flags |= named(&clause, "value").map_or(Ok(0), |v| flags(v, ROOT_FLAGS))?;
++            }
++            "RootConstants" => {
++                known(&clause, &["num32bitconstants", "space", "visibility"])?;
++                let count = named(&clause, "num32bitconstants")
++                    .ok_or("RootConstants: no num32BitConstants")?;
++                out.parameters.push(Parameter::Constants {
++                    register: the_register(&clause, 'b')?,
++                    space: space(&clause)?,
++                    count: number(count)? as u32,
++                    visibility: visibility(&clause)?,
++                });
++            }
++            "CBV" | "SRV" | "UAV" => {
++                known(&clause, &["space", "visibility", "flags"])?;
++                let kind = kind_of(&clause.name).ok_or("unreachable")?;
++                out.parameters.push(Parameter::Descriptor {
++                    kind,
++                    register: the_register(&clause, letter(kind))?,
++                    space: space(&clause)?,
++                    visibility: visibility(&clause)?,
++                    flags: named(&clause, "flags")
++                        .map(|v| flags(v, RANGE_FLAGS))
++                        .transpose()?,
++                });
++            }
++            "DescriptorTable" => {
++                known(&clause, &["visibility"])?;
++                let mut ranges = Vec::new();
++                for item in &clause.items {
++                    let Item::Clause(range) = item else { continue };
++                    let kind = kind_of(&range.name)
++                        .ok_or_else(|| format!("DescriptorTable: unknown range {}", range.name))?;
++                    known(range, &["numdescriptors", "space", "offset", "flags"])?;
++                    ranges.push(Range {
++                        kind,
++                        register: the_register(range, letter(kind))?,
++                        space: space(range)?,
++                        count: named(range, "numdescriptors").map_or(Ok(1.0), number)? as u32,
++                        offset: named(range, "offset").map_or(Ok(u32::MAX as f64), number)? as u32,
++                        flags: named(range, "flags")
++                            .map(|v| flags(v, RANGE_FLAGS))
++                            .transpose()?,
++                    });
++                }
++                if ranges.is_empty() {
++                    return Err("DescriptorTable without ranges".into());
++                }
++                out.parameters.push(Parameter::Table {
++                    ranges,
++                    visibility: visibility(&clause)?,
++                });
++            }
++            "StaticSampler" => {
++                known(
++                    &clause,
++                    &[
++                        "filter",
++                        "addressu",
++                        "addressv",
++                        "addressw",
++                        "miplodbias",
++                        "maxanisotropy",
++                        "comparisonfunc",
++                        "bordercolor",
++                        "minlod",
++                        "maxlod",
++                        "space",
++                        "visibility",
++                    ],
++                )?;
++                let pick = |name: &str, names: &[(&str, u32)], default: u32| {
++                    named(&clause, name).map_or(Ok(default), |v| flags(v, names))
++                };
++                let real = |name: &str, default: f32| {
++                    named(&clause, name).map_or(Ok(default), |v| number(v).map(|n| n as f32))
++                };
++                out.samplers.push(Sampler {
++                    register: the_register(&clause, 's')?,
++                    space: space(&clause)?,
++                    visibility: visibility(&clause)?,
++                    filter: pick("filter", FILTERS, 0x55)?,
++                    address: [
++                        pick("addressu", ADDRESS, 1)?,
++                        pick("addressv", ADDRESS, 1)?,
++                        pick("addressw", ADDRESS, 1)?,
++                    ],
++                    mip_lod_bias: real("miplodbias", 0.0)?,
++                    max_anisotropy: named(&clause, "maxanisotropy").map_or(Ok(16.0), number)?
++                        as u32,
++                    comparison: pick("comparisonfunc", COMPARISON, 4)?,
++                    border: pick("bordercolor", BORDER, 2)?,
++                    min_lod: real("minlod", 0.0)?,
++                    max_lod: real("maxlod", f32::MAX)?,
++                });
++            }
++            other => return Err(format!("unknown clause {other}")),
++        }
++    }
++    Ok(out)
++}
++
++/// The data flags HLSL's version 1.1 root signatures get when a range or
++/// root descriptor names none: constant buffers and shader resources static
++/// while set at execute, unordered access volatile, samplers none.
++fn default_flags(kind: Kind) -> u32 {
++    match kind {
++        Kind::Cbv | Kind::Srv => 0x4,
++        Kind::Uav => 0x2,
++        Kind::Sampler => 0,
++    }
++}
++
++#[cfg(windows)]
++pub(crate) use host::create;
++
++#[cfg(windows)]
++mod host {
++    use super::*;
++    use std::sync::atomic::{AtomicU64, Ordering};
++    use windows::Win32::Graphics::Direct3D::ID3DBlob;
++    use windows::Win32::Graphics::Direct3D12::*;
++
++    /// Root signatures made from a source's string so far ([`create`]).
++    static MADE: AtomicU64 = AtomicU64::new(0);
++
++    /// The root signature of a helper shader compiled from `source` into
++    /// `code`: the one inside the code; under Wine, where the compiler left
++    /// it out, the one `source`'s `#define RS` string says.
++    pub(crate) fn create(
++        device: &ID3D12Device,
++        code: &[u8],
++        source: &str,
++    ) -> windows::core::Result<ID3D12RootSignature> {
++        // SAFETY: the bytes of a compiled shader, alive through the call.
++        let inside = unsafe { device.CreateRootSignature::<ID3D12RootSignature>(0, code) };
++        let error = match inside {
++            Ok(root) => return Ok(root),
++            Err(e) => e,
++        };
++        if !victory_core::wine::is_wine() || has_part(code, b"RTS0") {
++            return Err(error);
++        }
++        let Some(text) = source_string(source) else {
++            return Err(error);
++        };
++        let parsed = match parse(text) {
++            Ok(parsed) => parsed,
++            Err(why) => {
++                tracing::warn!(%why, text, "a helper shader's root signature could not be read from its source");
++                return Err(error);
++            }
++        };
++        let root = from_parsed(device, &parsed)?;
++        if MADE.fetch_add(1, Ordering::Relaxed) == 0 {
++            tracing::info!(
++                "the system's HLSL compiler left helper shaders' root signatures out (Wine's builtin d3dcompiler_47): \
++                 they are made from their sources' strings instead"
++            );
++        }
++        tracing::debug!(text, "root signature made from the source's string");
++        Ok(root)
++    }
++
++    /// Serialises `rs` as a version 1.1 root signature and makes it.
++    pub(crate) fn from_parsed(
++        device: &ID3D12Device,
++        rs: &RootSignature,
++    ) -> windows::core::Result<ID3D12RootSignature> {
++        let visibility = |v: u32| D3D12_SHADER_VISIBILITY(v as i32);
++        let range_type = |k: Kind| match k {
++            Kind::Cbv => D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
++            Kind::Srv => D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
++            Kind::Uav => D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
++            Kind::Sampler => D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
++        };
++        // Every table's ranges, kept apart so the pointers stay put.
++        let tables: Vec<Vec<D3D12_DESCRIPTOR_RANGE1>> = rs
++            .parameters
++            .iter()
++            .map(|p| match p {
++                Parameter::Table { ranges, .. } => ranges
++                    .iter()
++                    .map(|r| D3D12_DESCRIPTOR_RANGE1 {
++                        RangeType: range_type(r.kind),
++                        NumDescriptors: r.count,
++                        BaseShaderRegister: r.register,
++                        RegisterSpace: r.space,
++                        Flags: D3D12_DESCRIPTOR_RANGE_FLAGS(
++                            r.flags.unwrap_or(default_flags(r.kind)) as i32,
++                        ),
++                        OffsetInDescriptorsFromTableStart: r.offset,
++                    })
++                    .collect(),
++                _ => Vec::new(),
++            })
++            .collect();
++        let parameters: Vec<D3D12_ROOT_PARAMETER1> = rs
++            .parameters
++            .iter()
++            .zip(&tables)
++            .map(|(p, table)| match p {
++                Parameter::Constants {
++                    register,
++                    space,
++                    count,
++                    visibility: v,
++                } => D3D12_ROOT_PARAMETER1 {
++                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
++                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                        Constants: D3D12_ROOT_CONSTANTS {
++                            ShaderRegister: *register,
++                            RegisterSpace: *space,
++                            Num32BitValues: *count,
++                        },
++                    },
++                    ShaderVisibility: visibility(*v),
++                },
++                Parameter::Descriptor {
++                    kind,
++                    register,
++                    space,
++                    visibility: v,
++                    flags,
++                } => D3D12_ROOT_PARAMETER1 {
++                    ParameterType: match kind {
++                        Kind::Cbv => D3D12_ROOT_PARAMETER_TYPE_CBV,
++                        Kind::Srv => D3D12_ROOT_PARAMETER_TYPE_SRV,
++                        _ => D3D12_ROOT_PARAMETER_TYPE_UAV,
++                    },
++                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
++                            ShaderRegister: *register,
++                            RegisterSpace: *space,
++                            Flags: D3D12_ROOT_DESCRIPTOR_FLAGS(
++                                flags.unwrap_or(default_flags(*kind)) as i32,
++                            ),
++                        },
++                    },
++                    ShaderVisibility: visibility(*v),
++                },
++                Parameter::Table { visibility: v, .. } => D3D12_ROOT_PARAMETER1 {
++                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
++                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
++                            NumDescriptorRanges: table.len() as u32,
++                            pDescriptorRanges: table.as_ptr(),
++                        },
++                    },
++                    ShaderVisibility: visibility(*v),
++                },
++            })
++            .collect();
++        let samplers: Vec<D3D12_STATIC_SAMPLER_DESC> = rs
++            .samplers
++            .iter()
++            .map(|s| D3D12_STATIC_SAMPLER_DESC {
++                Filter: D3D12_FILTER(s.filter as i32),
++                AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
++                AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
++                AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
++                MipLODBias: s.mip_lod_bias,
++                MaxAnisotropy: s.max_anisotropy,
++                ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
++                BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
++                MinLOD: s.min_lod,
++                MaxLOD: s.max_lod,
++                ShaderRegister: s.register,
++                RegisterSpace: s.space,
++                ShaderVisibility: visibility(s.visibility),
++            })
++            .collect();
++        let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
++            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
++            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
++                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
++                    NumParameters: parameters.len() as u32,
++                    pParameters: parameters.as_ptr(),
++                    NumStaticSamplers: samplers.len() as u32,
++                    pStaticSamplers: samplers.as_ptr(),
++                    Flags: D3D12_ROOT_SIGNATURE_FLAGS(rs.flags as i32),
++                },
++            },
++        };
++        let mut blob: Option<ID3DBlob> = None;
++        let mut error: Option<ID3DBlob> = None;
++        // SAFETY: the description and everything it points at live through
++        // the calls; the blob's own bytes are read while it lives.
++        unsafe {
++            if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error))
++            {
++                if let Some(error) = error {
++                    let text = std::slice::from_raw_parts(
++                        error.GetBufferPointer().cast::<u8>(),
++                        error.GetBufferSize(),
++                    );
++                    tracing::warn!("helper root signature: {}", String::from_utf8_lossy(text));
++                }
++                return Err(e);
++            }
++            let blob = blob.ok_or_else(windows::core::Error::empty)?;
++            let bytes = std::slice::from_raw_parts(
++                blob.GetBufferPointer().cast::<u8>(),
++                blob.GetBufferSize(),
++            );
++            device.CreateRootSignature(0, bytes)
++        }
++    }
++}
++
++/// Every helper shader the runtime compiles with the system's HLSL compiler:
++/// name, source, entry point and target (`victory hlsl-check`).
++#[cfg(windows)]
++pub(crate) fn helpers() -> Vec<(String, String, &'static str, &'static str)> {
++    let mut all: Vec<(String, String, &'static str, &'static str)> = vec![
++        (
++            "indirect clamp".into(),
++            crate::indirect::clamp_source(crate::indirect::SOURCE, false),
++            "main",
++            "cs_5_1",
++        ),
++        (
++            "indirect clamp, batched".into(),
++            crate::indirect::clamp_source(crate::indirect::batch::SOURCE, false),
++            "main",
++            "cs_5_1",
++        ),
++        (
++            "interface plane (vs)".into(),
++            crate::compose::SOURCE.into(),
++            "vs",
++            "vs_5_1",
++        ),
++        (
++            "interface plane (ps)".into(),
++            crate::compose::SOURCE.into(),
++            "ps",
++            "ps_5_1",
++        ),
++        (
++            "card compare".into(),
++            crate::host::CARD_COMPARE.into(),
++            "main",
++            "cs_5_1",
++        ),
++        (
++            "depth plane corners".into(),
++            crate::host::PLANE_CORNERS.into(),
++            "corner",
++            "vs_5_1",
++        ),
++        (
++            "depth plane steps".into(),
++            crate::host::PLANE_STEPS.into(),
++            "plane",
++            "ps_5_1",
++        ),
++        (
++            "depth plane floats".into(),
++            crate::host::PLANE_FLOATS.into(),
++            "plane",
++            "ps_5_1",
++        ),
++        (
++            "card awake".into(),
++            crate::host::awake::COUNT.into(),
++            "main",
++            "cs_5_1",
++        ),
++        (
++            "scatter".into(),
++            crate::host::send::SCATTER.into(),
++            "main",
++            "cs_5_1",
++        ),
++        (
++            "upload check".into(),
++            crate::host::upcheck::SOURCE.into(),
++            "main",
++            "cs_5_1",
++        ),
++    ];
++    for (part, entry) in [
++        ("KEEP", "keep"),
++        ("KEEP", "mean"),
++        ("PLACE", "place"),
++        ("GATHER", "gather"),
++        ("RAISE", "raise"),
++        ("AIR", "clear_air"),
++        ("REFLECT", "reflect_light"),
++    ] {
++        all.push((
++            format!("light estimate {entry}"),
++            format!("#define {part}\n{}", crate::ambient::SOURCE),
++            entry,
++            "cs_5_1",
++        ));
++    }
++    all
++}
++
++/// `victory hlsl-check`: compiles every helper shader with the system's
++/// compiler and says, for each, whether it compiled, whether the compiler put
++/// its root signature in, and whether the source's string reads (the Wine
++/// fallback of [`create`]); with a host device, whether the root signature is
++/// made. CPU only but for that last column.
++#[cfg(windows)]
++pub fn check(device: bool) -> Vec<String> {
++    use windows::core::PCSTR;
++    let host = if device { crate::host::host() } else { None };
++    let mut lines = vec![format!(
++        "{:<28} {:<16} {:<10} {:<14} {}",
++        "helper shader",
++        "compiles",
++        "RTS0 part",
++        "string reads",
++        if host.is_some() { "root signature" } else { "" }
++    )];
++    let mut failed = 0;
++    for (name, source, entry, target) in helpers() {
++        let entry_c = std::ffi::CString::new(entry).unwrap_or_default();
++        let target_c = std::ffi::CString::new(target).unwrap_or_default();
++        let compiled = crate::host::compile(
++            &source,
++            PCSTR(entry_c.as_ptr().cast()),
++            PCSTR(target_c.as_ptr().cast()),
++        );
++        let string = source_string(&source).map(parse);
++        let reads = match &string {
++            Some(Ok(_)) => "yes".to_owned(),
++            Some(Err(why)) => format!("NO ({why})"),
++            // (A vertex shader made with its pixel shader's root signature.)
++            None => "- (its pair's)".to_owned(),
++        };
++        let line = match compiled {
++            Ok(code) => {
++                let part = has_part(&code, b"RTS0");
++                let made = host.map(|h| match create(&h.device, &code, &source) {
++                    Ok(_) => "made".to_owned(),
++                    Err(e) => format!("REFUSED ({e})"),
++                });
++                format!(
++                    "{name:<28} {:<16} {:<10} {reads:<14} {}",
++                    "yes",
++                    if part { "yes" } else { "no" },
++                    made.unwrap_or_default()
++                )
++            }
++            Err(e) => {
++                failed += 1;
++                format!(
++                    "{name:<28} {:<16} {:<10} {reads:<14}",
++                    format!("NO ({:#x})", e.code().0 as u32),
++                    "-"
++                )
++            }
++        };
++        lines.push(line);
++    }
++    if failed > 0 {
++        lines.push(String::new());
++        lines.push(format!(
++            "{failed} helper shaders do not compile with this system's HLSL compiler{}",
++            if victory_core::wine::is_wine() {
++                " (Wine's builtin d3dcompiler_47). Microsoft's d3dcompiler_47.dll in the prefix fixes it: \
++                 `scripts/play-nvidia.sh winetricks d3dcompiler_47`, or from Steam `protontricks <id> d3dcompiler_47` \
++                 (docs/linux-proton.md)."
++            } else {
++                "."
++            }
++        ));
++    }
++    lines
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// Every root signature string the runtime's helper shaders use, as in
++    /// their sources.
++    const USED: &[&str] = &[
++        "UAV(u0)",
++        "RootFlags(0)",
++        "DescriptorTable(SRV(t0))",
++        "DescriptorTable(SRV(t0), visibility = SHADER_VISIBILITY_PIXEL)",
++        "DescriptorTable(SRV(t0, numDescriptors = 2)), UAV(u0), StaticSampler(s0, filter = FILTER_MIN_MAG_MIP_POINT)",
++        "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)",
++        "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0)",
++        "RootConstants(num32BitConstants = 1, b0)",
++        "RootConstants(num32BitConstants=5, b0), SRV(t0), SRV(t1), UAV(u0)",
++        "SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), UAV(u0), UAV(u1)",
++        "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1)",
++        "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)",
++        "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2)",
++        "DescriptorTable(SRV(t0,numDescriptors=64,flags=DESCRIPTORS_VOLATILE|DATA_VOLATILE)), UAV(u0)",
++        "RootConstants(num32BitConstants=4,b0), DescriptorTable(SRV(t0,numDescriptors=4),CBV(b1)), UAV(u0), StaticSampler(s0,filter=FILTER_MIN_MAG_MIP_LINEAR,addressU=TEXTURE_ADDRESS_WRAP,addressV=TEXTURE_ADDRESS_WRAP)",
++        "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)",
++        "RootConstants(num32BitConstants=2,b0), DescriptorTable(SRV(t0,numDescriptors=4,flags=DESCRIPTORS_VOLATILE)), UAV(u0), StaticSampler(s0,filter=FILTER_MIN_MAG_MIP_POINT,addressU=TEXTURE_ADDRESS_WRAP,addressV=TEXTURE_ADDRESS_WRAP,addressW=TEXTURE_ADDRESS_WRAP)",
++        "RootConstants(num32BitConstants=1,b0), DescriptorTable(SRV(t0,numDescriptors=2,flags=DESCRIPTORS_VOLATILE)), UAV(u0)",
++        "RootConstants(num32BitConstants=4,b0), DescriptorTable(SRV(t0,numDescriptors=8)), UAV(u0), DescriptorTable(CBV(b1,numDescriptors=8))",
++    ];
++
++    #[test]
++    fn every_string_the_helpers_use_reads() {
++        for text in USED {
++            parse(text).unwrap_or_else(|why| panic!("{text}: {why}"));
++        }
++    }
++
++    /// The strings in the sources themselves, so a new helper with a clause
++    /// this reader does not know fails here, not on a player's machine.
++    #[test]
++    fn every_string_in_the_sources_reads() {
++        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
++        let mut seen = 0;
++        for entry in walk(&dir) {
++            let text = std::fs::read_to_string(&entry).unwrap_or_default();
++            let mut rest = &text[..];
++            while let Some(at) = rest.find("#define RS ") {
++                rest = &rest[at..];
++                // Strings inside Rust string literals may have their quotes
++                // escaped (`\"`).
++                let unescaped = rest.replace("\\\"", "\"");
++                if let Some(rs) = source_string(&unescaped) {
++                    parse(rs).unwrap_or_else(|why| panic!("{}: {rs}: {why}", entry.display()));
++                    seen += 1;
++                }
++                rest = &rest["#define RS ".len()..];
++            }
++        }
++        assert!(seen >= 20, "only {seen} root signature strings found");
++    }
++
++    fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
++        let mut out = Vec::new();
++        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
++            let p = e.path();
++            if p.is_dir() {
++                out.extend(walk(&p));
++            } else if p.extension().is_some_and(|x| x == "rs") && !p.ends_with("rootsig.rs") {
++                out.push(p);
++            }
++        }
++        out
++    }
++
++    #[test]
++    fn a_table_with_two_kinds_and_a_sampler() {
++        let rs = parse(USED[14]).unwrap();
++        assert_eq!(rs.parameters.len(), 3);
++        assert_eq!(
++            rs.parameters[0],
++            Parameter::Constants {
++                register: 0,
++                space: 0,
++                count: 4,
++                visibility: 0
++            }
++        );
++        let Parameter::Table { ranges, visibility } = &rs.parameters[1] else {
++            panic!("{:?}", rs.parameters[1])
++        };
++        assert_eq!(*visibility, 0);
++        assert_eq!(ranges.len(), 2);
++        assert_eq!(
++            (
++                ranges[0].kind,
++                ranges[0].register,
++                ranges[0].count,
++                ranges[0].offset
++            ),
++            (Kind::Srv, 0, 4, u32::MAX)
++        );
++        assert_eq!(
++            (ranges[1].kind, ranges[1].register, ranges[1].count),
++            (Kind::Cbv, 1, 1)
++        );
++        assert_eq!(
++            rs.parameters[2],
++            Parameter::Descriptor {
++                kind: Kind::Uav,
++                register: 0,
++                space: 0,
++                visibility: 0,
++                flags: None
++            }
++        );
++        assert_eq!(rs.samplers.len(), 1);
++        let s = &rs.samplers[0];
++        assert_eq!(
++            (
++                s.filter,
++                s.address,
++                s.max_anisotropy,
++                s.comparison,
++                s.border
++            ),
++            (0x15, [1, 1, 1], 16, 4, 2)
++        );
++        assert_eq!(s.max_lod, f32::MAX);
++    }
++
++    #[test]
++    fn flags_visibility_and_defaults() {
++        let rs = parse(USED[13]).unwrap();
++        let Parameter::Table { ranges, .. } = &rs.parameters[0] else {
++            panic!()
++        };
++        assert_eq!((ranges[0].count, ranges[0].flags), (64, Some(0x3)));
++        let rs = parse(USED[15]).unwrap();
++        let Parameter::Table { visibility, .. } = &rs.parameters[0] else {
++            panic!()
++        };
++        assert_eq!(*visibility, 5);
++        assert_eq!(rs.samplers[0].address, [3, 3, 1]);
++        assert_eq!(parse("RootFlags(0)").unwrap(), RootSignature::default());
++        assert_eq!(
++            parse("RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT | DENY_PIXEL_SHADER_ROOT_ACCESS)")
++                .unwrap()
++                .flags,
++            0x21
++        );
++        assert_eq!(
++            (
++                default_flags(Kind::Srv),
++                default_flags(Kind::Uav),
++                default_flags(Kind::Sampler)
++            ),
++            (4, 2, 0)
++        );
++    }
++
++    #[test]
++    fn what_is_not_known_is_refused() {
++        assert!(parse("Bogus(u0)").is_err());
++        assert!(parse("UAV(t0)").is_err());
++        assert!(parse("SRV(t0, colour = 3)").is_err());
++        assert!(parse("DescriptorTable()").is_err());
++        assert!(parse("StaticSampler(s0, filter = FILTER_SOMETHING)").is_err());
++        assert!(parse("UAV(u0").is_err());
++    }
++
++    /// Every string, serialised and made on a device (any: the first
++    /// adapter or the software one; skipped without one).
++    #[cfg(windows)]
++    #[test]
++    fn every_string_makes_a_root_signature() {
++        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
++        use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
++        let mut device: Option<ID3D12Device> = None;
++        // SAFETY: plain device creation.
++        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device) }.is_err() {
++            eprintln!("no D3D12 device; skipped");
++            return;
++        }
++        let device = device.expect("a device");
++        let refused: Vec<String> = USED
++            .iter()
++            .filter_map(|text| {
++                host::from_parsed(&device, &parse(text).unwrap())
++                    .err()
++                    .map(|e| format!("{text}: {e}"))
++            })
++            .collect();
++        assert!(
++            refused.is_empty(),
++            "{} of {} refused:\n{}",
++            refused.len(),
++            USED.len(),
++            refused.join("\n")
++        );
++    }
++
++    #[test]
++    fn the_string_is_found_in_a_source() {
++        let source = "\n#define RS \"UAV(u0)\"\nRWByteAddressBuffer b : register(u0);\n[RootSignature(RS)]\n";
++        assert_eq!(source_string(source), Some("UAV(u0)"));
++        assert_eq!(source_string("no string here"), None);
++    }
++
++    #[test]
++    fn container_parts_are_found() {
++        // A DXBC header naming two parts, ISGN and RTS0.
++        let mut code = b"DXBC".to_vec();
++        code.extend([0u8; 16]); // checksum
++        code.extend(1u32.to_le_bytes()); // version
++        code.extend(0u32.to_le_bytes()); // size (not read)
++        code.extend(2u32.to_le_bytes()); // parts
++        code.extend(40u32.to_le_bytes());
++        code.extend(48u32.to_le_bytes());
++        code.extend(b"ISGN\0\0\0\0RTS0\0\0\0\0");
++        assert!(has_part(&code, b"RTS0") && has_part(&code, b"ISGN"));
++        assert!(!has_part(&code, b"SHEX"));
++        assert!(!has_part(b"DXIL", b"RTS0"));
++    }
++}
+diff --git a/crates/victory-gpu/src/safecopy.rs b/crates/victory-gpu/src/safecopy.rs
+index 244e825..3a05e0a 100644
+--- a/crates/victory-gpu/src/safecopy.rs
++++ b/crates/victory-gpu/src/safecopy.rs
+@@ -383,6 +383,14 @@ pub(crate) fn on() -> bool {
+         let on = std::env::var_os("VICTORY_SAFE_COPY").is_none_or(|v| v != "0");
+         if on {
+             crate::watch::install();
++        } else if victory_core::wine::is_wine() {
++            // Wine's NtWriteVirtualMemory is a wineserver request for every
++            // call, even into this process, written through /proc/pid/mem
++            // past page protections (docs/proton-audit.md L13).
++            tracing::warn!(
++                "VICTORY_SAFE_COPY=0 under Wine: every copy into title memory is a wineserver round trip and \
++                 ignores page protections; leave it unset"
++            );
+         }
+         on
+     })
+diff --git a/crates/victory-gpu/src/streamline.rs b/crates/victory-gpu/src/streamline.rs
+index 5ece7ed..430c556 100644
+--- a/crates/victory-gpu/src/streamline.rs
++++ b/crates/victory-gpu/src/streamline.rs
+@@ -808,6 +808,14 @@ pub fn load_mod(what: &str, path: &Path) -> Result<(), u32> {
+     }
+ }
+ 
++/// `VICTORY_WINE_TRUST_UNVERIFIED=1`: under Wine only, a DLL whose signature
++/// Wine cannot verify (its chain is built from the Linux host's certificates)
++/// is loaded anyway, with a warning each time. Off unless set; ignored on
++/// Windows.
++fn wine_trusts_unverified() -> bool {
++    std::env::var_os("VICTORY_WINE_TRUST_UNVERIFIED").is_some_and(|v| v == "1")
++}
++
+ /// The Authenticode signature of `path` (NVIDIA signs its DLLs), checked
+ /// without going online.
+ fn verify_signature(path: &Path) -> Result<(), String> {
+@@ -837,6 +845,20 @@ fn verify_signature(path: &Path) -> Result<(), String> {
+     unsafe { WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast()) };
+     if code == 0 {
+         Ok(())
++    } else if victory_core::wine::is_wine() && wine_trusts_unverified() {
++        tracing::warn!(
++            dll = %path.display(),
++            code = format_args!("{:#x}", code as u32),
++            "Wine could not verify the signature; loaded anyway because VICTORY_WINE_TRUST_UNVERIFIED=1"
++        );
++        Ok(())
++    } else if victory_core::wine::is_wine() {
++        Err(format!(
++            "{} is not validly signed as Wine checks it ({:#x}). Wine's signature checks are less complete than \
++             Windows'; if this is NVIDIA's or AMD's own file, VICTORY_WINE_TRUST_UNVERIFIED=1 loads it anyway",
++            path.display(),
++            code as u32
++        ))
+     } else {
+         Err(format!("{} is not validly signed ({:#x})", path.display(), code as u32))
+     }
+diff --git a/crates/victory-gpu/src/vendor.rs b/crates/victory-gpu/src/vendor.rs
+new file mode 100644
+index 0000000..6f56a4a
+--- /dev/null
++++ b/crates/victory-gpu/src/vendor.rs
+@@ -0,0 +1,218 @@
++//! Which vendor's card the host device is on, for the few places that differ
++//! by vendor (`crate::indirect::amd`: AMD cards run indirect dispatches wider
++//! than D3D12's 65,535 groups).
++//!
++//! On Windows this is DXGI's vendor ID, as before. Under Wine, DXGI is DXVK's,
++//! and DXVK reports an NVIDIA card as an AMD one (vendor 0x1002, device
++//! 0x73df, the description unchanged) unless NVAPI is enabled
++//! (`dxgi.hideNvidiaGpu = Auto`, DXVK's `dxgi_adapter.cpp`). There the real
++//! identity is taken from the Vulkan device behind DXGI's adapter
++//! (`IDXGIVkInteropAdapter::GetVulkanHandles`, then
++//! `vkGetPhysicalDeviceProperties`), and, where that cannot be asked, an
++//! "NVIDIA ..." description under AMD's ID is taken for NVIDIA.
++//!
++//! `VICTORY_GPU_VENDOR=auto|nvidia|amd|intel|other`: `auto` (or unset) as
++//! above; any other value is used as the vendor whatever the card says
++//! (to try a vendor's path, or to correct a wrong detection).
++
++use std::sync::Mutex;
++
++use windows::Win32::Graphics::Direct3D12::ID3D12Device;
++use windows::Win32::Graphics::Dxgi::{
++    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
++};
++use windows::core::Interface;
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Vendor {
++    Nvidia,
++    Amd,
++    Intel,
++    Other,
++}
++
++impl Vendor {
++    pub fn from_id(id: u32) -> Vendor {
++        match id {
++            0x10de => Vendor::Nvidia,
++            0x1002 | 0x1022 => Vendor::Amd,
++            0x8086 => Vendor::Intel,
++            _ => Vendor::Other,
++        }
++    }
++
++    pub fn name(self) -> &'static str {
++        match self {
++            Vendor::Nvidia => "NVIDIA",
++            Vendor::Amd => "AMD",
++            Vendor::Intel => "Intel",
++            Vendor::Other => "other",
++        }
++    }
++}
++
++/// `VICTORY_GPU_VENDOR` (see the module's notes); `None` for auto.
++fn forced() -> Option<Vendor> {
++    match std::env::var("VICTORY_GPU_VENDOR")
++        .ok()?
++        .trim()
++        .to_ascii_lowercase()
++        .as_str()
++    {
++        "nvidia" => Some(Vendor::Nvidia),
++        "amd" => Some(Vendor::Amd),
++        "intel" => Some(Vendor::Intel),
++        "other" => Some(Vendor::Other),
++        _ => None,
++    }
++}
++
++/// The vendor of the card `device` is on (looked up once per adapter).
++pub(crate) fn of(device: &ID3D12Device) -> Vendor {
++    static SEEN: Mutex<Vec<(i64, Vendor)>> = Mutex::new(Vec::new());
++    // SAFETY: a plain query of a live device.
++    let luid = unsafe { device.GetAdapterLuid() };
++    let key = (i64::from(luid.HighPart) << 32) | i64::from(luid.LowPart);
++    if let Some(&(_, v)) = SEEN
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .iter()
++        .find(|(k, _)| *k == key)
++    {
++        return v;
++    }
++    let vendor = identify(luid);
++    SEEN.lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .push((key, vendor));
++    vendor
++}
++
++fn identify(luid: windows::Win32::Foundation::LUID) -> Vendor {
++    // SAFETY: plain DXGI queries.
++    let adapter = unsafe {
++        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
++            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(luid))
++            .ok()
++    };
++    // SAFETY: a plain query of a live adapter.
++    let desc = adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok());
++    let (dxgi_id, description) = desc.map_or((0, String::new()), |d| {
++        let len = d
++            .Description
++            .iter()
++            .position(|&c| c == 0)
++            .unwrap_or(d.Description.len());
++        (d.VendorId, String::from_utf16_lossy(&d.Description[..len]))
++    });
++    let from_dxgi = Vendor::from_id(dxgi_id);
++    if let Some(v) = forced() {
++        tracing::info!(vendor = v.name(), dxgi = format_args!("{dxgi_id:#x}"), card = %description, "GPU vendor set by VICTORY_GPU_VENDOR");
++        return v;
++    }
++    if !victory_core::wine::is_wine() {
++        return from_dxgi;
++    }
++    let vulkan = adapter.as_ref().and_then(vulkan_identity);
++    let (vendor, how) = match &vulkan {
++        Some((id, _)) => (Vendor::from_id(*id), "the Vulkan device"),
++        None if from_dxgi == Vendor::Amd && description.to_ascii_uppercase().contains("NVIDIA") => {
++            (
++                Vendor::Nvidia,
++                "the adapter's description (DXVK hides NVIDIA's ID)",
++            )
++        }
++        None => (from_dxgi, "DXGI"),
++    };
++    tracing::info!(
++        vendor = vendor.name(),
++        by = how,
++        dxgi = format_args!("{dxgi_id:#x}"),
++        vulkan = vulkan.as_ref().map_or("-".to_owned(), |(id, name)| format!("{id:#x} {name}")),
++        card = %description,
++        "GPU vendor (VICTORY_GPU_VENDOR=nvidia|amd|... overrides)"
++    );
++    if vendor != from_dxgi {
++        tracing::warn!(
++            "DXGI reports this {} card as {} (DXVK does so without NVAPI): the layer uses the card's own vendor; \
++             start with PROTON_ENABLE_NVAPI=1 and DXVK_ENABLE_NVAPI=1 (scripts/play-nvidia.sh does) for DLSS and Reflex",
++            vendor.name(),
++            from_dxgi.name()
++        );
++    }
++    vendor
++}
++
++/// The Vulkan vendor ID and device name behind a DXVK adapter, where it is
++/// one (Wine with DXVK's DXGI): `IDXGIVkInteropAdapter`, DXVK's
++/// `dxgi_interfaces.h`.
++fn vulkan_identity(adapter: &IDXGIAdapter1) -> Option<(u32, String)> {
++    use std::ffi::{c_char, c_void};
++    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
++    const INTEROP: windows::core::GUID =
++        windows::core::GUID::from_u128(0x3a6d8f2c_b0e8_4ab4_b4dc_4fd24891bfa5);
++    type Handles = unsafe extern "system" fn(*mut c_void, *mut usize, *mut usize);
++    type Release = unsafe extern "system" fn(*mut c_void) -> u32;
++    type InstanceProc = unsafe extern "system" fn(usize, *const c_char) -> *mut c_void;
++    type Properties = unsafe extern "system" fn(usize, *mut u8);
++    let mut raw: *mut c_void = std::ptr::null_mut();
++    // SAFETY: COM's own query; `raw` holds a reference on success.
++    unsafe { adapter.query(&INTEROP, &mut raw) }.ok().ok()?;
++    if raw.is_null() {
++        return None;
++    }
++    let (mut instance, mut physical) = (0usize, 0usize);
++    // SAFETY: the interface's vtable: IUnknown's three, then GetVulkanHandles;
++    // the reference the query took is given back.
++    unsafe {
++        let vtable = *(raw as *const *const usize);
++        let handles: Handles = std::mem::transmute(*vtable.add(3));
++        handles(raw, &mut instance, &mut physical);
++        let release: Release = std::mem::transmute(*vtable.add(2));
++        release(raw);
++    }
++    if instance == 0 || physical == 0 {
++        return None;
++    }
++    // The loader DXVK took its functions from (winevulkan first, as DXVK).
++    let module = ["winevulkan.dll", "vulkan-1.dll"].iter().find_map(|name| {
++        let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
++        // SAFETY: a NUL-terminated name; only a loaded module is taken.
++        let m = unsafe { GetModuleHandleW(wide.as_ptr()) };
++        (!m.is_null()).then_some(m)
++    })?;
++    // SAFETY: Vulkan's entry points by their names, with Vulkan's signatures;
++    // the properties are written into a zeroed buffer larger than
++    // VkPhysicalDeviceProperties (824 bytes): vendorID at 8, deviceName
++    // (256 bytes) at 20.
++    unsafe {
++        let get = GetProcAddress(module, c"vkGetInstanceProcAddr".as_ptr().cast())?;
++        let get: InstanceProc = std::mem::transmute(get);
++        let properties = get(instance, c"vkGetPhysicalDeviceProperties".as_ptr());
++        if properties.is_null() {
++            return None;
++        }
++        let properties: Properties = std::mem::transmute(properties);
++        let mut buffer = vec![0u64; 256];
++        let bytes = buffer.as_mut_ptr().cast::<u8>();
++        properties(physical, bytes);
++        let all = std::slice::from_raw_parts(bytes, 276);
++        let vendor = u32::from_le_bytes([all[8], all[9], all[10], all[11]]);
++        let name = &all[20..276];
++        let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
++        Some((vendor, String::from_utf8_lossy(&name[..len]).into_owned()))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn vendor_ids() {
++        assert_eq!(Vendor::from_id(0x10de), Vendor::Nvidia);
++        assert_eq!(Vendor::from_id(0x1002), Vendor::Amd);
++        assert_eq!(Vendor::from_id(0x8086), Vendor::Intel);
++        assert_eq!(Vendor::from_id(0x1414), Vendor::Other);
++    }
++}
+diff --git a/crates/victory-hle/Cargo.toml b/crates/victory-hle/Cargo.toml
+index 8f4eb08..a64abed 100644
+--- a/crates/victory-hle/Cargo.toml
++++ b/crates/victory-hle/Cargo.toml
+@@ -8,6 +8,7 @@ license.workspace = true
+ publish.workspace = true
+ 
+ [dependencies]
++victory-core.workspace = true
+ victory-gpu.workspace = true
+ victory-loader.workspace = true
+ victory-pe.workspace = true
+diff --git a/crates/victory-hle/src/lib.rs b/crates/victory-hle/src/lib.rs
+index c2a9725..8016e1d 100644
+--- a/crates/victory-hle/src/lib.rs
++++ b/crates/victory-hle/src/lib.rs
+@@ -35,6 +35,12 @@ pub use victory_gpu::streamline;
+ pub use victory_gpu::save_share;
+ #[cfg(windows)]
+ pub use victory_gpu::reserve_upload_space;
++/// Wine and Proton: what a run says of the Wine it runs on.
++#[cfg(windows)]
++pub use victory_gpu::proton;
++/// `victory hlsl-check`.
++#[cfg(windows)]
++pub use victory_gpu::hlsl_check;
+ #[cfg(all(windows, feature = "diagnostics"))]
+ pub use victory_gpu::replay;
+ 
+diff --git a/crates/victory-hle/src/modules/xmem.rs b/crates/victory-hle/src/modules/xmem.rs
+index aec923c..ad80b51 100644
+--- a/crates/victory-hle/src/modules/xmem.rs
++++ b/crates/victory-hle/src/modules/xmem.rs
+@@ -34,17 +34,11 @@ use crate::{HleModule, hle_export};
+ 
+ const MIB: usize = 1 << 20;
+ 
+-/// Whether we run under Wine (its ntdll exports `wine_get_version`).
++/// Whether we run under Wine (its ntdll exports `wine_get_version`), or
++/// `VICTORY_PROTON` says to behave so: the one detection every Proton path
++/// asks (`victory_core::wine`).
+ pub(crate) fn on_wine() -> bool {
+-    static WINE: LazyLock<bool> = LazyLock::new(|| {
+-        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+-        // SAFETY: plain lookups in ntdll, always loaded.
+-        unsafe {
+-            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+-            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+-        }
+-    });
+-    *WINE
++    victory_core::wine::is_wine()
+ }
+ 
+ /// Standard memory the title has handed to the system.
+diff --git a/docs/linux-proton.md b/docs/linux-proton.md
+index 21e8754..ce639a1 100644
+--- a/docs/linux-proton.md
++++ b/docs/linux-proton.md
+@@ -1,100 +1,291 @@
+-# Linux and Proton (experimental)
++# Playing on Linux with Proton (NVIDIA)
+ 
+-Notes from first runs on one Linux PC on 2026-11-27. Windows remains what the
+-project is written for. These runs were short and do **not** show that the
+-title is stable or playable under Proton.
++This runs the same Windows `victory.exe` on Linux, through Proton: Wine, vkd3d-proton (Direct3D 12
++on Vulkan), DXVK's DXGI and dxvk-nvapi. It is not a native Linux port. Everything that must
++behave differently under Wine is switched at run time, and Windows behaves as before. What can go
++wrong under Wine, and why, is in [proton-audit.md](proton-audit.md).
+ 
+-## Tested on
++Written for CachyOS (KDE Plasma), an RTX 4090 and the current proprietary NVIDIA driver, with
++**proton-cachyos** or **GE-Proton**. Proton Experimental and plain Wine work as fallbacks. As of
++this writing nothing here has been run on such a machine: see
++[What was tested](#what-was-tested-and-what-was-not).
++
++## What you need
+ 
+ | | |
+ |---|---|
+-| System | CachyOS, kernel 7.3.6 |
+-| Card and driver | GeForce RTX 5080, NVIDIA 620.73.04 |
+-| Build | commit `29d8dbf`, cross-compiled on Linux with `cargo-xwin` |
+-| Launcher | `umu-launcher` |
+-| Settings | Series X profile, DLSS off, frame generation not made ready |
++| GPU and driver | GeForce RTX (RTX 40 or later for Smooth Motion and DLSS frame generation) with the current proprietary driver. vkd3d-proton recommends 595-series drivers or later. |
++| Proton | proton-cachyos or GE-Proton (both on Valve's Proton 10 tree), or Proton Experimental. Each bundles vkd3d-proton, DXVK and dxvk-nvapi. |
++| Kernel | Linux 6.7 or later, so Wine's kernel write watches work (see [Write watches](#write-watches)). Linux 6.14 or later for ntsync. Current CachyOS kernels have both. |
++| `vm.max_map_count` | 1048576 or more (Arch and CachyOS ship 1048576). The launcher warns when it is lower. |
++| Memory | 32 GB or more, as on Windows. |
++| Launcher | `umu-launcher` (recommended outside Steam), or Steam, or a Proton folder in `$PROTON`. |
++| To build | rustup, `cargo-xwin` (`cargo install cargo-xwin --locked`), clang and lld. |
++| Your dump | your own dump of the title's Xbox Series build v1.0.2.1, outside the repository. |
++
++vkd3d-proton features the layer relies on, all present on NVIDIA with a current driver:
++Vulkan 1.3; descriptor indexing with 1,000,000 or more update-after-bind descriptors; shader
++model 6.6 with `ResourceDescriptorHeap` indexing; mesh shaders (`VK_EXT_mesh_shader`); 32-lane
++waves; 64-bit atomics; enhanced barriers; sparse (tiled) resources; `VK_EXT_external_memory_host`
++(only for the in-place paths, which are off by default). The title's ray tracing is off by
++default, as on Windows. No `VKD3D_CONFIG` option is needed or set.
+ 
+-## Building on Linux
++## Build
+ 
+-The pinned toolchain targets MSVC. With `clang`, `lld` and
+-[cargo-xwin](https://github.com/rust-cross/cargo-xwin) installed:
++```bash
++cargo install cargo-xwin --locked
++```
+ 
+-```sh
+-cargo install --locked cargo-xwin
+-cargo xwin build --release --locked -p victory --target x86_64-pc-windows-msvc
++```bash
++scripts/build-linux.sh
+ ```
+ 
+-`cargo-xwin` downloads Microsoft's C runtime and Windows SDK, which come under
+-Microsoft's licence terms.
++This makes `target/x86_64-pc-windows-msvc/release/victory.exe`. `scripts/build-linux.sh diag`
++makes the diagnostics build in `target/x86_64-pc-windows-msvc/diag/`. The first build downloads
++Microsoft's CRT and Windows SDK import libraries into `~/.cache/cargo-xwin`; they are Microsoft's,
++under Microsoft's licence. The build uses `--locked`. A release `victory.exe` built on Windows
++runs the same way.
++
++`scripts/build-linux.sh release --gnu` builds `x86_64-pc-windows-gnu` with mingw-w64 instead.
++It builds and its CPU-only commands run under Wine, but it is not the supported path:
++
++- `build.rs` adds the `D3D12SDKVersion`/`D3D12SDKPath` exports and the delay-load of
++  `d3d12.dll` only for MSVC. That matters on Windows (Agility SDK) and not under vkd3d-proton.
++- It links mingw's `msvcrt.dll` instead of the UCRT.
++- It carries DWARF debug information (about 78 MB).
+ 
+-The program is then at
+-`target/x86_64-pc-windows-msvc/release/victory.exe`.
++## Set up
+ 
+-## Running
++1. `victory.toml` (copy `victory.example.toml`) can hold Unix paths. Under Wine an absolute
++   Unix path is read as its `Z:` form, so `game_dir = '/home/me/Games/MyDump'` works, and so do
++   `VICTORY_GAME_DIR` and the other path variables.
++2. **DLSS (optional).** `Get-NVIDIA-DLSS.cmd` is PowerShell and does not run here. Instead,
++   download NVIDIA's Streamline SDK release `v2.14.16` (the version the Windows fetcher uses)
++   from <https://github.com/NVIDIA-RTX/Streamline/releases>, under NVIDIA's licence, which you
++   accept yourself. Unpack it **outside** the repository and point the layer at its `bin/x64`:
+ 
+-Use your own dump. Change the three paths to yours:
++   ```bash
++   export VICTORY_STREAMLINE_DIR=$HOME/sdk/streamline-sdk-v2.14.16/bin/x64
++   ```
+ 
+-```sh
+-env GAMEID=umu-default \
+-    WINEPREFIX="$HOME/Games/victory-prefix" \
+-    PROTONPATH="$HOME/.local/share/Steam/steamapps/common/Proton - Experimental" \
+-    umu-run /path/to/victory.exe \
+-    play /path/to/dump/game_scarlett_master.exe --dlss off --no-framegen-ready
++   Or unpack the archive anywhere under `nvidia-sdk/` in the repository folder (git-ignored).
++   The launcher finds `bin/x64/sl.interposer.dll` there by itself, skipping the SDK's
++   development build. DLSS under Proton needs NVAPI, which the launcher turns on.
++3. **Check the helper shaders once per Proton version:**
++
++   ```bash
++   scripts/play-nvidia.sh hlsl-check
++   ```
++
++   See [Helper shaders and d3dcompiler_47](#helper-shaders-and-d3dcompiler_47). The launcher
++   passes `hlsl-check`, `upscaler-check`, `config`, `shaders` and `warm` on to `victory.exe`,
++   with the same runner and environment as a run, and `winetricks` to winetricks in the same
++   prefix.
++
++## Play
++
++```bash
++scripts/play-nvidia.sh --exe ~/Games/MyDump/game_scarlett_master.exe
+ ```
+ 
+-Logs are in the prefix, under
+-`drive_c/users/steamuser/AppData/Local/victory/logs`.
++| Option | What |
++|---|---|
++| *(none)* | Series X profile, 2560x1440, DLSS Quality (with NVIDIA's files), Smooth Motion on, in-game frame generation ready but off |
++| `--series-s` / `--series-x` | the console profile (Series X is the default) |
++| `--res 1080to1440` / `4k`, `--dlss off` / `dlaa` / `balanced` / `performance`, `--framegen [2-6]`, `--no-framegen-ready`, `--fg-type auto` / `dlss` / `fsr`, `--fps N`, `--preload`, `--build diag`, `--set VICTORY_X=1` | as `play-nvidia.ps1`'s `-Res`, `-Dlss`, `-FrameGen`/`-FrameGenX`, `-NoFrameGenReady`, `-FgType`, `-Fps`, `-Preload`, `-Build`, `-More` |
++| `--no-smooth-motion` | without the driver's Smooth Motion |
++| `--debug` | also `PROTON_LOG=1`, `VKD3D_DEBUG=warn` with `VKD3D_LOG_FILE`, `DXVK_LOG_LEVEL=info`, `NVPRESENT_LOG_LEVEL=4`, `VK_LOADER_DEBUG=layer` (logs in `~/.local/state/victory/logs`) |
++| `--victory PATH` | another `victory.exe` (e.g. a release download); `VICTORY_EXE` does the same |
++| `--prefix DIR` | the Proton prefix (default `~/.local/share/victory/proton`; never inside the repository) |
++| `--dry-run` | print the runner, the arguments and the environment, and run nothing |
++| `winetricks VERB...` | winetricks in the game's prefix, with the same Proton (not from Steam: use protontricks there) |
++
++How it starts `victory.exe`, the first that is there:
+ 
+-## Shader compiler crash with proton-cachyos
++1. what follows `--` (Steam's `%command%`, below);
++2. **umu-run**. `PROTONPATH` picks the Proton; else `$PROTON`; else the newest proton-cachyos
++   (`/usr/share/steam/compatibilitytools.d/`) or GE-Proton (Steam's `compatibilitytools.d`) found;
++   else umu's own. `GAMEID` defaults to `umu-victory`, and `WINEPREFIX` is the prefix above;
++3. the Proton folder in **`$PROTON`**, or one found as above. It runs `"$PROTON/proton" run`,
++   with `STEAM_COMPAT_DATA_PATH` set to the prefix and `STEAM_COMPAT_CLIENT_INSTALL_PATH` to your
++   Steam folder;
++4. plain **wine**, with a warning: vkd3d-proton, DXVK and dxvk-nvapi must then be installed into
++   its prefix.
+ 
+-| Proton | vkd3d-proton | What happened |
+-|---|---|---|
+-| `proton-cachyos` 11.0-20261015 (slr) | 3.1.0 | crashed after about a minute or less, in both runs |
+-| Proton Experimental 11.0-20261123b | 3.2.0 | built both shaders below and went on |
++The launcher always sets `PROTON_ENABLE_NVAPI=1` and `DXVK_ENABLE_NVAPI=1`. Without them DXVK
++reports the RTX 4090 as an AMD card (vendor 0x1002), and DLSS and Reflex cannot load. It sets
++`VKD3D_SHADER_CACHE_PATH` to `~/.cache/victory/vkd3d-proton`, because vkd3d-proton otherwise
++writes its cache into the current folder, which is the repository's. It also keeps the NVIDIA
++driver's shader cache from being trimmed (`__GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1`). The F1 menu
++works as on Windows: SAVE AND RESTART and PRELOAD SHADERS end the run with exit code 75 (76 to
++preload first), and the launcher starts the game again.
++
++### Paths: `Z:\` rather than winepath
++
++The launcher passes the title's executable and every path setting in their `Z:\...` form. Wine and
++Proton always map `Z:` to `/`. It is exact, instant and needs nothing running. `winepath` would
++need a Wine of the same prefix, which under umu or Steam means starting a whole Proton session per
++path. For paths that do not come from the launcher (`victory.toml`, variables you export yourself),
++`victory.exe` does the same conversion under Wine (`victory_core::wine::windows_path`).
++
++### As a non-Steam game in Steam
++
++1. Steam: *Games → Add a Non-Steam Game*, and choose `victory.exe`
++   (`target/x86_64-pc-windows-msvc/release/victory.exe`).
++2. *Properties → Compatibility*: force proton-cachyos or GE-Proton.
++3. *Properties → Launch options*:
++
++   ```bash
++   /path/to/VIctory-NVIDIA-Proton/scripts/play-nvidia.sh --exe /path/to/MyDump/game_scarlett_master.exe -- %command%
++   ```
++
++The launcher sets everything above, then runs Steam's command with `run <game> --console ...
++--execute` after it. The prefix is then Steam's, in `steamapps/compatdata/<shortcut id>/pfx`. Add
++`--no-smooth-motion`, `--series-s` and the other options before `--`.
++
++## Smooth Motion
++
++On Windows this fork has no Smooth Motion code; the Windows driver applies it from a profile. On
++Linux the driver's Vulkan present layer (`VK_LAYER_NV_present`, RTX 40 and later) turns it on with
++`NVPRESENT_ENABLE_SMOOTH_MOTION=1`. The launcher sets it by default. `--no-smooth-motion` leaves it
++unset. It is also left off when you ask for the game's own frame generation (`--framegen`), so two
++frame generators never stack. To check that the layer loaded, run with `--debug` and look for
++`VK_LAYER_NV_present` in the Vulkan loader's lines and for `NVPRESENT` lines in the launcher's log.
+ 
+-With `proton-cachyos`, the Proton log (`PROTON_LOG=1`) showed an illegal
+-instruction inside NVIDIA's shader compiler (`libnvidia-gpucomp`):
++## Shaders and pipelines ahead
+ 
+-```text
+-err:vulkan:vkCreateComputePipelines Exception 0xc000001d in Unix call.
++```bash
++scripts/play-nvidia.sh shaders ~/Games/MyDump
+ ```
+ 
+-In each run, one translated compute shader had no `host pipeline` line after it
+-in the layer's log, so it is the likely trigger (the driver does not name it):
++```bash
++scripts/play-nvidia.sh warm --used
++```
++
++`shaders` translates every shader into the layer's cache. `warm --used` makes the pipelines that
++earlier runs drew with, so the driver has them compiled. Both get the same switches as a run, since
++some of them are part of the translation's key. Run both after each new build, and `warm --used`
++again after a vkd3d-proton (Proton) or driver update.
++
++Under vkd3d-proton the application's `ID3D12PipelineLibrary` is a stand-in while vkd3d-proton's own
++cache is on (the default). The pipelines `warm` makes land in vkd3d-proton's `vkd3d-proton.cache`
++and the NVIDIA driver's cache instead, which is where the time goes anyway. A pipeline library from
++another vkd3d-proton or driver is refused, and that counts as a miss, as on Windows.
++
++## Where things are
++
++`<prefix>` is `~/.local/share/victory/proton` (umu: the prefix itself; `$PROTON`: `<prefix>/pfx`)
++or, from Steam, `steamapps/compatdata/<id>/pfx`. `%LOCALAPPDATA%` there is
++`drive_c/users/steamuser/AppData/Local`.
+ 
+-1. first run: `4e296b1885c37b29`;
+-2. second run, with that one added to `VICTORY_LEAVE_OUT`: `8bb272e763f76148`.
++| What | Where |
++|---|---|
++| Translated shaders, pipeline book and library | `<prefix>/drive_c/users/steamuser/AppData/Local/victory/cache` |
++| Saves | `.../AppData/Local/victory/data` |
++| Crash log | `.../AppData/Local/VIctory/data/7952987A/crashes.log` (and `temp/` beside it) |
++| vkd3d-proton's cache | `~/.cache/victory/vkd3d-proton/vkd3d-proton.cache` |
++| NVIDIA's cache | `~/.cache/nvidia/GLCache` (or `__GL_SHADER_DISK_CACHE_PATH`) |
++| Launcher logs (and `--debug` logs) | `~/.local/state/victory/logs` |
++| F1 menu settings | `victory-settings.txt` in the repository folder (git-ignored) |
++
++## Helper shaders and d3dcompiler_47
+ 
+-Switching to Proton Experimental avoided this without leaving either shader
+-out. The two setups differ in more than the vkd3d-proton version, so which
+-difference matters is not known.
++The layer compiles a few dozen small helper shaders of its own when it starts: the
++indirect-argument clamp, the interface plane, the light estimate and others. Under Proton the
++system's HLSL compiler is Wine's own `d3dcompiler_47`, which is vkd3d-shader's compiler.
+ 
+-The Experimental run lasted a little over two minutes, with about 670 host
+-pipelines logged. The Proton log had no such error when checked about 90
+-seconds in. The run ended with `title suspended; ending the title`.
++- It ignores the root signatures written into the HLSL. The layer then makes them from the
++  source's `#define RS "..."` string itself (`victory-gpu/src/rootsig.rs`; logged once as "made
++  from their sources' strings instead").
++- It may not compile every helper. `hlsl-check` lists them. A helper that does not compile is
++  switched off. For the indirect clamp that means "no argument clamp: indirect execution dropped",
++  and the game draws almost nothing.
+ 
+-If you have to stay on the other Proton, a shader can be skipped, at the cost
+-of whatever it draws or computes. Keep the two the launcher already leaves out:
++If `hlsl-check` shows any `NO`, put Microsoft's `d3dcompiler_47.dll` into the prefix. The
++launcher runs winetricks with the same runner, Proton and prefix as the game (umu-run, or the
++`$PROTON` folder's own wine):
+ 
+-```sh
+---set VICTORY_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298,<hash>
++```bash
++scripts/play-nvidia.sh winetricks d3dcompiler_47
+ ```
+ 
+-This got past the first shader only to stop at the second.
++From Steam, `protontricks <id> d3dcompiler_47` (`protontricks -l` lists the shortcut's id).
++Afterwards `hlsl-check` should show `yes` in both of its first columns.
++
++## Write watches
++
++The layer notices which of the title's GPU memory the title wrote through Windows' write watching.
++Wine has two ways to provide it, and every run logs which one it got and what a first write cost:
++
++- `Wine write watches: in the kernel (userfaultfd), cheap`. Linux 6.7 or later and a Wine that has
++  them (upstream since 10.7; expected in current Proton-10-based builds).
++- `... by write protection and a signal per first write`, with a warning. Every first write is a
++  signal round trip, measured here at about 2.2 µs; with several thousand a frame that is about
++  16 ms of CPU a frame. Update Proton or the kernel.
++
++## Troubleshooting
++
++| What you see | Where to look | What to do |
++|---|---|---|
++| Next to nothing drawn; `no argument clamp: indirect execution dropped` in the log | `hlsl-check` | Microsoft's `d3dcompiler_47` in the prefix (above) |
++| `DXGI reports this NVIDIA card as AMD` | the log's `GPU vendor` line | `PROTON_ENABLE_NVAPI=1 DXVK_ENABLE_NVAPI=1` (the launcher sets them; from Steam, through the launcher) |
++| No DLSS: `not validly signed as Wine checks it` | the log | Wine could not verify NVIDIA's signature. If the files are NVIDIA's own, `--set VICTORY_WINE_TRUST_UNVERIFIED=1` |
++| No DLSS: Streamline loads, DLSS not supported | `scripts/play-nvidia.sh upscaler-check --device` | NVAPI on; Proton's `nvngx.dll` in `<prefix>/drive_c/windows/system32` |
++| `the process uses half of vm.max_map_count` | the log | `sudo sysctl -w vm.max_map_count=2147483642`, and in `/etc/sysctl.d/` |
++| `write watches: by write protection and a signal per first write` | the log | a newer Proton (proton-cachyos, GE-Proton) and kernel |
++| Mouse look stutters or stops (KDE Wayland) | | the X11 session, gamescope, or `PROTON_ENABLE_WAYLAND=1` with proton-cachyos/GE |
++| Stutter in the first minutes of a new build | | `shaders` and `warm --used` (above) |
++| A 5 s pause when quitting | | expected: the exit watchdog ends the process when vkd3d-proton's threads do not detach |
++| The game does not start again after F1's SAVE AND RESTART | the launcher's window | only the launcher restarts it: start through `play-nvidia.sh` |
++
++When something fails, keep these:
++
++1. the launcher's log `~/.local/state/victory/logs/victory-nvidia-<date>-<time>.log`;
++2. the crash log `<prefix>/drive_c/users/steamuser/AppData/Local/VIctory/data/7952987A/crashes.log`,
++   and the newest `.crash.log` in `temp/` beside it;
++3. with `--debug`: `vkd3d-proton-<date>-<time>.log`, `steam-*.log` (Proton), and DXVK's
++   `victory_dxgi.log`, all in `~/.local/state/victory/logs`;
++4. the output of `scripts/play-nvidia.sh hlsl-check`, `nvidia-smi`, and `uname -r`.
++
++## Known differences from Windows
++
++- Direct3D 12 is vkd3d-proton, so the Agility SDK (`D3D12\D3D12Core.dll`, `get-d3d12`) does not
++  apply, and `victory play` does not offer it under Wine.
++- No PowerShell: `get-dlss`, `get-fsr`, `get-mfg` and `get-d3d12` do not run. Fetch on Windows,
++  or as under *Set up*.
++- `SetThreadSelectedCpuSets` is a no-op in Wine, so `VICTORY_FAST_CORES` asks for nothing there.
++  To keep the game on the 9950X3D's cache CCD, use `taskset`, or the kernel's `amd_3d_vcache`
++  driver (`amd_x3d_mode` set to `cache`).
++- Raised thread priorities take effect only where Wine may raise them (`RLIMIT_NICE`).
++- Device-removed data (`VICTORY_D3D12_DRED`) is mostly empty under vkd3d-proton. Use
++  `VKD3D_CONFIG=breadcrumbs` with a debug build of vkd3d-proton instead.
++- Crash stack walks stop at the Windows/Linux boundary (inside the driver).
++- The first run of a build is not "about 14 fps until restarted" as on Windows: that is the
++  Windows driver's per-program cache. `victory play`'s warm-up restart does not apply to this
++  launcher.
++
++## Switches added for Proton
++
++| Switch | What |
++|---|---|
++| `VICTORY_PROTON=0\|1` | Proton paths off or on whatever the detection says (detection: ntdll's `wine_get_version`) |
++| `VICTORY_GPU_VENDOR=auto\|nvidia\|amd\|intel\|other` | the vendor the layer takes the card for; `auto` uses DXGI on Windows and the Vulkan device under Wine |
++| `VICTORY_WINE_TRUST_UNVERIFIED=1` | under Wine only, a DLL whose signature Wine cannot verify is loaded anyway, with a warning |
++| `VICTORY_RESTART_EXIT_CODE=<n>` | the F1 menu ends the run with exit code n (n+1: preload first) instead of starting PowerShell; set by `play-nvidia.sh` |
+ 
+-## Also seen
++## What was tested, and what was not
+ 
+-- `no host pipeline library: pipelines are not kept` appears in the layer's
+-  log, with Proton Experimental too.
+-- `--preload` was started once. The Proton log showed `vkd3d-proton` failing to
+-  open its cache's write file (`Failed to open stream archive write file
+-  exclusively`), probably because several processes compile at once. How much
+-  of a preload is kept under Proton has not been measured.
+-- A full `PROTON_LOG=1` log reached about 290 MB in one short run.
+-  `PROTON_LOG='-seh,-unwind'` kept it far smaller.
++Tested in a Linux container without a GPU:
+ 
+-## Not tested
++- the cross-compiled build;
++- `victory.exe --help`, `config` and `hlsl-check` under Wine 9.0;
++- the Wine detection, its log line and the write-watch test;
++- the Unix-to-`Z:` path conversion;
++- the parser of the helpers' root signatures (unit tests under Wine). On Wine's own D3D12 on Mesa
++  lavapipe, 16 of 19 strings became root signatures; the 3 others need more than lavapipe's 8
++  Vulkan descriptor sets, a limit of upstream vkd3d there, not of vkd3d-proton;
++- the launcher's choice of runner, its arguments and environment (`--dry-run`), its restart loop
++  and shellcheck.
+ 
+-DLSS, frame generation (DLSS or FSR 3), HDR, other cards and drivers, and long
+-play sessions. `Get-NVIDIA-DLSS.cmd` and the built-in download need Windows
+-PowerShell, which was not set up in these runs.
++Not tested: anything on an NVIDIA GPU under Proton, including whether Proton's vkd3d-shader
++compiles every helper.
+diff --git a/docs/proton-audit.md b/docs/proton-audit.md
+new file mode 100644
+index 0000000..0639f2f
+--- /dev/null
++++ b/docs/proton-audit.md
+@@ -0,0 +1,129 @@
++# Proton / Wine audit
++
++What can break, or run slower, when the Windows `victory.exe` runs under Wine with
++vkd3d-proton (D3D12 on Vulkan), DXVK's DXGI and dxvk-nvapi, on an NVIDIA GPU. The target is
++proton-cachyos or GE-Proton (both on Valve's Proton 10 tree), CachyOS, an RTX 4090 and a recent
++proprietary driver. This is not a native Linux port. Every Proton-only behaviour is gated at
++run time on `victory_core::wine::is_wine()`, and `VICTORY_PROTON=0|1` overrides it. Windows
++behaviour is unchanged.
++
++Sources read for this audit (2026-11-27): this tree; Wine master (`dlls/ntdll/unix/virtual.c`,
++`system.c`, `dlls/kernelbase/memory.c`); vkd3d-proton master (`README.md`,
++`libs/vkd3d/device.c`); vkd3d master (`libs/vkd3d-shader/hlsl.y`, `hlsl.c`); DXVK master
++(`dxgi_adapter.cpp`, `dxgi_interfaces.h`, `dxvk.conf`). Line numbers are of this tree before the
++Proton work.
++
++How to read the status column:
++
++- **fixed**: changed in this branch, behind a Wine-only path where behaviour must differ.
++- **logged**: the run now measures it or says what it found; no behaviour change.
++- **launcher**: handled by `scripts/play-nvidia.sh` (environment, paths, checks).
++- **docs**: written up in `docs/linux-proton.md`; nothing to change in code.
++- **open**: needs the RTX 4090 to decide.
++
++Likelihood: **H** = expected to hit on the first run, **M** = plausible, **L** = unlikely or
++only off the default path.
++
++## 1. Blockers found by reading the sources
++
++| # | Where | Risk | Why | Fix | L | Status |
++|---|---|---|---|---|---|---|
++| B1 | `crates/victory-gpu/src/indirect.rs:251` (clamp), `compose.rs:79`, `ambient.rs:525`, `host.rs:1566`, `host.rs:4389`, `host/awake.rs:129`, `host/send.rs:89`, `host/upcheck.rs:75`, `tiles.rs:1287`, `inplace.rs:770`, `indirect.rs:347` | **Every indirect draw and dispatch dropped.** All runtime helper shaders get their root signature from an HLSL `[RootSignature(RS)]` attribute and call `CreateRootSignature(0, blob)`. | Under Proton, `D3DCompile` is Wine's builtin `d3dcompiler_47`, which is vkd3d-shader's HLSL compiler. Current vkd3d (2.2) treats `[RootSignature]` as an "Unrecognized attribute" (`hlsl.y:727`) and emits no `RTS0` part. `CreateRootSignature` then fails, and `indirect::clamp()` logs "no argument clamp: indirect execution dropped". The Series S UI plane, the light estimate, the on-card memory compare, the keep-awake pass and the texture/plane helpers fail the same way. Wine 9.0 (tested here) is worse: it refuses every `*_5_1` target with `E_NOTIMPL` and cannot parse `RWByteAddressBuffer`. | `victory-gpu::rootsig`: try the blob first, unchanged. When that fails and the blob has no `RTS0` part, parse the `#define RS "..."` string of the shader's own source (the subset the runtime uses: `RootFlags`, `RootConstants`, root `CBV`/`SRV`/`UAV`, `DescriptorTable` with ranges and flags, `StaticSampler`), serialize it with `D3D12SerializeVersionedRootSignature` (1.1, with HLSL's default flags) and create it. Windows never reaches the fallback. A new `victory hlsl-check` command compiles every helper with the system compiler and reports compile, `RTS0` and fallback results. If a helper still fails to *compile* under vkd3d-shader, the remedy is Microsoft's `d3dcompiler_47` in the prefix (`docs/linux-proton.md`). | H | fixed + logged; compile coverage open |
++| B2 | `apps/victory/src/play.rs:670` (`check_shader_model`), `main.rs:118` (`windows_build`) | `victory play` (and a double click) tells a Proton user to fetch Microsoft's D3D12 Agility SDK, and warns that the game may close. | Proton reports Windows 10 (build 19045), so `windows_10` is true even though vkd3d-proton runs SM 6.6+. The fetch runs `powershell.exe`, which Wine does not ship. | Under Wine, skip the Windows-10 branch entirely: vkd3d-proton is the runtime and the Agility SDK does not apply. Still refuse below SM 6.6 (an old vkd3d-proton or driver). | H | fixed |
++| B3 | `crates/victory-gpu/src/host/menu.rs:511` | F1 "SAVE AND RESTART", "PRELOAD SHADERS" and the warm-up restart start `powershell.exe`. | Wine has no PowerShell: the restart fails ("SAVED, BUT THE RESTART FAILED"), or a stub `powershell.exe` succeeds, the run ends, and nothing starts again. | When the launcher sets `VICTORY_RESTART_EXIT_CODE=<n>`, the menu ends the run with exit code `n` (or `n+1` for preload), and `play-nvidia.sh` starts the game again. That path is only taken with the variable set, so Windows is unchanged. | H | fixed + launcher |
++| B4 | `crates/victory-gpu/src/indirect.rs:286` (`amd()`), `host.rs:952` | NVIDIA-specific behaviour silently replaced by AMD's. | Without NVAPI enabled, DXVK reports an NVIDIA GPU as AMD: vendor `0x1002`, device `0x73df`, description unchanged (`dxgi_adapter.cpp:434-446`). `amd()` then lets indirect dispatches run 2^20 groups (Windows NVIDIA: 65,535). | `victory-gpu::vendor`: `VICTORY_GPU_VENDOR=auto|nvidia|amd|intel|other`. Under Wine, auto takes the real driver identity: `IDXGIVkInteropAdapter::GetVulkanHandles`, then `vkGetPhysicalDeviceProperties`; failing that, an NVIDIA description under a spoofed AMD ID counts as NVIDIA. It logs when DXGI and Vulkan disagree, with the fix (`PROTON_ENABLE_NVAPI=1`). `amd()` uses it. The launcher always enables NVAPI. | H without NVAPI | fixed + launcher |
++| B5 | `vkd3d-proton.cache` in the current directory | Game-derived data written into the repository checkout (asset policy, rule #1). | vkd3d-proton writes its DXIL->SPIR-V cache to the current directory unless `VKD3D_SHADER_CACHE_PATH` is set (vkd3d-proton README, "Shader cache"). Both launchers run from the repository folder, where `victory.toml` is read. | The launcher sets `VKD3D_SHADER_CACHE_PATH` to a folder outside the repository and refuses a prefix (`STEAM_COMPAT_DATA_PATH`) inside it. `.gitignore` gains `vkd3d-proton.cache*`. | H | launcher |
++
++## 2. Loader and OS layer
++
++| # | Where | Risk | Why | Fix | L | Status |
++|---|---|---|---|---|---|---|
++| L1 | `victory-loader` (all) | Inline hooks or byte patches of system DLLs | None found. The only code patches are of the *title's* image: TLS loads (`tls.rs:78`) and import thunks (`thunks.rs`). Diagnostics hook our own import table only (`timeline/hooks.rs`). Nothing assumes Microsoft's prologues. There is no `hooks.rs` in `victory-loader`. | none | L | docs |
++| L2 | `tls.rs:23-106`, `threads.rs` (`OwnTls::save`) | `gs:[0x58]` (TEB.ThreadLocalStoragePointer) | Wine's x86-64 TEB layout matches Windows, and `%gs` points at the TEB in PE code. Static TLS of a dynamically loaded DLL (`tls::redirect`) is supported by Wine's loader. | none | L | docs |
++| L3 | `prepare.rs:98` | DYNAMIC_BASE image relocated away from its preferred base | Already handled: the TLS callback relocation is neutralised, and the comment names Wine. | none | L | docs |
++| L4 | `threads.rs:161` (`end_other_threads`), `threads.rs:343` (`starts_in`) | Exit ends vkd3d-proton/DXVK worker threads with `TerminateThread` | Wine's `ThreadQuerySetWin32StartAddress` works, but vkd3d-proton's and DXVK's threads start in their own DLLs, not `ntdll`, so they are terminated too. Detach code that then waits on them hangs until the 5 s watchdog `TerminateProcess`es. | none (the watchdog covers it); watch for a 5 s pause at exit | M | docs |
++| L5 | `main.rs:118` (`RtlGetVersion`), `play.rs:670` | Proton reports Windows 10 | see B2 | B2 | H | fixed |
++| L6 | No direct syscalls; no KUSER_SHARED_DATA or PEB offsets | - | None found (searched for `syscall`, `0x7ffe0000`, `gs:[0x60]`, `gs:[0x30]`). | none | L | docs |
++| L7 | `xmem.rs:92-160` (`XMemVirtualAlloc`), `upload.rs:61` | `VirtualAlloc2` with `MemExtendedParameterAddressRequirements` (title memory between 4 GiB and 2^40), placeholders | Implemented in Wine (`virtual.c:5217-5242`, placeholders `5062-5075`, `5392-5409`; `MapViewOfFile3` in `kernelbase/memory.c:332`). Wine's address-space layout differs (low 4 GiB partly reserved by Wine itself), and `xmem` keeps a 32-bit window for the title's 32-bit heap. | none in code; `victory run` logs refusals ("XMemVirtualAlloc refused") | M | open |
++| L8 | `xmem.rs:702-706`, `xmem.rs:2026` | Physical-page sections: commit accounting | Already Wine-aware: under Wine the 6.1 GiB section is `SEC_COMMIT` (a sparse file) instead of committing page by page, which costs a wineserver round trip per page. The README's error 1455 ("paging file") is Windows' commit limit. Wine has no commit limit, so 1455 cannot happen there, but an over-committed Linux box hits the OOM killer instead. The existing `on_wine()` now goes through `victory_core::wine::is_wine()`. | routed through the shared detection | L | fixed |
++| L9 | `xmem.rs:141` (`MEM_WRITE_WATCH`), `watch.rs:261` (`GetWriteWatch` with reset) | **Write watching of title GPU memory: the fault rate** | Windows keeps dirty bits with no faults. Wine has two implementations. (a) Kernel write watches: userfaultfd `WP_ASYNC` plus `PAGEMAP_SCAN` (`virtual.c:399-438`), which needs Linux ≥ 6.7 and a Wine with `USE_UFFD_WRITEWATCH` (upstream since Wine 10.7, commit `c52eab90`, 2025-04-25; expected in current Proton-10-based builds). A first write after a reset is an in-kernel minor fault, with no signal and no VMA split. (b) Otherwise, pages are `mprotect`ed read-only, and every first write is a SIGSEGV handled inside ntdll (`virtual.c:4579-4594`) under Wine's one process-wide `virtual_mutex`, plus an `mprotect` that splits a VMA. Estimate from this tree's own measurements: 29 MB of watched memory written a frame (`watch.rs` `parts_on`, session play-1125-0203), about 7,400 pages, so about 7,400 faults a frame (220k/s at 30 fps). Path (b) was measured here at 2.2–2.3 µs a first write, single-threaded and uncontended (Ubuntu's Wine 9.0, Linux 6.18), so about 16 ms of CPU a frame, more under contention on the one lock, with up to about 15k transient VMAs. Path (a) is a minor fault in the kernel, an estimated 0.3–1 µs a page, spread over threads. | At start, under Wine, a self-test writes 4,096 freshly reset write-watched pages, times it, and logs which mode is in effect (kernel or signal), with the fix for the slow one. No default changed: there is no write-watch-free path to fall back to. | M | logged |
++| L10 | `watch.rs:3052` (VEH `on_write`), `watch.rs:829` (`BLOCK` = 64 KiB), `titlewrite.rs` | **Guarded view blocks: faults through the vectored handler** | Section views cannot be write-watched, so each copied 64 KiB block is made read-only and the first write faults into our VEH, which reopens it. Under Wine that is a full exception dispatch (signal, user-mode dispatcher, VEH, `NtContinue`), estimated at 8–20 µs against 2–4 µs on Windows. `titlewrite.rs` measured 590 faults and as many re-protects a frame, so about 6–12 ms of CPU a frame under Wine. Each guarded block inside a view splits its VMA in up to three. | Not changed blind. Experiments to A/B on hardware: `VICTORY_STORE_BESIDE=1` and `VICTORY_COPY_BESIDE=1` (fewer protection changes, same faults). The VMA monitor (L11) says whether the split count matters. | M | logged; open |
++| L11 | whole process | **`vm.max_map_count`** | Linux limits VMAs per process (default 65,530; Arch and CachyOS ship 1,048,576). Every section view is its own VMA, and every protection boundary inside a mapping adds one. The title maps a 6.1 GiB section in 64 KiB pages, and copies guard 64 KiB blocks. With fragmented views and guards the worst case is about 100k–200k VMAs, far past 65,530. Past the limit, `mmap` and `mprotect` fail with `ENOMEM`: mapping calls fail ("mapping physical pages failed"), or a guard is not applied, so a write goes unnoticed and the GPU reads stale data. | Under Wine, a low-priority thread reads `Z:\proc\self\maps` and `Z:\proc\sys\vm\max_map_count` every 10 s and warns once past 50 % and 80 %, naming the sysctl. The launcher warns before starting if the limit is below 1,048,576. | M | logged + launcher |
++| L12 | `titlewrite/decode.rs:121` (`upper`), `titlewrite.rs:313` | VEH reads and writes `CONTEXT`, including the AVX upper halves through `LocateXStateFeature` | Wine fills `CONTEXT_XSTATE` for exception handlers and implements `GetXStateFeaturesMask`/`LocateXStateFeature`. If either fails, `upper()` returns `None`, the store is "not understood", and the block is opened as before. The path is off unless `VICTORY_STORE_BESIDE=1`. | none | L | docs |
++| L13 | `safecopy.rs` (`rep movsb` with a failing exit set from the VEH), `host.rs:9058` (`write_mapped`) | Fault-tolerant copies; `NtWriteVirtualMemory` fallback | `safecopy` (on by default) changes `CONTEXT.Rip` in the handler, which works under Wine. With `VICTORY_SAFE_COPY=0` the copies go through `NtWriteVirtualMemory`, and in Wine **every** call is a wineserver round trip that writes through `/proc/pid/mem` (`virtual.c:6760-6784`). That is slow, serialized, and writes past page protections and into reserved pages, which Windows refuses. | Under Wine, `VICTORY_SAFE_COPY=0` is still honoured but warns once, explaining the cost. | L | fixed (warning) |
++| L14 | `crash.rs:122`, `crash.rs:684` | Crash reporter: `SetUnhandledExceptionFilter`, `RtlVirtualUnwind`, `RtlLookupFunctionEntry` | Implemented in Wine. Unwinding through Unix-side frames (vkd3d-proton's Vulkan driver calls) stops at the PE/Unix boundary, so crash logs inside the driver show fewer frames. | none | L | docs |
++| L15 | `cores.rs:106` (`SetThreadSelectedCpuSets`), `cores.rs:7` | CPU sets and fast-core pinning | Wine's `SetThreadSelectedCpuSets` is a stub that returns TRUE (`kernelbase/memory.c:1559`), so the log line "kept on the fast cores" means nothing there. `EfficiencyClass` comes from `/sys/devices/cpu_core/cpus` (Intel hybrid only, `system.c:1141`), so on the 9950X3D every core is class 0 and nothing is pinned, which is the same as Windows. | Under Wine the success line says the call is a no-op there. To keep threads on the V-cache CCD, use `taskset` or the kernel's `amd_x3d_mode`/game mode (docs). | L | fixed (log) + docs |
++| L16 | `runtime.rs:269` (`timeBeginPeriod(1)`), `runtime.rs:288` (`SetPriorityClass`), thread priorities | Timer resolution and priorities | Wine's waits are already high resolution; `timeBeginPeriod` is harmless. Thread priorities above normal need `RLIMIT_NICE` or a realtime-capable setup on Linux, otherwise Wine ignores them silently. `QueryPerformanceFrequency` is 10 MHz under Wine (it is not hardcoded anywhere here: `timeline/record.rs:79` asks for it). | none | L | docs |
++| L17 | `crates/victory-core/src/config.rs` (paths), launcher | `victory.toml` and `VICTORY_*` paths are Windows paths | A Unix path (`/home/…`) means "root of the current drive" to Windows code: it works only while the current directory is on `Z:`. | The launcher converts every path it passes to `Z:\…` (Wine and Proton always map `Z:` to `/`; see `docs/linux-proton.md` for why this beats `winepath`). Under Wine, `Config` also turns absolute Unix paths found in `victory.toml` into `Z:\…`, so a hand-edited file works from any directory. | M | fixed + launcher |
++| L18 | `files.rs` (title paths), dumps on ext4/btrfs | Case sensitivity | Wine resolves names case-insensitively on case-sensitive file systems by scanning directories on a miss. That is correct but slow in big folders. An ext4 folder with casefold (`chattr +F` on an empty dir, `mkfs.ext4 -O casefold`) avoids the scans. | docs | L | docs |
++| L19 | `dstorage.rs:346` (`VICTORY_DSTORAGE_IO=direct`) | `FILE_FLAG_NO_BUFFERING` alignment | Opt-in only. Wine accepts the flag without `O_DIRECT`, so there is no alignment failure, but also no cache bypass. `ReOpenFile` (the default `handles` mode) exists in Wine, and a failure falls back to the first handle. No `DeviceIoControl` or NTFS-only calls. DirectStorage is our own HLE over plain file reads; no `dstorage.dll` is loaded. | none | L | docs |
++| L20 | `lifecycle.rs:117` (borderless popup), `lifecycle.rs:196` (`SetCursorPos` mouse warp) | Windowing and mouse look | Wine's X11 driver under KDE's XWayland warps the pointer only while it is grabbed and hidden. Mouse look can stutter or stop there. | docs: use the X11 session or gamescope if mouse look misbehaves; `PROTON_ENABLE_WAYLAND=1` (proton-cachyos/GE) is the alternative | M | docs |
++| L21 | `gameinput.rs:1246` (XInput), `gameinput/dualsense.rs` (HID) | Controllers | XInput goes through Wine's `xinput1_4` over SDL/hidraw; DualSense HID needs read access to `/dev/hidraw*` (Steam's udev rules). Steam Input may present the pad as an Xbox pad either way. | docs | L | docs |
++| L23 | `watch.rs:1336` (`placeholder`, `NtQueryVirtualMemory` class 7), `watch.rs:2318` | "Known holes" never engage under Wine | `VICTORY_KNOWN_HOLES` (on) treats empty placeholder blocks as known, so each refresh need not ask Windows about them again. On Windows that saved up to 111 ms a frame of all threads' time (watch.rs, run next1-1). Wine does not implement `MemoryRegionInformationEx` (class 7), and its class 3 leaves `RegionType` at 0 (`virtual.c:5745`, "FIXME"). So `placeholder()` is always false there, and holes are asked about at every refresh, as with `VICTORY_KNOWN_HOLES=0`: correct, but slower. Confirmed under Wine 9.0: the four watch tests that check holes fail, and the other 56 pass. | Proposed, not done: under Wine, `xmem` tells the GPU side which reservations are its placeholders (it makes them all), and `placeholder()` answers from that. It needs care with splits, views and frees, so it should be measured on the title first. | H (perf) | open |
++| L22 | `play.rs:390` and later (`powershell.exe` downloaders `get-dlss`, `get-fsr`, `get-d3d12`, `get-mfg`) | Downloads need PowerShell | Wine has none: the commands failed with "starting Windows PowerShell", and `victory play` offered downloads it could not make. | Under Wine the fetchers stop with a message naming the doc, and `play` does not offer them. Docs: fetch on Windows, or unpack NVIDIA's Streamline SDK and set `VICTORY_STREAMLINE_DIR` (the launcher converts the path). `get-d3d12` is never needed under Proton. | M | fixed + docs |
++
++## 3. GPU layer (D3D12 on vkd3d-proton)
++
++### Features used, and how vkd3d-proton on NVIDIA takes them
++
++| Feature (where) | vkd3d-proton on NVIDIA | Notes |
++|---|---|---|
++| SM 6.6, `ResourceDescriptorHeap[]` (all translated shaders; `streamline.rs` `SHADER_MODEL_NEEDED`) | yes (SM 6.6+ with descriptor indexing and mutable descriptors) | `host.rs` logs the model it gets; below 6.6 it logs an error. |
++| Mesh shaders (`pipeline/host.rs`, `draw.rs`; `D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS`) | yes (`VK_EXT_mesh_shader`) | |
++| Wave size and lanes (`OPTIONS1` `WaveLaneCountMin/Max`, `host.rs:941`; WaveSize in `emit`) | NVIDIA reports 32/32 | `VICTORY_HOST_WAVE=32` for `shaders`, as on Windows. |
++| 64-bit integer ops and atomics (emitted by the translator; not queried) | yes on NVIDIA | |
++| Static samplers with anisotropic filtering and point mips (`OPTIONS19`, `emit/host.rs:192`, `pipeline/host.rs:462`) | answered (`device.c:5318`) | |
++| Enhanced barriers (`ID3D12GraphicsCommandList7::Barrier`, 20 files) | yes (vkd3d-proton ≥ 2.12) | |
++| `ExecuteIndirect` with `DRAW`/`DISPATCH` signatures only (`indirect.rs:317`, `:606`, `list.rs:2448`) | yes, plain indirect (no device-generated commands needed) | The 65,535-group clamp matters, see B4. |
++| Tiled (reserved) resources (`tiles.rs`, `resource.rs`; `TiledResourcesTier`) | yes (sparse binding) | `VICTORY_SOFT_VIEWS=copies` keeps the title's page mappings off the host. |
++| `OpenExistingHeapFromAddress`/`FromFileMapping` (`inplace.rs:242`, `port.rs`) | implemented in the Windows build (`device.c:7554-7650`, `VK_EXT_external_memory_host`) | Importing a Wine section view as host memory is the least-tested combination; the in-place paths are off by default (`VICTORY_PORT_CONSTANTS`). |
++| `OPTIONS7`, `OPTIONS12` (enhanced barriers), `OPTIONS16` (GPU upload heaps), `OPTIONS19` (`pipeline/host.rs:462`) | all answered (`device.c:5106`, `5193`, `5265`, `5318`) | GPU upload heaps need resizable BAR; vkd3d-proton reports what it has. |
++| DXR (`VICTORY_BVH_BUILDER=1`, off by default) | DXR 1.1 is on by default; `VKD3D_CONFIG=nodxr` turns it off | No stale `dxr`/`dxr11` flags are set anywhere. The title's own BVH builder is compute, not DXR. |
++| Pipeline library (`pipeline/library.rs`) | a dummy cache while vkd3d-proton's own cache is on (README, "Behavior of ID3D12PipelineLibrary") | See G5. |
++| Shared fences, sampler feedback, work graphs | not used | none found. |
++| `D3DCompile` for helper shaders (FXC profiles `*_5_1`) | Wine's builtin compiler | See B1. |
++| DRED, debug layer, GBV (diagnostics builds only) | partly stubs | `VICTORY_D3D12_DRED`: vkd3d-proton returns no breadcrumbs. Use `VKD3D_CONFIG=breadcrumbs` (debug builds of vkd3d-proton) instead. |
++
++### Risks
++
++| # | Where | Risk | Why | Fix | L | Status |
++|---|---|---|---|---|---|---|
++| G1 | `descriptor/host.rs:1889` (`probe_view_limit`), `:1854` | Heap size taken from a Windows constant | Heap sizes are probed by creating heaps (2^22, then 2^21), falling back to 1,000,000, so vkd3d-proton's own limit decides. Good. Gap: 1,000,000 itself is assumed, never probed, and vkd3d-proton's limit follows the Vulkan driver's descriptor limits. | If 1,000,000 does not fit, search down for the largest heap that does, and log it (never reached on Windows, where tier 2 guarantees 1,000,000). | L | fixed |
++| G2 | B4 | vendor | see B4 | | H | fixed |
++| G3 | `streamline.rs:632` (`dlss_framegen_card`), `streamline.rs:641`, `play.rs:511` | RTX-generation checks by adapter name | DXVK keeps the real description when it hides the vendor, so "NVIDIA GeForce RTX 4090" still matches. | none | L | docs |
++| G4 | `streamline.rs:730` (`verify_signature`, `WinVerifyTrust`) | DLSS/FSR DLLs refused as "not validly signed" | Wine's `WinVerifyTrust` builds the chain from the host's CA bundle. NVIDIA's and AMD's chains end at DigiCert roots that are in it, so it should pass, but Wine's Authenticode is less complete than Windows'. The check stays strict. | Under Wine, a failure says so and names the explicit opt-in `VICTORY_WINE_TRUST_UNVERIFIED=1` (never on by default; Wine-only; logged at every load). | M | fixed (opt-in) |
++| G5 | `pipeline/library.rs`, `warm.rs`, `warm --used` | Pipeline library semantics differ | With vkd3d-proton's shader cache on (the default), the app's `ID3D12PipelineLibrary` is a dummy (vkd3d-proton README). `warm` still pays off, because building the pipelines fills vkd3d-proton's `vkd3d-proton.cache` and the NVIDIA driver's cache. A library whose `Load*Pipeline` misses or whose deserialisation is refused (driver or vkd3d-proton update) is already handled as a miss. The NVIDIA cache is not keyed by exe path as on Windows ("a build run from another folder starts cold"). | docs: where the caches are, and that `warm --used` runs once per vkd3d-proton or driver update; the launcher keeps `VKD3D_SHADER_CACHE_PATH` and `__GL_SHADER_DISK_CACHE_PATH` stable and outside the repository | M | launcher + docs |
++| G6 | `list.rs:1138` | Mapped upload buffers report `MEM_FREE` to `VirtualQuery` | Already handled. vkd3d-proton's mapped memory is mapped by the Vulkan driver on the Unix side, so Wine has no view for it. Any new check that "validates" a D3D12-mapped pointer with `VirtualQuery` would be wrong under Wine. | none | L | docs |
++| G7 | `host.rs:10118`, `host.rs:9823` (flip-discard swap chain, `ResizeBuffers`), `queue/behind.rs` (presents on a thread of their own) | Presentation and pacing | DXVK's DXGI on vkd3d-proton's swap chain presents through `VK_KHR_present_wait`. With frame generation on the driver side (Smooth Motion), the driver's `VK_LAYER_NV_present` sits between vkd3d-proton and the compositor. HDR is not used (the title presents 8/10-bit SDR). Fullscreen is borderless (`lifecycle.rs`), so there is no exclusive mode. | `VKD3D_SWAPCHAIN_PRESENT_MODE` is available if pacing needs it | L | docs |
++| G8 | `queue.rs`, `fence.rs` (`SetEventOnCompletion` + `WaitForSingleObject`), copy queue | Fence and event timing | vkd3d-proton signals events from a fence-waiter thread, so there is a little more latency per wake than on Windows. With ntsync (Linux 6.14+, proton-cachyos/GE) or fsync, events are cheap; without, every wait is a wineserver round trip. | docs: ntsync or fsync on (the default in proton-cachyos/GE) | M | docs |
++| G9 | Streamline DLSS SR/FG | DLSS under Proton | Needs dxvk-nvapi (`PROTON_ENABLE_NVAPI=1`, `DXVK_ENABLE_NVAPI=1`) and Proton's `nvngx.dll`. DLSS frame generation additionally needs the driver's and dxvk-nvapi's support for it. | launcher sets NVAPI; docs | M | launcher + docs |
++| G10 | Smooth Motion | Driver frame generation on Linux | The Windows fork has no Smooth Motion code (no `victory_sm.exe` in this tree). On Linux the driver's `VK_LAYER_NV_present` layer turns it on with `NVPRESENT_ENABLE_SMOOTH_MOTION=1` (RTX 40+). It must not run with DLSS or FSR frame generation at the same time. | launcher sets it unless `--no-smooth-motion`, and keeps the in-game frame generation off unless asked for | M | launcher |
++
++## 4. What was checked under Wine here
++
++Wine 9.0 (Ubuntu), Linux 6.18, no GPU; the cross-compiled test binaries and `victory.exe`:
++
++- `victory.exe --help`, `config` (Unix paths become `Z:\…`) and `hlsl-check` run.
++- The Wine detection and its log line; the write-watch test reports signal-based write watches
++  at 2.2–2.3 µs per first write, with every written page noticed.
++- `victory-core`: 15 of 15 tests pass. `victory-hle` `xmem`: 21 of 21 pass (address-constrained
++  `VirtualAlloc2`, placeholders, `MapViewOfFile3`, physical pages mapped, aliased and unmapped,
++  lazy views brought in through the vectored handler). `victory-gpu` `watch`, `safecopy`,
++  `titlewrite`: 56 of 60 pass, and the 4 that fail are L23.
++- `rootsig`: the parser's tests pass, including every `#define RS` string in the sources. On
++  Wine's own D3D12 (upstream vkd3d 1.10) on Mesa lavapipe, 16 of 19 strings became root
++  signatures. The other 3 need more than lavapipe's 8 Vulkan descriptor sets, which upstream
++  vkd3d's binding model hits and vkd3d-proton's does not.
++- Wine 9.0's builtin compiler (vkd3d 1.10) compiles none of the helpers (`*_5_1` targets are
++  unknown to it). Current vkd3d knows them; see B1.
++
++## 5. What this audit could not settle here
++
++- Whether every helper HLSL compiles under the vkd3d-shader that proton-cachyos and GE-Proton
++  bundle. Only Wine 9.0's (vkd3d 1.10) could be run here, and it compiles none of them. `victory
++  hlsl-check` answers it on the target in seconds, and Microsoft's `d3dcompiler_47` in the prefix
++  is the remedy.
++- The write-watch mode, VMA counts and fault costs: estimates above; the run now logs the real
++  ones.
++- Everything that needs the GPU: device creation, mesh and wave paths, frame generation,
++  Smooth Motion.
+diff --git a/scripts/build-linux.sh b/scripts/build-linux.sh
+new file mode 100755
+index 0000000..7bbfe95
+--- /dev/null
++++ b/scripts/build-linux.sh
+@@ -0,0 +1,77 @@
++#!/usr/bin/env bash
++# Builds the Windows victory.exe on Linux, to run under Proton or Wine (docs/linux-proton.md). This is the
++# same Windows program the PowerShell launchers build, cross-compiled; it is not a native Linux build.
++#
++#   scripts/build-linux.sh                 release build: target/x86_64-pc-windows-msvc/release/victory.exe
++#   scripts/build-linux.sh diag            the diagnostics build (target/x86_64-pc-windows-msvc/diag/)
++#   scripts/build-linux.sh release --gnu   experimental: x86_64-pc-windows-gnu with mingw-w64 (see the doc)
++#   scripts/build-linux.sh -- <args>       anything after -- goes to cargo (e.g. -- -p victory-core)
++#
++# Needs rustup (the toolchain is pinned in rust-toolchain.toml), cargo-xwin (cargo install cargo-xwin --locked),
++# clang and lld (lld-link). The first build downloads Microsoft's CRT and Windows SDK libraries, under
++# Microsoft's licence, into cargo-xwin's cache (~/.cache/cargo-xwin); later builds use that copy.
++set -euo pipefail
++
++repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
++build=release
++gnu=0
++extra=()
++while (($#)); do
++    case $1 in
++        release | diag) build=$1 ;;
++        --gnu) gnu=1 ;;
++        -h | --help)
++            sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
++            exit 0
++            ;;
++        --)
++            shift
++            extra=("$@")
++            break
++            ;;
++        *)
++            echo "unknown option: $1 (see --help)" >&2
++            exit 2
++            ;;
++    esac
++    shift
++done
++
++need() {
++    if ! command -v "$1" >/dev/null 2>&1; then
++        echo "$1 not found: $2" >&2
++        exit 1
++    fi
++}
++# Where `cargo install` puts cargo-xwin, whether or not the shell has it on its PATH.
++PATH="$HOME/.cargo/bin:$PATH"
++need cargo "install Rust with rustup (https://rustup.rs)"
++need rustup "install Rust with rustup (https://rustup.rs); the toolchain is pinned in rust-toolchain.toml"
++
++cd "$repo"
++profile=(--release)
++features=()
++if [[ $build == diag ]]; then
++    profile=(--profile diag)
++    features=(--features diagnostics)
++fi
++
++if ((gnu)); then
++    # Not the supported path: the MSVC target is. Kept for machines where cargo-xwin cannot fetch the CRT.
++    target=x86_64-pc-windows-gnu
++    need x86_64-w64-mingw32-gcc "install mingw-w64 (pacman -S mingw-w64-gcc, apt install mingw-w64)"
++    rustup target add "$target" >/dev/null
++    cargo build --locked "${profile[@]}" -p victory "${features[@]}" --target "$target" "${extra[@]}"
++else
++    target=x86_64-pc-windows-msvc
++    need cargo-xwin "cargo install cargo-xwin --locked"
++    need clang "install clang (pacman -S clang, apt install clang)"
++    need lld-link "install lld (pacman -S lld, apt install lld)"
++    cargo xwin build --locked "${profile[@]}" -p victory "${features[@]}" --target "$target" "${extra[@]}"
++fi
++
++out="$repo/target/$target/$build/victory.exe"
++if [[ -f $out ]]; then
++    echo "Built $out"
++    echo "Start it with scripts/play-nvidia.sh --exe /path/to/game_scarlett_master.exe"
++fi
+diff --git a/scripts/play-nvidia.sh b/scripts/play-nvidia.sh
+new file mode 100755
+index 0000000..a6263da
+--- /dev/null
++++ b/scripts/play-nvidia.sh
+@@ -0,0 +1,467 @@
++#!/usr/bin/env bash
++# Starts your own copy of the title on Linux, through Proton (or Wine), with the settings scripts/play-nvidia.ps1
++# (play-foxhound.ps1) starts it with on Windows. The program is the Windows victory.exe (scripts/build-linux.sh
++# builds it); Proton's vkd3d-proton, DXVK and dxvk-nvapi run it. docs/linux-proton.md has the details.
++#
++#   scripts/play-nvidia.sh --exe ~/Games/MyDump/game_scarlett_master.exe
++#   scripts/play-nvidia.sh --exe ... --series-s            Series S profile (1280x720 inside, faster, softer)
++#   scripts/play-nvidia.sh --exe ... --no-smooth-motion    without the driver's Smooth Motion frame generation
++#   scripts/play-nvidia.sh --exe ... --debug               Proton, vkd3d-proton, DXVK and Vulkan loader logs too
++#   scripts/play-nvidia.sh shaders [folder]                translate every shader into the cache (once a build)
++#   scripts/play-nvidia.sh warm --used                     make the pipelines earlier runs drew with (once a build)
++#   scripts/play-nvidia.sh hlsl-check                      can this Proton compile the layer's helper shaders?
++#                                    (also upscaler-check [--device] and config, passed on to victory.exe as these)
++#   scripts/play-nvidia.sh winetricks d3dcompiler_47      winetricks in the same prefix, with the same Proton
++#   scripts/play-nvidia.sh --exe ... -- %command%          from Steam's launch options (non-Steam game; see the doc)
++#
++# Options (as the PowerShell launcher's): --series-x (the default) | --series-s, --res 1440|1080to1440|4k,
++# --dlss off|dlaa|quality|balanced|performance, --framegen [2-6], --no-framegen-ready, --fg-type auto|dlss|fsr,
++# --fps N, --preload, --build release|diag, --set NAME=VALUE (any switch, as often as needed).
++# Linux only: --no-smooth-motion, --debug, --victory PATH (the victory.exe to start), --prefix DIR (the Proton
++# prefix; default ~/.local/share/victory/proton), --dry-run (print what would run, run nothing).
++#
++# How it runs, the first that is there: what follows `--` (Steam's %command%); umu-run (PROTONPATH picks the
++# Proton, else $PROTON or a proton-cachyos/GE-Proton found on this PC, else umu's own); the Proton in $PROTON (or
++# one found); plain wine (a warning: it needs vkd3d-proton, DXVK and dxvk-nvapi installed into its prefix).
++#
++# In the game, F1 opens the settings menu. What it saves goes to victory-settings.txt in the repository's folder
++# and is applied here at every start, over the options above; SAVE AND RESTART ends the run and this script
++# starts it again. Each run writes a log to ~/.local/state/victory/logs. Every VICTORY_... switch is described
++# in a comment where the code reads it.
++set -euo pipefail
++
++repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
++script="$repo/scripts/$(basename "${BASH_SOURCE[0]}")"
++
++# Exit codes the F1 menu ends a run with to be started again (VICTORY_RESTART_EXIT_CODE; +1: preload first).
++restart_code=75
++
++say() { printf '%s\n' "$*" >&2; }
++die() {
++    say "play-nvidia.sh: $*"
++    exit 1
++}
++usage() {
++    sed -n '2,33p' "$script" | sed 's/^# \{0,1\}//'
++    exit "${1:-0}"
++}
++
++# `Z:\...` for an absolute Unix path (Wine and Proton map Z: to /); anything else as it is. This is what the
++# Windows program reads; see docs/linux-proton.md for why this and not winepath.
++dos() {
++    local p=$1
++    if [[ $p == /* && $p != //* ]]; then
++        p=${p//\//\\}
++        printf 'Z:%s' "$p"
++    else
++        printf '%s' "$p"
++    fi
++}
++# The Unix path of a `Z:\...` path (to check it exists); other drive letters as they are.
++unix() {
++    local p=$1
++    if [[ $p == [Zz]:\\* ]]; then
++        p=${p:2}
++        printf '%s' "${p//\\//}"
++    else
++        printf '%s' "$p"
++    fi
++}
++inside_repo() {
++    local p
++    p=$(realpath -m -- "$1")
++    [[ $p == "$repo" || $p == "$repo"/* ]]
++}
++
++exe=""
++victory=""
++build=release
++series_s=0
++res=1440
++dlss=quality
++framegen=0
++times=2
++no_fg_ready=0
++fg_type=auto
++fps=1000
++preload=0
++smooth=1
++debug=0
++dry_run=0
++prefix=""
++command=run
++more=()
++pass=()
++steam=()
++
++value() {
++    [[ $# -ge 2 && -n $2 ]] || die "$1 needs a value (see --help)"
++}
++while (($#)); do
++    case $1 in
++        --exe) value "$@"; exe=$2; shift ;;
++        --exe=*) exe=${1#*=} ;;
++        --victory) value "$@"; victory=$2; shift ;;
++        --build) value "$@"; build=$2; shift ;;
++        --series-s) series_s=1 ;;
++        --series-x) series_s=0 ;;
++        --res) value "$@"; res=$2; shift ;;
++        --dlss) value "$@"; dlss=$2; shift ;;
++        --framegen)
++            framegen=1
++            if [[ ${2:-} =~ ^[2-6]$ ]]; then
++                times=$2
++                shift
++            fi
++            ;;
++        --no-framegen-ready) no_fg_ready=1 ;;
++        --fg-type) value "$@"; fg_type=$2; shift ;;
++        --fps) value "$@"; fps=$2; shift ;;
++        --preload) preload=1 ;;
++        --set) value "$@"; more+=("$2"); shift ;;
++        --no-smooth-motion) smooth=0 ;;
++        --debug) debug=1 ;;
++        --dry-run) dry_run=1 ;;
++        --prefix) value "$@"; prefix=$2; shift ;;
++        -h | --help) usage 0 ;;
++        shaders | warm | hlsl-check | upscaler-check | config | winetricks)
++            command=$1
++            shift
++            pass=("$@")
++            break
++            ;;
++        --)
++            shift
++            steam=("$@")
++            break
++            ;;
++        *) die "unknown option $1 (see --help)" ;;
++    esac
++    shift
++done
++
++[[ $build == release || $build == diag ]] || die "--build is release or diag"
++[[ $res =~ ^(1440|1080to1440|4k)$ ]] || die "--res is 1440, 1080to1440 or 4k"
++[[ $dlss =~ ^(off|dlaa|quality|balanced|performance)$ ]] || die "--dlss is off, dlaa, quality, balanced or performance"
++[[ $fg_type =~ ^(auto|dlss|fsr)$ ]] || die "--fg-type is auto, dlss or fsr"
++if ! [[ $fps =~ ^[0-9]+$ ]] || ((fps < 1 || fps > 1000)); then die "--fps is 1 to 1000"; fi
++# The F1 menu's PRELOAD SHADERS (and a restart that asks for one) sets VICTORY_PRELOAD=1.
++[[ ${VICTORY_PRELOAD:-} == 1 ]] && preload=1
++
++# What the F1 menu saved: its own choices (VICTORY_MENU_...) stand in for the options above, and its switches go
++# over the settings below. An empty value unsets a switch.
++menu_file="$repo/victory-settings.txt"
++declare -A menu=()
++menu_keys=()
++if [[ -f $menu_file ]]; then
++    while IFS= read -r line || [[ -n $line ]]; do
++        line=${line%$'\r'}
++        if [[ $line =~ ^[[:space:]]*(VICTORY_[A-Z0-9_]+)[[:space:]]*=(.*)$ ]]; then
++            key=${BASH_REMATCH[1]}
++            val=${BASH_REMATCH[2]}
++            val=${val#"${val%%[![:space:]]*}"}
++            val=${val%"${val##*[![:space:]]}"}
++            [[ -v menu[$key] ]] || menu_keys+=("$key")
++            menu[$key]=$val
++        fi
++    done <"$menu_file"
++fi
++[[ -v menu[VICTORY_MENU_CONSOLE] ]] && { [[ ${menu[VICTORY_MENU_CONSOLE]} == series-s ]] && series_s=1 || series_s=0; }
++[[ ${menu[VICTORY_MENU_RES]:-} =~ ^(1440|1080to1440|4k)$ ]] && res=${menu[VICTORY_MENU_RES]}
++[[ ${menu[VICTORY_MENU_DLSS]:-} =~ ^(off|dlaa|quality|balanced|performance)$ ]] && dlss=${menu[VICTORY_MENU_DLSS]}
++if [[ -v menu[VICTORY_MENU_FRAMEGEN] ]]; then
++    # 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
++    [[ ${menu[VICTORY_MENU_FRAMEGEN]} =~ ^[1-6]$ ]] && framegen=1 || framegen=0
++    [[ ${menu[VICTORY_MENU_FRAMEGEN]} =~ ^[2-6]$ ]] && times=${menu[VICTORY_MENU_FRAMEGEN]}
++fi
++[[ ${menu[VICTORY_MENU_FG_TYPE]:-} =~ ^(auto|dlss|fsr)$ ]] && fg_type=${menu[VICTORY_MENU_FG_TYPE]}
++if [[ ${menu[VICTORY_MENU_FPS]:-} =~ ^[0-9]+$ ]] && ((menu[VICTORY_MENU_FPS] >= 1 && menu[VICTORY_MENU_FPS] <= 1000)); then
++    fps=${menu[VICTORY_MENU_FPS]}
++fi
++
++# The settings tested on Windows (play-foxhound.ps1 has the same, with what each is for; keep the two alike).
++declare -A s=(
++    [VICTORY_THIN]=1 [VICTORY_JOIN_PARTS]=8 [VICTORY_RELAY]=2 [VICTORY_RELAY_COPY]=1 [VICTORY_WIDE_BACK]=1
++    [VICTORY_CARD_REHASH_RUNS]=1 [VICTORY_JOIN_COPIES]=1 [VICTORY_CARD_STEPS]=2 [VICTORY_CARD_AWAKE]=1
++    [VICTORY_CARD_BUFFERS_MIN_KB]=64 [VICTORY_INDIRECT_WINDOW]=1 [VICTORY_INDIRECT_BATCH]=2
++    [VICTORY_UPLOAD_AHEAD]=1 [VICTORY_SHOW_AFTER]=1 [VICTORY_MAP_THREADS]=1
++    [VICTORY_WC_NO_BACK]=1 [VICTORY_WC_NO_BACK_MIN_KB]=1024
++    [VICTORY_SOFT_VIEWS]=copies
++    [VICTORY_TEXTURE_POOL]=1 [VICTORY_RIPE_BLOCKS]=0 [VICTORY_TEXTURE_NO_WAIT]=1 [VICTORY_TEXTURE_CATCHUP]=0
++    [VICTORY_TEXTURE_STAGE_MS]=16 [VICTORY_LEVELS_ON_DEMAND]=0
++    [VICTORY_PRELUDE_UPLOADS]=1 [VICTORY_SHOW_NEW_LATER]=1 [VICTORY_POOL_SMALL]=0 [VICTORY_TABLED_REREAD]=1
++    [VICTORY_QUEUE_HOST_TEXTURES]=0
++    [VICTORY_HEAP_SYNC_FIRST]=1 [VICTORY_SYNC_IN_PLACE]=1 [VICTORY_SPANS_QUICK]=1 [VICTORY_SYNC_FINE]=1
++    [VICTORY_HEAP_SYNC_AT_SUBMIT]=1
++    [VICTORY_AMBIENT]=0.8 [VICTORY_AMBIENT_AIR]=1.5 [VICTORY_AMBIENT_SPECULAR]=1
++    [VICTORY_EARLY_DEPTH]=1
++    [VICTORY_LEAVE_OUT]="02384a60fda6f2d0,731a39171b568298"
++    [VICTORY_PIPELINE_BOOK]=1
++)
++if ((!series_s)); then
++    if [[ $res == 1440 ]]; then
++        s[VICTORY_NATIVE_1440P]=1
++    elif [[ $res == 1080to1440 ]]; then
++        s[VICTORY_RENDER_1080P]=1
++    fi
++fi
++if [[ $dlss != off ]]; then
++    # NVIDIA's files: where VICTORY_STREAMLINE_DIR says, else where Get-NVIDIA-DLSS.cmd puts them.
++    sl=${VICTORY_STREAMLINE_DIR:-$repo/nvidia-sdk/Streamline/bin/x64}
++    # Or wherever NVIDIA's SDK was unpacked under nvidia-sdk/ (not its development build).
++    if [[ -z ${VICTORY_STREAMLINE_DIR:-} && ! -f $sl/sl.interposer.dll && -d $repo/nvidia-sdk ]]; then
++        found=$(find "$repo/nvidia-sdk" -path '*/bin/x64/sl.interposer.dll' ! -path '*development*' -print -quit 2>/dev/null)
++        [[ -n $found ]] && sl=$(dirname "$found")
++    fi
++    if [[ -f $(unix "$sl")/sl.interposer.dll ]]; then
++        s[VICTORY_DLSS]=1
++        s[VICTORY_DLSS_MODE]=$dlss
++        s[VICTORY_STREAMLINE_DIR]=$(dos "$(unix "$sl")")
++        if ((framegen)); then
++            s[VICTORY_FRAMEGEN]=1
++            s[VICTORY_FRAMEGEN_X]=$times
++        elif ((!no_fg_ready)); then
++            s[VICTORY_FRAMEGEN]=1
++            s[VICTORY_FRAMEGEN_X]=0 # ready, off
++        fi
++        # Frame generation takes 1.5 to 2 GB of the card's memory: on from the start it is left a fifth of the
++        # budget; ready but off, a little less is held back.
++        if [[ ${s[VICTORY_FRAMEGEN]:-} == 1 ]]; then
++            ((framegen)) && s[VICTORY_TEXTURE_ROOM_PERCENT]=80 || s[VICTORY_TEXTURE_ROOM_PERCENT]=86
++        fi
++    else
++        say "No NVIDIA files in $sl: running without DLSS and frame generation. Unpack NVIDIA's Streamline SDK"
++        say "(github.com/NVIDIA-RTX/Streamline) and set VICTORY_STREAMLINE_DIR to its bin/x64 (docs/linux-proton.md)."
++    fi
++fi
++# AMD FSR 3 frame generation: made ready as DLSS Frame Generation is. auto: the layer uses it only where DLSS
++# Frame Generation does not run; fsr: DLSS Frame Generation is not asked.
++if [[ $fg_type != dlss ]] && ((framegen || !no_fg_ready)); then
++    fx=${VICTORY_FIDELITYFX_DIR:-$repo/amd-sdk/FidelityFX/bin}
++    s[VICTORY_FSR_FRAMEGEN]=1
++    s[VICTORY_FIDELITYFX_DIR]=$(dos "$(unix "$fx")")
++    if [[ ! -f $(unix "$fx")/amd_fidelityfx_framegeneration_dx12.dll ]] && ((framegen)); then
++        say "No AMD FSR 3 files in $fx (needed only without DLSS frame generation, or with --fg-type fsr)."
++    fi
++    [[ $fg_type == fsr ]] && unset 's[VICTORY_FRAMEGEN]'
++    if [[ ! -v s[VICTORY_FRAMEGEN_X] ]]; then
++        ((framegen)) && s[VICTORY_FRAMEGEN_X]=$times || s[VICTORY_FRAMEGEN_X]=0
++    fi
++    if [[ ! -v s[VICTORY_TEXTURE_ROOM_PERCENT] ]]; then
++        ((framegen)) && s[VICTORY_TEXTURE_ROOM_PERCENT]=80 || s[VICTORY_TEXTURE_ROOM_PERCENT]=86
++    fi
++fi
++s[VICTORY_FRAME_INTERVAL_US]=$(((1000000 + fps / 2) / fps))
++for k in "${menu_keys[@]}"; do
++    [[ $k == VICTORY_MENU_* ]] && continue
++    if [[ -n ${menu[$k]} ]]; then s[$k]=${menu[$k]}; else unset "s[$k]"; fi
++done
++for m in "${more[@]}"; do
++    [[ $m == VICTORY_*=* ]] || die "--set takes NAME=VALUE with a VICTORY_ name: $m"
++    s[${m%%=*}]=${m#*=}
++done
++console=series-x
++((series_s)) && console=series-s
++# For the menu: what it shows as the current choices, where it saves, and that this script starts the game again.
++s[VICTORY_MENU_CONSOLE]=$console
++s[VICTORY_MENU_RES]=$res
++[[ ${s[VICTORY_DLSS]:-} == 1 ]] && s[VICTORY_MENU_DLSS]=$dlss || s[VICTORY_MENU_DLSS]=off
++if [[ ${s[VICTORY_FRAMEGEN]:-} == 1 || ${s[VICTORY_FSR_FRAMEGEN]:-} == 1 ]]; then
++    s[VICTORY_MENU_FRAMEGEN]=${s[VICTORY_FRAMEGEN_X]:-0}
++else
++    s[VICTORY_MENU_FRAMEGEN]=0
++fi
++s[VICTORY_MENU_FG_TYPE]=$fg_type
++s[VICTORY_MENU_FPS]=$fps
++s[VICTORY_MENU_FILE]=$(dos "$menu_file")
++s[VICTORY_RESTART_EXIT_CODE]=$restart_code
++
++# Switches left over in this shell are cleared; path settings and the Proton switches stay, paths in Z: form.
++kept=(VICTORY_CONFIG VICTORY_GAME_DIR VICTORY_CACHE_DIR VICTORY_DATA_DIR VICTORY_HOME VICTORY_STREAMLINE_DIR
++    VICTORY_FIDELITYFX_DIR VICTORY_LOG VICTORY_PROTON VICTORY_GPU_VENDOR VICTORY_WINE_TRUST_UNVERIFIED)
++while IFS= read -r name; do
++    keep=0
++    for k in "${kept[@]}"; do [[ $name == "$k" ]] && keep=1; done
++    if ((keep)); then
++        [[ $name == VICTORY_LOG || $name == VICTORY_PROTON || $name == VICTORY_GPU_VENDOR ]] || export "$name=$(dos "${!name}")"
++    else
++        unset "$name"
++    fi
++done < <(compgen -e | grep '^VICTORY_' || true)
++for k in "${!s[@]}"; do export "$k=${s[$k]}"; done
++
++# Proton: NVAPI on, so DXVK reports the card as NVIDIA (not AMD) and DLSS/Reflex can load.
++export PROTON_ENABLE_NVAPI=1 DXVK_ENABLE_NVAPI=1
++# The driver's Smooth Motion (its Vulkan present layer, RTX 40 and later) in place of the Windows driver profile.
++# Not with the game's own frame generation on: two frame generators on one another.
++if ((smooth)) && ((framegen)); then
++    say "Smooth Motion left off: the game's own frame generation is on (--framegen)."
++    smooth=0
++fi
++if ((smooth)); then
++    export NVPRESENT_ENABLE_SMOOTH_MOTION=1
++else
++    unset NVPRESENT_ENABLE_SMOOTH_MOTION
++fi
++
++state=${XDG_STATE_HOME:-$HOME/.local/state}/victory
++cache=${XDG_CACHE_HOME:-$HOME/.cache}/victory
++logs=$state/logs
++# vkd3d-proton keeps its DXIL->SPIR-V cache in the current folder unless told: here that is the repository's,
++# and those are translations of the game's shaders (docs/asset-policy.md). The path is read by Windows code.
++export VKD3D_SHADER_CACHE_PATH=${VKD3D_SHADER_CACHE_PATH:-$(dos "$cache/vkd3d-proton")}
++inside_repo "$(unix "$VKD3D_SHADER_CACHE_PATH")" && die "VKD3D_SHADER_CACHE_PATH is inside the repository; keep caches outside it"
++# The NVIDIA driver's own pipeline cache: kept whole (it otherwise trims to its size limit).
++export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=${__GL_SHADER_DISK_CACHE_SKIP_CLEANUP:-1}
++stamp=$(date +%Y%m%d-%H%M%S)
++if ((debug)); then
++    export PROTON_LOG=1 PROTON_LOG_DIR=$logs VKD3D_DEBUG=warn NVPRESENT_LOG_LEVEL=4 VK_LOADER_DEBUG=layer
++    export VKD3D_LOG_FILE
++    VKD3D_LOG_FILE=$(dos "$logs/vkd3d-proton-$stamp.log")
++    export DXVK_LOG_LEVEL=info DXVK_LOG_PATH
++    DXVK_LOG_PATH=$(dos "$logs")
++fi
++
++# Linux refuses mappings past vm.max_map_count; the title's memory views and guards take many.
++max_maps=$(cat /proc/sys/vm/max_map_count 2>/dev/null || echo 0)
++if ((max_maps < 1048576)); then
++    say "vm.max_map_count is $max_maps: below 1048576 the game can run out of memory mappings. Raise it:"
++    say "  sudo sysctl -w vm.max_map_count=1048576   (and in /etc/sysctl.d/ to keep it)"
++fi
++
++# The victory.exe to start (not needed from Steam, whose shortcut names it, nor for winetricks).
++if ((${#steam[@]} == 0)) && [[ $command != winetricks ]]; then
++    if [[ -z $victory ]]; then
++        victory=${VICTORY_EXE:-$repo/target/x86_64-pc-windows-msvc/$build/victory.exe}
++    fi
++    if [[ ! -f $victory ]]; then
++        command -v cargo >/dev/null 2>&1 || die "no $victory, and no cargo to build it with (docs/linux-proton.md)"
++        say "Building the layer (a few minutes the first time) ..."
++        "$repo/scripts/build-linux.sh" "$build"
++        [[ -f $victory ]] || die "the build did not make $victory"
++    fi
++fi
++
++# The arguments victory.exe gets.
++if [[ $command == run ]]; then
++    [[ -n $exe ]] || die "--exe <your copy's game_scarlett_master.exe> is needed (see --help)"
++    [[ -f $exe ]] || die "no $exe"
++    exe=$(realpath -- "$exe")
++    args=(run "$(dos "$exe")" --console "$console" --execute)
++elif [[ $command == winetricks ]]; then
++    command -v winetricks >/dev/null 2>&1 || die "winetricks is not installed (sudo pacman -S winetricks)"
++    args=("${pass[@]}")
++else
++    args=("$command")
++    for a in "${pass[@]}"; do
++        if [[ $a == /* && -e $a ]]; then args+=("$(dos "$a")"); else args+=("$a"); fi
++    done
++fi
++
++# How it runs.
++find_proton() {
++    local d found=()
++    for d in /usr/share/steam/compatibilitytools.d/proton-cachyos* \
++        "$HOME"/.steam/root/compatibilitytools.d/GE-Proton* \
++        "$HOME"/.local/share/Steam/compatibilitytools.d/GE-Proton* \
++        "$HOME"/.local/share/Steam/compatibilitytools.d/proton-cachyos*; do
++        [[ -x $d/proton ]] && found+=("$d")
++    done
++    ((${#found[@]})) && printf '%s\n' "${found[@]}" | sort -V | tail -n 1
++    return 0
++}
++prefix=${prefix:-${WINEPREFIX:-${STEAM_COMPAT_DATA_PATH:-${XDG_DATA_HOME:-$HOME/.local/share}/victory/proton}}}
++proton=${PROTON:-}
++runner=()
++how=""
++if ((${#steam[@]})); then
++    [[ $command != winetricks ]] || die "from Steam, use protontricks (protontricks -l lists the shortcut's id)"
++    how="Steam's command"
++    runner=("${steam[@]}")
++elif command -v umu-run >/dev/null 2>&1; then
++    if [[ -z ${PROTONPATH:-} ]]; then
++        p=${proton:-$(find_proton)}
++        [[ -n $p ]] && export PROTONPATH=$p
++    fi
++    export GAMEID=${GAMEID:-umu-victory} WINEPREFIX=$prefix
++    how="umu-run (PROTONPATH=${PROTONPATH:-the default of umu})"
++    runner=(umu-run "$victory")
++    [[ $command == winetricks ]] && runner=(umu-run winetricks)
++else
++    [[ -n $proton ]] || proton=$(find_proton)
++    if [[ -n $proton ]]; then
++        [[ -x $proton/proton ]] || die "PROTON=$proton has no proton script"
++        export STEAM_COMPAT_DATA_PATH=$prefix
++        if [[ -z ${STEAM_COMPAT_CLIENT_INSTALL_PATH:-} ]]; then
++            for d in "$HOME/.local/share/Steam" "$HOME/.steam/steam" "$HOME/.steam/root"; do
++                [[ -d $d ]] && STEAM_COMPAT_CLIENT_INSTALL_PATH=$d && break
++            done
++            export STEAM_COMPAT_CLIENT_INSTALL_PATH=${STEAM_COMPAT_CLIENT_INSTALL_PATH:-$HOME/.local/share/Steam}
++        fi
++        how="Proton $proton"
++        runner=("$proton/proton" run "$victory")
++        if [[ $command == winetricks ]]; then
++            [[ -d $prefix/pfx ]] || die "no prefix yet in $prefix: start the game (or hlsl-check) once first"
++            runner=(env "WINE=$proton/files/bin/wine" "WINESERVER=$proton/files/bin/wineserver" "WINEPREFIX=$prefix/pfx" winetricks)
++        fi
++    elif command -v wine >/dev/null 2>&1; then
++        say "No umu-run and no Proton (set PROTON=/path/to/proton-dir): plain wine. Direct3D 12 then needs"
++        say "vkd3d-proton, DXGI needs DXVK and NVAPI needs dxvk-nvapi, installed into WINEPREFIX=$prefix."
++        export WINEPREFIX=$prefix
++        how="wine (WINEPREFIX=$prefix)"
++        runner=(wine "$victory")
++        [[ $command == winetricks ]] && runner=(winetricks)
++    else
++        die "nothing to run victory.exe with: install umu-launcher, set PROTON, or install wine"
++    fi
++fi
++# The prefix holds the caches and saves (the game's data): never inside the repository.
++if ((${#steam[@]} == 0)) && inside_repo "$prefix"; then
++    die "the prefix $prefix is inside the repository; use one outside it (--prefix)"
++fi
++
++log=$logs/victory-nvidia-$stamp.log
++switches=$(for k in "${!s[@]}"; do printf '%s=%s\n' "$k" "${s[$k]}"; done | sort | tr '\n' ' ')
++header="# console=$console build=$build preload=$preload smooth_motion=$smooth runner: $how switches: $switches"
++if ((dry_run)); then
++    printf '%s\n' "$header"
++    printf 'cd %q\n' "$repo"
++    printf 'run:'
++    printf ' %q' "${runner[@]}" "${args[@]}"
++    printf '\n'
++    env | grep -E '^(PROTON|DXVK|VKD3D|NVPRESENT|VK_LOADER|STEAM_COMPAT|WINEPREFIX|GAMEID|PROTONPATH|__GL)' | sort
++    exit 0
++fi
++((${#steam[@]})) || mkdir -p "$prefix"
++mkdir -p "$logs"
++printf '%s\n' "$header" >"$log"
++say "Log: $log"
++
++cd "$repo" # victory.toml is read from here
++run_victory() {
++    set +e
++    "${runner[@]}" "$@" 2>&1 | tee -a "$log"
++    local rc=${PIPESTATUS[0]}
++    set -e
++    return "$rc"
++}
++if [[ $command != run ]]; then
++    run_victory "${args[@]}"
++    exit $?
++fi
++while :; do
++    if ((preload)); then
++        say "Preloading shaders before the game starts. This takes a while."
++        run_victory preload "$(dos "$(dirname "$exe")")" || say "The preload stopped; what it did is kept."
++        preload=0
++    fi
++    rc=0
++    run_victory "${args[@]}" || rc=$?
++    if ((rc == restart_code || rc == restart_code + 1)); then
++        ((rc == restart_code + 1)) && preload=1
++        printf '# restarted by the F1 menu (exit code %s)\n' "$rc" >>"$log"
++        say "Starting the game again (F1 menu) ..."
++        continue
++    fi
++    exit "$rc"
++done
+-- 
+2.43.0
+
