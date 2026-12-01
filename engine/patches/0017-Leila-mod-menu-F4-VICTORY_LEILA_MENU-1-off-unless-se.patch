@@ -1,7 +1,7 @@
-From 1f45b8c810757d4da7ee3a0e0cf7841f92baef36 Mon Sep 17 00:00:00 2001
+From a07a0a14f1d9ec5d3ad0be4f7cde8ad6e734a7a4 Mon Sep 17 00:00:00 2001
 From: ALi <159044754+tshadofr@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 05:29:25 +0300
-Subject: [PATCH 17/19] Leila: mod menu (F4; VICTORY_LEILA_MENU=1, off unless
+Subject: [PATCH 017/156] Leila: mod menu (F4; VICTORY_LEILA_MENU=1, off unless
  set)
 
 Off, nothing of it runs: no key thread, no hook in the game, nothing drawn.
@@ -38,7 +38,7 @@ Tests: the patterns read and are found; the pages hold together and paint.
  create mode 100644 crates/victory-loader/src/leila_actions.rs
 
 diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
-index 2d5b9a3..df7a48d 100644
+index 2d5b9a3a..df7a48d0 100644
 --- a/apps/victory/src/run.rs
 +++ b/apps/victory/src/run.rs
 @@ -339,6 +339,19 @@ pub fn run(
@@ -86,7 +86,7 @@ index 2d5b9a3..df7a48d 100644
 +    });
 +}
 diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
-index 6855b75..8312eab 100644
+index 6855b757..8312eabb 100644
 --- a/crates/victory-gpu/src/host.rs
 +++ b/crates/victory-gpu/src/host.rs
 @@ -4533,6 +4533,7 @@ mod card_steps;
@@ -132,7 +132,7 @@ index 6855b75..8312eab 100644
                  present_refused: false,
 diff --git a/crates/victory-gpu/src/host/leila.rs b/crates/victory-gpu/src/host/leila.rs
 new file mode 100644
-index 0000000..25af78c
+index 00000000..25af78cb
 --- /dev/null
 +++ b/crates/victory-gpu/src/host/leila.rs
 @@ -0,0 +1,520 @@
@@ -657,7 +657,7 @@ index 0000000..25af78c
 +    }
 +}
 diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
-index 8488a5c..e9f580f 100644
+index 8488a5cf..e9f580f6 100644
 --- a/crates/victory-gpu/src/lib.rs
 +++ b/crates/victory-gpu/src/lib.rs
 @@ -47,6 +47,12 @@ mod host;
@@ -684,7 +684,7 @@ index 8488a5c..e9f580f 100644
  /// first thing, before the process's other allocations can fill [4 GiB, 2^37).
  #[cfg(windows)]
 diff --git a/crates/victory-hle/src/lib.rs b/crates/victory-hle/src/lib.rs
-index acd0592..421fb41 100644
+index acd05929..421fb419 100644
 --- a/crates/victory-hle/src/lib.rs
 +++ b/crates/victory-hle/src/lib.rs
 @@ -15,6 +15,9 @@ mod host;
@@ -698,7 +698,7 @@ index acd0592..421fb41 100644
  
  pub mod modules;
 diff --git a/crates/victory-hle/src/modules/gameinput.rs b/crates/victory-hle/src/modules/gameinput.rs
-index f17d7a2..f2b43dc 100644
+index f17d7a2b..f2b43dc6 100644
 --- a/crates/victory-hle/src/modules/gameinput.rs
 +++ b/crates/victory-hle/src/modules/gameinput.rs
 @@ -1320,7 +1320,7 @@ mod host {
@@ -720,7 +720,7 @@ index f17d7a2..f2b43dc 100644
              }
              let mut down = scripted();
 diff --git a/crates/victory-hle/src/modules/lifecycle.rs b/crates/victory-hle/src/modules/lifecycle.rs
-index ad1cf26..d7914d0 100644
+index ad1cf268..d7914d0f 100644
 --- a/crates/victory-hle/src/modules/lifecycle.rs
 +++ b/crates/victory-hle/src/modules/lifecycle.rs
 @@ -369,7 +369,7 @@ extern "system" fn window_proc(
@@ -733,7 +733,7 @@ index ad1cf26..d7914d0 100644
              wm::SetCursor(if menu { wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW) } else { std::ptr::null_mut() })
          };
 diff --git a/crates/victory-hle/src/modules/mnk.rs b/crates/victory-hle/src/modules/mnk.rs
-index 16a0cea..3346f7e 100644
+index 16a0cea4..3346f7e2 100644
 --- a/crates/victory-hle/src/modules/mnk.rs
 +++ b/crates/victory-hle/src/modules/mnk.rs
 @@ -224,7 +224,7 @@ pub(super) fn sample() -> Option<PadState> {
@@ -747,7 +747,7 @@ index 16a0cea..3346f7e 100644
      }
 diff --git a/crates/victory-loader/src/leila_actions.rs b/crates/victory-loader/src/leila_actions.rs
 new file mode 100644
-index 0000000..39d3f59
+index 00000000..39d3f590
 --- /dev/null
 +++ b/crates/victory-loader/src/leila_actions.rs
 @@ -0,0 +1,769 @@
@@ -1521,7 +1521,7 @@ index 0000000..39d3f59
 +    }
 +}
 diff --git a/crates/victory-loader/src/lib.rs b/crates/victory-loader/src/lib.rs
-index 141f40e..7dfb0a0 100644
+index 141f40ed..7dfb0a0f 100644
 --- a/crates/victory-loader/src/lib.rs
 +++ b/crates/victory-loader/src/lib.rs
 @@ -38,6 +38,7 @@ mod threads;

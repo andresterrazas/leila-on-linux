@@ -1,7 +1,7 @@
-From 6ed78995efa650f0c71ba6d47f7835f403dc70ca Mon Sep 17 00:00:00 2001
+From 677c6d5749aa24f099ecba20d71b92bd7474ed03 Mon Sep 17 00:00:00 2001
 From: ALi <159044754+tshadofr@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 01:04:47 +0300
-Subject: [PATCH 03/19] Leila: the project's name in comments
+Subject: [PATCH 003/156] Leila: the project's name in comments
 
 ---
  apps/victory/src/play.rs              | 2 +-
@@ -10,7 +10,7 @@ Subject: [PATCH 03/19] Leila: the project's name in comments
  3 files changed, 3 insertions(+), 3 deletions(-)
 
 diff --git a/apps/victory/src/play.rs b/apps/victory/src/play.rs
-index e63bbd1..f57d942 100644
+index e63bbd1c..f57d942f 100644
 --- a/apps/victory/src/play.rs
 +++ b/apps/victory/src/play.rs
 @@ -98,7 +98,7 @@ const SETTINGS: &[(&str, &str)] = &[
@@ -23,7 +23,7 @@ index e63bbd1..f57d942 100644
      // A draw that finds no free dynamic descriptor slot waits for the next landing without the
      // submission lock (host.rs `wait_for_slots`). With ray tracing on, at 9,000 to 12,000 draws a
 diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
-index b801f05..e0df32b 100644
+index b801f055..e0df32bf 100644
 --- a/apps/victory/src/run.rs
 +++ b/apps/victory/src/run.rs
 @@ -330,7 +330,7 @@ pub fn run(
@@ -36,7 +36,7 @@ index b801f05..e0df32b 100644
      #[cfg(windows)]
      if execute && victory_loader::watchdog::off() {
 diff --git a/crates/victory-loader/src/watchdog.rs b/crates/victory-loader/src/watchdog.rs
-index 852e01f..d8b89c4 100644
+index 852e01f7..d8b89c48 100644
 --- a/crates/victory-loader/src/watchdog.rs
 +++ b/crates/victory-loader/src/watchdog.rs
 @@ -11,7 +11,7 @@

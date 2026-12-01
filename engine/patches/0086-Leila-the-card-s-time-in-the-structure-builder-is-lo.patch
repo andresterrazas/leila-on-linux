@@ -1,0 +1,310 @@
+From 86ab14e925117ed90636913af8ba93e1105d0abd Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 01:27:59 +0000
+Subject: [PATCH 086/156] Leila: the card's time in the structure builder is
+ logged by program (with VICTORY_RT_LOG=1)
+
+The card meter timed whole lists, and pipeline by pipeline only with
+VICTORY_CARD_METER_PIPELINES=1 (two more queries at every change of
+pipeline), which buries the builder's programs among every other. With
+VICTORY_RT_LOG=1 the builder's programs alone are timed, from where each is
+bound to where the next pipeline is or the list ends, and every 256 frames the
+costliest are logged by hash and threads a group, with each one's card ms a
+frame, its share of the builder's time and the time of a binding, so one run
+shows which of the builder's jobs are expensive. With the pipeline switch on
+too the builder's programs are in both tables.
+---
+ crates/victory-gpu/src/cardmeter.rs | 113 ++++++++++++++++++++++++++--
+ crates/victory-gpu/src/draw.rs      |   9 ++-
+ crates/victory-gpu/src/host.rs      |  32 +++++---
+ crates/victory-gpu/src/rtlog.rs     |   5 ++
+ 4 files changed, 140 insertions(+), 19 deletions(-)
+
+diff --git a/crates/victory-gpu/src/cardmeter.rs b/crates/victory-gpu/src/cardmeter.rs
+index 8ec1fe0e..c0b21266 100644
+--- a/crates/victory-gpu/src/cardmeter.rs
++++ b/crates/victory-gpu/src/cardmeter.rs
+@@ -24,6 +24,14 @@
+ //! frame); `VICTORY_CARD_METER=0` turns it off. Two
+ //! queries and a resolve a list. The frame-rate line is followed by the
+ //! per-kind totals ([`line`]).
++//!
++//! **The structure builder's programs** are timed pipeline by pipeline with
++//! `VICTORY_RT_LOG=1` ([`builders`]), where the others are not (that is
++//! `VICTORY_CARD_METER_PIPELINES=1`, two more queries at every change of
++//! pipeline): a pair begins where a builder program is bound and ends where
++//! the next pipeline is, or the list ends. Every 256 frames the programs
++//! that took most of the card are logged, each by its hash and its threads a
++//! group, so one run shows which of the builder's jobs are expensive.
+ 
+ use std::sync::Mutex;
+ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+@@ -90,6 +98,10 @@ struct Meter {
+     /// The same by pipeline ([`begin_named`]): the times it was bound and
+     /// the microseconds until the next one was.
+     by_pipeline: std::collections::HashMap<String, (u64, u64)>,
++    /// The same for the structure builder's programs alone ([`builders`]).
++    by_builder: std::collections::HashMap<String, (u64, u64)>,
++    /// The pairs that are of a builder's program, by place, until read.
++    builder_pairs: std::collections::HashSet<u32>,
+     /// Frames since the last table.
+     frames: u64,
+     /// What each place held when it was last read: a place the card has
+@@ -160,6 +172,8 @@ fn make() -> Option<Meter> {
+             names: Default::default(),
+             by_name: Default::default(),
+             by_pipeline: Default::default(),
++            by_builder: Default::default(),
++            builder_pairs: Default::default(),
+             frames: 0,
+             seen: vec![(0, 0); PAIRS as usize],
+         })
+@@ -235,6 +249,19 @@ pub(crate) fn pipelines() -> bool {
+     *ON.get_or_init(|| on() && std::env::var_os("VICTORY_CARD_METER_PIPELINES").is_some_and(|v| v == "1"))
+ }
+ 
++/// Whether the structure builder's programs are timed pipeline by pipeline
++/// (`VICTORY_RT_LOG=1`; with [`pipelines`] they are, with the others).
++pub(crate) fn builders() -> bool {
++    on() && crate::rtlog::log_on()
++}
++
++/// Whether a pair of a builder's program is read into the builder's table
++/// and into the table of every pipeline (the second only when every pipeline
++/// is timed: else that table is not the builder's to fill).
++fn route(builder: bool, every: bool) -> (bool, bool) {
++    (builder, !builder || every)
++}
++
+ /// Whether a pipeline bound again in the same list starts a pair of its own
+ /// (`VICTORY_CARD_METER_REBINDS=0`: no, as before the switch: only the first bind
+ /// of a pipeline in a list was timed, and the time of the draws after a later
+@@ -253,12 +280,17 @@ fn rebinds_from(value: Option<&str>) -> bool {
+ /// ends. What the card does between the two (the draws or dispatches of
+ /// that pipeline, and what the layer records around them) is that
+ /// pipeline's time in the table.
+-pub(crate) fn begin_named(list: &ID3D12GraphicsCommandList, name: &str) -> Span {
++pub(crate) fn begin_named(list: &ID3D12GraphicsCommandList, name: &str, builder: bool) -> Span {
+     let span = begin(list, Kind::Pipeline);
+     if span.0 != u32::MAX {
+         let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
+         if let Some(Some(m)) = meter.as_mut() {
+             m.names.insert(span.0, name.to_owned());
++            if builder {
++                m.builder_pairs.insert(span.0);
++            } else {
++                m.builder_pairs.remove(&span.0);
++            }
+         }
+     }
+     span
+@@ -350,12 +382,19 @@ pub(crate) fn collect() {
+                 }
+             }
+             Kind::Pipeline => {
+-                if let Some(name) = m.names.remove(&pair)
+-                    && (m.by_pipeline.len() < 20_000 || m.by_pipeline.contains_key(&name))
+-                {
+-                    let e = m.by_pipeline.entry(name).or_insert((0, 0));
+-                    e.0 += 1;
+-                    e.1 += us;
++                let builder = m.builder_pairs.remove(&pair);
++                if let Some(name) = m.names.remove(&pair) {
++                    let (to_builders, to_pipelines) = route(builder, pipelines());
++                    if to_builders && (m.by_builder.len() < 20_000 || m.by_builder.contains_key(&name)) {
++                        let e = m.by_builder.entry(name.clone()).or_insert((0, 0));
++                        e.0 += 1;
++                        e.1 += us;
++                    }
++                    if to_pipelines && (m.by_pipeline.len() < 20_000 || m.by_pipeline.contains_key(&name)) {
++                        let e = m.by_pipeline.entry(name).or_insert((0, 0));
++                        e.0 += 1;
++                        e.1 += us;
++                    }
+                 }
+             }
+         }
+@@ -396,10 +435,43 @@ pub(crate) fn collect() {
+                 );
+             }
+         }
++        if !m.by_builder.is_empty() {
++            let table: Vec<(String, (u64, u64))> = m.by_builder.drain().collect();
++            for line in builder_lines(table, m.frames, 24) {
++                tracing::info!("{line}");
++            }
++        }
+         m.frames = 0;
+     }
+ }
+ 
++/// The lines of the builder's table over `frames` frames: the card's time in
++/// all its programs, then the `most` that took most of it, each with its
++/// share of the builder's time.
++fn builder_lines(mut table: Vec<(String, (u64, u64))>, frames: u64, most: usize) -> Vec<String> {
++    let frames = frames.max(1) as f64;
++    table.sort_by(|a, b| b.1.1.cmp(&a.1.1).then_with(|| a.0.cmp(&b.0)));
++    let all: u64 = table.iter().map(|&(_, (_, us))| us).sum();
++    let bindings: u64 = table.iter().map(|&(_, (n, _))| n).sum();
++    let mut lines = vec![format!(
++        "card time of the ray-tracing structure builder's programs (from where each is bound to where the next pipeline is bound), \
++         per frame over {frames:.0} frames: {:.2} ms in {:.1} bindings of {} programs; the largest follow",
++        all as f64 / 1e3 / frames,
++        bindings as f64 / frames,
++        table.len()
++    )];
++    for (name, (n, us)) in table.into_iter().take(most) {
++        lines.push(format!(
++            "  builder {:6.2} ms a frame ({:4.1} % of the builder's) in {:6.1} bindings ({:7.1} us each): {name}",
++            us as f64 / 1e3 / frames,
++            us as f64 * 100.0 / all.max(1) as f64,
++            n as f64 / frames,
++            us as f64 / n.max(1) as f64
++        ));
++    }
++    lines
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -415,6 +487,33 @@ mod tests {
+         assert_eq!(name_of(&names), format!("3 pipelines: {} / compute CS_Blur", "a".repeat(60)));
+     }
+ 
++    #[test]
++    fn a_builder_pair_goes_to_the_builders_table_and_to_the_pipelines_only_when_all_are_timed() {
++        assert_eq!(route(true, false), (true, false));
++        assert_eq!(route(true, true), (true, true));
++        assert_eq!(route(false, false), (false, true));
++        assert_eq!(route(false, true), (false, true));
++    }
++
++    #[test]
++    fn the_builders_table_lists_the_costliest_programs_first_with_their_shares() {
++        let table = vec![
++            ("compute aaaa threads [64, 1, 1]".to_string(), (512, 2_000_000)),
++            ("compute bbbb threads [32, 1, 1]".to_string(), (256, 6_000_000)),
++            ("compute cccc threads [1, 1, 1]".to_string(), (2_560, 2_000_000)),
++        ];
++        let lines = builder_lines(table, 256, 2);
++        // The header, then the two largest.
++        assert_eq!(lines.len(), 3, "{lines:?}");
++        // 10 s of card time over 256 frames: 39 ms a frame, in 3 programs.
++        assert!(lines[0].contains("39.06 ms in 13.0 bindings of 3 programs"), "{}", lines[0]);
++        assert!(lines[1].contains("bbbb") && lines[1].contains("60.0 %"), "{}", lines[1]);
++        // A tie in time is by name.
++        assert!(lines[2].contains("aaaa") && lines[2].contains("20.0 %"), "{}", lines[2]);
++        // An empty table says nothing but its header.
++        assert_eq!(builder_lines(Vec::new(), 0, 5).len(), 1);
++    }
++
+     #[test]
+     fn a_pipeline_bound_again_is_timed_unless_the_switch_says_not() {
+         assert!(rebinds_from(None));
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 0f2d7c77..cef7af8f 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -2246,7 +2246,14 @@ impl State {
+             list.mark_between(crate::host::between::PIPELINE);
+             self.host_pipeline = p.pso.as_raw() as usize;
+             // The title may release the pipeline before it submits the list.
+-            list.bind_pipeline(&p.name, &p.pso, &p.root);
++            // A program of the structure builder is timed on the card by
++            // its hash and its threads a group (`VICTORY_RT_LOG=1`).
++            let builder = (crate::cardmeter::builders() || crate::cardmeter::pipelines())
++                && crate::pipeline::is_builder(self.pipeline as This);
++            let label = builder.then(|| {
++                format!("{} threads {:?}", p.name, p.stages.first().and_then(|s| s.translated().threads))
++            });
++            list.bind_pipeline(&p.name, label.as_deref(), &p.pso, &p.root);
+         }
+         // A table two stages read through the same root parameter is one
+         // table: the first stage copies it as far as any of them reads, and
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 99e0435b..93eb66c1 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -8117,29 +8117,39 @@ impl HostList {
+     }
+ 
+     /// Notes a pipeline the list binds.
+-    pub(crate) fn used_pipeline(&self, name: &str) {
++    pub(crate) fn used_pipeline(&self, name: &str, builder: Option<&str>) {
+         {
+             let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+             if !pipelines.contains(name) {
+                 pipelines.insert(name.to_owned());
+             }
+         }
+-        self.meter_pipeline(name);
++        self.meter_pipeline(name, builder);
+     }
+ 
+-    /// With [`crate::cardmeter::pipelines`]: the pipeline `name` is bound
+-    /// here, and the one before it ends here on the card's clock.
+-    fn meter_pipeline(&self, name: &str) {
+-        if crate::cardmeter::pipelines() {
+-            crate::cardmeter::end(&self.list, crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed)));
+-            self.pipeline_meter.store(crate::cardmeter::begin_named(&self.list, name).raw(), Ordering::Relaxed);
++    /// With [`crate::cardmeter::pipelines`] (every pipeline), or
++    /// [`crate::cardmeter::builders`] (the structure builder's programs, the
++    /// others only end the one before): the pipeline `name` is bound here, and
++    /// the one before it ends here on the card's clock. `builder`: the label
++    /// of a builder's program (its name and threads a group), if it is one.
++    fn meter_pipeline(&self, name: &str, builder: Option<&str>) {
++        let every = crate::cardmeter::pipelines();
++        if !every && !crate::cardmeter::builders() {
++            return;
+         }
++        crate::cardmeter::end(&self.list, crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed)));
++        let span = match builder {
++            Some(label) => crate::cardmeter::begin_named(&self.list, label, true),
++            None if every => crate::cardmeter::begin_named(&self.list, name, false),
++            None => crate::cardmeter::Span::NONE,
++        };
++        self.pipeline_meter.store(span.raw(), Ordering::Relaxed);
+     }
+ 
+     /// The list binds a pipeline: it and its root signature are kept until
+     /// the list is reset, and its name noted, the first time only (a kept
+     /// pipeline's address names no other).
+-    pub(crate) fn bind_pipeline(&self, name: &str, pso: &ID3D12PipelineState, root: &ID3D12RootSignature) {
++    pub(crate) fn bind_pipeline(&self, name: &str, builder: Option<&str>, pso: &ID3D12PipelineState, root: &ID3D12RootSignature) {
+         {
+             let mut deferred = self.deferred();
+             if !deferred.bound.insert(pso.as_raw() as usize) {
+@@ -8148,14 +8158,14 @@ impl HostList {
+                 // its time, not the time of the pipeline bound last
+                 // (`VICTORY_CARD_METER_REBINDS=0`: as before, counted to that one).
+                 if crate::cardmeter::rebinds() {
+-                    self.meter_pipeline(name);
++                    self.meter_pipeline(name, builder);
+                 }
+                 return;
+             }
+             deferred.kept.push(pso.clone().into());
+             deferred.kept.push(root.clone().into());
+         }
+-        self.used_pipeline(name);
++        self.used_pipeline(name, builder);
+     }
+ 
+     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
+diff --git a/crates/victory-gpu/src/rtlog.rs b/crates/victory-gpu/src/rtlog.rs
+index 3b48aaf1..89455ef7 100644
+--- a/crates/victory-gpu/src/rtlog.rs
++++ b/crates/victory-gpu/src/rtlog.rs
+@@ -77,6 +77,11 @@
+ //!   clobbered`, `rt placement survived` and `rt copy match` say the first
+ //!   of each, with the header dwords (flags, nodes less one, elements) and
+ //!   the dispatch's root constants;
++//! - `card time of the ray-tracing structure builder's programs` (every 256
++//!   frames, with the lines under it): the card's time a frame in each of the
++//!   builder's programs, by hash and threads a group, from where it is bound
++//!   to where the next pipeline is (`crate::cardmeter`, timed with this log,
++//!   not with `VICTORY_CARD_METER_PIPELINES`);
+ //! - `rt memory`: the kind of title memory a structure lies in (type,
+ //!   protection, size of the allocation), and `rt buffer`: a buffer the title
+ //!   made in the state a structure is read in.

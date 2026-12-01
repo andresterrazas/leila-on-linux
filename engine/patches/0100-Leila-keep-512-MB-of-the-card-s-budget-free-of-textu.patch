@@ -1,0 +1,150 @@
+From 3ebed58643bce81e52af7ee437e434747a468b3d Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 19:06:51 +0000
+Subject: [PATCH 100/156] Leila: keep 512 MB of the card's budget free of
+ texture copies (VICTORY_TEXTURE_KEEP_FREE_MB=0: old behaviour)
+
+Render targets, buffer copies and scratch are made with no room test of their own, so a room line set high (VICTORY_TEXTURE_ROOM_PERCENT) lets the texture copies take what they need. Upstream's run on an 8 GiB card with the percent at 80 alone still ended at 7,845 of 7,092 MiB in use: a command list refused (0x8007000E) and the device removed (0x887A0007).
+
+VICTORY_TEXTURE_KEEP_FREE_MB (512 by default, at most 8192; 0: as before) keeps that much of the budget free:
+- first uploads never bring the card's use past the budget less it: `first_upload_cap` takes the minimum (`first_upload_cap_kept`), for the room checks and for the room slot eviction makes for refused first uploads alike (the same cap is read in both);
+- the queue's line (`effective_line`) and the idle sweep's line (`let_go_idle`, `vram_keep_below`) are the room line held under the budget less it (`keep_line`), so queue, eviction and sweep keep agreeing on one line.
+
+With the default room line (the budget less 768 MiB or a twentieth, never under 90 %) and the default slack, the cap is under the budget less 512 MiB already (9,956 MiB of a 10,752 MiB budget), so the default changes nothing on the 12 GB card: it holds a raised VICTORY_TEXTURE_ROOM_PERCENT or slack. No lock is taken here.
+
+Tests: first_uploads_stop_at_the_line_plus_slack_or_the_frame_generation_reserve gains the kept-free cases.
+
+Ported from upstream VIctory-NVIDIA PR #4005 (3fed39f8), adapted to this base: upstream's cap is the budget less the reserve and "other" card bytes counted against the host copies' total; Leila's first uploads already weigh the card by use less the free texture blocks (credit), so the budget line is a cap on that use instead, which stays true when eviction frees pieces of blocks. Not ported: VICTORY_CARD_BREAKDOWN (the memory line differs here; room_terms logs the terms), and the explicit VICTORY_TEXTURE_BUDGET_MB check ahead of the room line (here `room` already answers that limit first).
+---
+ crates/victory-gpu/src/resource.rs | 81 +++++++++++++++++++++++-------
+ 1 file changed, 63 insertions(+), 18 deletions(-)
+
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index bc19c38b..323eea0c 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -2030,7 +2030,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
+ /// it for slots that have never had a host texture ([`face_headroom_bytes`]).
+ #[cfg(windows)]
+ fn effective_line(budget: u64) -> u64 {
+-    room_line(budget).saturating_sub(face_headroom_bytes())
++    keep_line(budget).saturating_sub(face_headroom_bytes())
+ }
+ 
+ /// Headroom left inside the normal texture line for first uploads of slots
+@@ -2087,13 +2087,8 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64, neve
+         && memory.is_some_and(|[budget, used, ..]| {
+             // The line and the budget are the card's now (the system's
+             // figure shrinks and grows while the title runs).
+-            let cap = first_upload_cap(
+-                room_line(budget),
+-                budget,
+-                crate::streamline::framegen_asked(),
+-                first_upload_slack_mb() << 20,
+-                framegen_reserve_mb() << 20,
+-            );
++            let cap = first_upload_cap_now(budget);
++
+             // What the card holds: the heaps' free blocks are resident too.
+             let held = used.saturating_add(crate::shadow::card_room_kept()).saturating_add(targets_room_kept());
+             first_upload_over_cap_with(held, reserve, free_blocks, cap, small, small_upload_extra_bytes(reserve), credit)
+@@ -2222,10 +2217,58 @@ fn env_mb(name: &str, default: u64, max: u64) -> u64 {
+ /// The most the card's use may reach through first uploads: the room line
+ /// and `slack`, and with frame generation on no more than the budget less
+ /// `reserve`, which it needs for itself.
+-#[cfg(any(windows, test))]
++#[cfg(test)]
+ fn first_upload_cap(line: u64, budget: u64, framegen: bool, slack: u64, reserve: u64) -> u64 {
++    first_upload_cap_kept(line, budget, framegen, slack, reserve, 0)
++}
++
++/// [`first_upload_cap`] that also leaves `keep` bytes of the budget free of
++/// what first uploads bring the card to (0: not).
++#[cfg(any(windows, test))]
++fn first_upload_cap_kept(line: u64, budget: u64, framegen: bool, slack: u64, reserve: u64, keep: u64) -> u64 {
+     let cap = line.saturating_add(slack);
+-    if framegen { cap.min(budget.saturating_sub(reserve)) } else { cap }
++    let cap = if framegen { cap.min(budget.saturating_sub(reserve)) } else { cap };
++    if keep == 0 { cap } else { cap.min(budget.saturating_sub(keep)) }
++}
++
++/// [`first_upload_cap_kept`] with the settings: the card's `budget` now.
++#[cfg(windows)]
++fn first_upload_cap_now(budget: u64) -> u64 {
++    first_upload_cap_kept(
++        room_line(budget),
++        budget,
++        crate::streamline::framegen_asked(),
++        first_upload_slack_mb() << 20,
++        framegen_reserve_mb() << 20,
++        keep_free_bytes(),
++    )
++}
++
++/// The bytes of the card's budget the host copies of textures leave free
++/// (`VICTORY_TEXTURE_KEEP_FREE_MB`, default 512, at most 8192; 0: none, as
++/// before). Render targets, buffer copies and scratch are made with no room
++/// test of their own: an 8 GiB card with `VICTORY_TEXTURE_ROOM_PERCENT=80`
++/// alone still ended at 7,845 of 7,092 MiB (upstream issue 4005: a command
++/// list refused, 0x8007000E, and the device removed, 0x887A0007). With it the
++/// first uploads never bring the card past the budget less this
++/// ([`first_upload_cap_kept`]), and the queue ([`effective_line`]) and the
++/// sweep ([`let_go_idle`]) stop at the same line ([`keep_line`]). With the
++/// default room line (the budget less 768 MiB or a twentieth, at 90 % at
++/// least) it changes nothing: it holds a higher `VICTORY_TEXTURE_ROOM_PERCENT`.
++#[cfg(windows)]
++fn keep_free_bytes() -> u64 {
++    static KEEP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *KEEP.get_or_init(|| env_mb("VICTORY_TEXTURE_KEEP_FREE_MB", 512, 8192) << 20)
++}
++
++/// [`room_line`], but at most the budget less [`keep_free_bytes`].
++#[cfg(windows)]
++fn keep_line(budget: u64) -> u64 {
++    let line = room_line(budget);
++    match keep_free_bytes() {
++        0 => line,
++        keep => line.min(budget.saturating_sub(keep)),
++    }
+ }
+ 
+ /// The frame-generation reserve as a hard limit: with frame generation asked
+@@ -3000,7 +3043,7 @@ pub(crate) fn let_go_idle() {
+     let keep = *KEEP
+         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
+     let (idle_ms, most) = match memory {
+-        Some([budget, used, ..]) if keep => crate::host::vram_keep_below(budget, weighed(budget, used), room_line(budget)),
++        Some([budget, used, ..]) if keep => crate::host::vram_keep_below(budget, weighed(budget, used), keep_line(budget)),
+         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
+     };
+     // Short of commit: the ones idle for a second and a half go, the longest
+@@ -3396,13 +3439,8 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
+     // under the limit they are held to (`VICTORY_FIRST_UPLOAD_EVICT=0`: not).
+     let wanted = if extra.for_uploads { UPLOAD_WANTED.load(Relaxed) } else { 0 };
+     let held = used.saturating_add(crate::shadow::card_room_kept()).saturating_add(targets_room_kept());
+-    let limit = first_upload_cap(
+-        room_line(budget),
+-        budget,
+-        crate::streamline::framegen_asked(),
+-        first_upload_slack_mb() << 20,
+-        framegen_reserve_mb() << 20,
+-    );
++    let limit = first_upload_cap_now(budget);
++
+     let (need, need_wanted) = evict_need(plan, wanted, held, limit, cap);
+     if need == 0 {
+         // What was refused fits without it.
+@@ -6660,6 +6698,13 @@ float4 lit() : SV_Target { return 1.0; }
+         assert_eq!(super::first_upload_cap(line, budget, true, 256 * MIB, 1536 * MIB), 9216 * MIB);
+         // Slack alone binds when the reserve is smaller.
+         assert_eq!(super::first_upload_cap(line, budget, true, 256 * MIB, 256 * MIB), cap);
++        // Keeping 512 MiB of the budget free binds only past it: a raised
++        // room line (10,300 MiB and its slack) comes down to 10,240; the
++        // default one does not move, and 0 keeps nothing.
++        assert_eq!(super::first_upload_cap_kept(line, budget, false, 256 * MIB, 1536 * MIB, 512 * MIB), cap);
++        assert_eq!(super::first_upload_cap_kept(10_300 * MIB, budget, false, 256 * MIB, 1536 * MIB, 512 * MIB), 10_240 * MIB);
++        assert_eq!(super::first_upload_cap_kept(10_300 * MIB, budget, false, 256 * MIB, 1536 * MIB, 0), 10_556 * MIB);
++        assert_eq!(super::first_upload_cap_kept(10_300 * MIB, budget, true, 256 * MIB, 1536 * MIB, 512 * MIB), 9216 * MIB);
+         // A big texture past the cap is refused, in the free blocks or not;
+         // one that fits under it is not.
+         assert!(super::first_upload_over_cap(9900 * MIB, 64 * MIB, 0, cap, false, 64 * MIB));

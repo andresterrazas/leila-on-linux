@@ -1,0 +1,201 @@
+From 9bfcac483c73b80ba14d181c639c679745d8a415 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 00:34:25 +0000
+Subject: [PATCH 139/156] Leila: host side of the lifted shadow queries, TLAS
+ root SRV, cache key, DXR 1.1 check (VICTORY_RT_LEVEL=1; unset: as before)
+
+- shader_cache.rs: the translation key includes VICTORY_RT_LEVEL (and
+  VICTORY_HW_RT_LIFT=0) only when hw_rt() holds, so with the level unset, or a
+  host without DXR 1.1, every key is what it was; ray-query records are stored
+  after the rest of an entry, only for a program that has some (test).
+- host.rs: asks for raytracing tier 1.1 and Shader Model 6.6 only when the
+  level is set, and tells the translator (set_host_ray_query); otherwise as
+  before.
+- pipeline/host.rs: t230..=t241 stay raw root SRVs (never a view table) so the
+  host can bind the structure's address there.
+
+Adapted from upstream VIctory-NVIDIA PR #3706 (dyshay; Leslie-d-a,
+dakisback2 lineage).
+
+Co-authored-by: dyshay <35565100+dyshay@users.noreply.github.com>
+Co-authored-by: Leslie-d-a <70692092+Leslie-d-a@users.noreply.github.com>
+Co-authored-by: dakisback2 <90546900+dakisback2@users.noreply.github.com>
+---
+ crates/victory-gpu/src/host.rs          | 23 ++++++++
+ crates/victory-gpu/src/pipeline/host.rs |  5 ++
+ crates/victory-gpu/src/shader_cache.rs  | 74 +++++++++++++++++++++++++
+ 3 files changed, 102 insertions(+)
+
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index d7b7f783..9ef9ca71 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -1096,6 +1096,29 @@ fn create() -> anyhow::Result<Host> {
+                  beside victory.exe); otherwise update the graphics driver"
+             ),
+         }
++        // Ray tracing of the shadow rays (`VICTORY_RT_LEVEL>=1`): the translated shadow
++        // programs use DXR 1.1 `RayQuery` (raytracing tier 1.1, Shader Model 6.5 or more,
++        // and 6.6 is what every shader needs). A device without them keeps every program
++        // as it was: `hw_rt` stays false, so neither the translation nor the cache key
++        // changes. Not asked at all with the level unset.
++        if victory_shader::emit::rt_level() >= 1 {
++            let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
++            let tier_11 = device
++                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut o5).cast(), size_of_val(&o5) as u32)
++                .is_ok()
++                && o5.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0;
++            let model_ok = crate::streamline::device_shader_model(&device)
++                .is_some_and(|sm| sm >= crate::streamline::SHADER_MODEL_NEEDED);
++            victory_shader::emit::set_host_ray_query(tier_11 && model_ok);
++            tracing::info!(
++                level = victory_shader::emit::rt_level(),
++                tier = o5.RaytracingTier.0,
++                tier_11,
++                model_ok,
++                "ray tracing of the shadow rays (VICTORY_RT_LEVEL): {}",
++                if tier_11 && model_ok { "shadow loops lifted to RayQuery" } else { "no DXR 1.1 here: as before" }
++            );
++        }
+         let messages = debug
+             .then(|| device.cast::<ID3D12InfoQueue>().ok())
+             .flatten();
+diff --git a/crates/victory-gpu/src/pipeline/host.rs b/crates/victory-gpu/src/pipeline/host.rs
+index 8f7822fc..cef04ea9 100644
+--- a/crates/victory-gpu/src/pipeline/host.rs
++++ b/crates/victory-gpu/src/pipeline/host.rs
+@@ -526,6 +526,11 @@ impl HostPipeline {
+                         slot == victory_shader::emit::SLOT_STRIDES
+                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES
+                             || slot == victory_shader::emit::SLOT_MEMORY
++                            // RT-SHADER-INTERFACE (VICTORY_RT_LEVEL>=1, a lifted
++                            // shadow query): the host structure is a raw root SRV
++                            // (`RT_TLAS_ROOT_SLOT`, `t230..`), never a view table.
++                            || (victory_shader::emit::SLOT_TLAS_BASE..=victory_shader::emit::SLOT_TLAS_MAX)
++                                .contains(&slot)
+                     };
+                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
+                         // A one-view table: the view's size bounds the
+diff --git a/crates/victory-gpu/src/shader_cache.rs b/crates/victory-gpu/src/shader_cache.rs
+index 0b33ca98..710f5d00 100644
+--- a/crates/victory-gpu/src/shader_cache.rs
++++ b/crates/victory-gpu/src/shader_cache.rs
+@@ -140,6 +140,18 @@ fn build() -> [u8; 32] {
+     for value in victory_shader::emit::host_settings() {
+         hash.update(&value.to_le_bytes());
+     }
++    // Ray tracing of the shadow rays (`VICTORY_RT_LEVEL>=1` on a host with DXR 1.1):
++    // the shadow programs translate with `RayQuery` loops. Only when on, so with the
++    // level unset (or the host without DXR 1.1) the key is what it was. Here, not in
++    // the build above: whether the host has DXR 1.1 is known once the device is up.
++    if victory_shader::emit::hw_rt() {
++        hash.update(b"VICTORY_RT_LEVEL=");
++        hash.update(&[victory_shader::emit::rt_level(), 0]);
++        // `VICTORY_HW_RT_LIFT=0` (diagnostic): no loop lifted. Only when set.
++        if !victory_shader::emit::hw_rt_lift() {
++            hash.update(b"VICTORY_HW_RT_LIFT=0\0");
++        }
++    }
+     *hash.finalize().as_bytes()
+ }
+ 
+@@ -330,9 +342,33 @@ fn encode(s: &HostShader) -> Vec<u8> {
+             word(&mut out, value);
+         }
+     }
++    let q = &s.ray_queries;
++    if ray_queries_len(q) > 0 {
++        word(&mut out, q.tlas_srvs.len() as u32);
++        for &(tlas, table, dword) in &q.tlas_srvs {
++            word(&mut out, u32::from(tlas));
++            word(&mut out, u32::from(table));
++            word(&mut out, dword);
++        }
++        word(&mut out, u32::from(q.found[0]) | u32::from(q.found[1]) << 16);
++        word(&mut out, u32::from(q.lifted[0]) | u32::from(q.lifted[1]) << 16);
++        let why = q.why.as_deref().unwrap_or("");
++        word(&mut out, why.len() as u32);
++        out.extend(why.as_bytes());
++    }
+     out
+ }
+ 
++/// With `VICTORY_RT_LEVEL>=1`: whether a program has a ray-queries record
++/// after the rest. None for a program without any, so the entries of every
++/// other one are as before.
++fn ray_queries_len(q: &victory_shader::emit::RayQueries) -> usize {
++    if *q == victory_shader::emit::RayQueries::default() {
++        return 0;
++    }
++    16 + 12 * q.tlas_srvs.len() + q.why.as_ref().map_or(0, String::len)
++}
++
+ fn decode(bytes: &[u8]) -> Option<HostShader> {
+     struct Reader<'a>(&'a [u8]);
+     impl<'a> Reader<'a> {
+@@ -398,6 +434,24 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
+             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
+         });
+     }
++    let mut ray_queries = victory_shader::emit::RayQueries::default();
++    if !r.0.is_empty() {
++        let n = r.word()? as usize;
++        for _ in 0..n {
++            ray_queries.tlas_srvs.push((
++                u8::try_from(r.word()?).ok()?,
++                u8::try_from(r.word()?).ok()?,
++                r.word()?,
++            ));
++        }
++        let (found, lifted) = (r.word()?, r.word()?);
++        ray_queries.found = [found as u16, (found >> 16) as u16];
++        ray_queries.lifted = [lifted as u16, (lifted >> 16) as u16];
++        let why = r.list()?;
++        if !why.is_empty() {
++            ray_queries.why = Some(String::from_utf8(why).ok()?);
++        }
++    }
+     r.0.is_empty().then_some(HostShader {
+         stage,
+         dxil,
+@@ -408,6 +462,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
+         root_srvs,
+         root_uavs,
+         root_indexed_views,
++        ray_queries,
+     })
+ }
+ 
+@@ -417,6 +472,7 @@ mod tests {
+ 
+     fn shader() -> HostShader {
+         HostShader {
++            ray_queries: Default::default(),
+             stage: HwStage::Ps,
+             dxil: b"DXBC and the rest".to_vec(),
+             user_data: vec![UserData {
+@@ -490,6 +546,24 @@ mod tests {
+         files
+     }
+ 
++    #[test]
++    fn a_program_with_ray_queries_comes_back_with_them_and_one_without_as_before() {
++        let plain = shader();
++        let mut lifted = shader();
++        lifted.ray_queries = victory_shader::emit::RayQueries {
++            tlas_srvs: vec![(victory_shader::emit::SLOT_TLAS_BASE, 1, 16)],
++            found: [3, 1],
++            lifted: [2, 0],
++            why: Some("bvh32: orphan inner/unpaired bvh32".to_owned()),
++        };
++        let bytes = encode(&lifted);
++        assert_eq!(bytes.len(), encode(&plain).len() + ray_queries_len(&lifted.ray_queries));
++        let back = decode(&bytes).expect("decoded");
++        assert_eq!(back.ray_queries, lifted.ray_queries);
++        assert_eq!(decode(&encode(&plain)).expect("decoded").ray_queries, Default::default());
++        assert!(decode(&bytes[..bytes.len() - 1]).is_none(), "a cut record is no entry");
++    }
++
+     #[test]
+     fn entries_round_trip_and_reject_damage() {
+         let bytes = encode(&shader());

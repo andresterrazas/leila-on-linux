@@ -1,0 +1,1262 @@
+From 72048c59427a4ffb0ed2eecbd0162edfc62a64a7 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 02:06:06 +0000
+Subject: [PATCH 094/156] Leila: slot eviction lets go of idle textures only
+ shaders pick by index, and first uploads make room before they are refused
+
+Textures went black or grey over a long run with frame generation on, because card memory was full and nothing was ever let go (run 2026-11-30 01:13, budget 10.7 GB, 10.3 GB in use, 825 MB free in the texture blocks, 2 GB in host copies of textures):
+
+- "slot eviction: the card is over its eviction line need_mb=256 ... idle_copies=13489 evictable=0 blocked=13489 kept=0 let_go=0", every five seconds, for the whole run;
+- "first-upload room decisions: 0 allowed, ... 7718 at the room line plus slack (or the frame-generation reserve), 22529 at the frame-generation reserve (a hard limit)" in every five seconds: no first upload got in, so railings, stairs and decks drew black (a slot with no host copy) and faces grey (the neutral texture).
+
+Why every idle copy was "blocked": `HostHeap::slots_showing` answered "safe to let go" only for a title slot a draw had read through a table (`tabled_stamp(i) != 0`: its draw makes it again by itself, `mirror_after`). A slot no draw ever read (only shaders pick it, by an index; the stamp is 0) was never safe, and a texture shown by one such slot was dropped from `evictable_slots` as a whole. This title writes nearly all its texture slots that way (24 million slot writes against 507 thousand table reads in the run) and keeps 1.5 million slots showing what they showed before another view was written (VICTORY_KEEP_SHOWN), so each of the 13,489 idle copies was shown by at least one such slot (the old line counted blocked copies without saying by which rule; the new one does). Ruled out by the code and the counts: the 0077 hold (a copy a slot waits on has a second reference and is not an idle copy at all), a reference count that never drops (`strong_count` is 1 for every idle copy listed), a dynamic or sampler slot (the old rule refused those too, and the stale slots VICTORY_KEEP_SHOWN keeps are title slots whose stamp is 0, so they ride on the same rule).
+
+What changes:
+
+1. Eviction (resource.rs `slot_evict`, descriptor.rs `evictable_slots` and `evict_slots`, descriptor/host.rs `slot_verdict`): a slot only shaders pick by index may go too (VICTORY_SLOT_EVICT_INDEXED, 1 by default; 2: also for the eviction lines' own need; 0: as before). Its slot shows the neutral texture at once (never another texture's data), and is handed back to the queue of textures picked by index, parked for VICTORY_SLOT_EVICT_RETURN_S (30), after which the pass makes it again like any slot (`TextureQueue::park`). A slot the queue holds already is left as it is. Such a texture has no use stamp that says it is idle, so it goes only after VICTORY_SLOT_EVICT_INDEXED_S (20) idle, and, with the default, only to make room for first uploads (below), after the copies a draw's table shows; the biggest of the longest idle first, as before. The log line now says why a copy is still blocked (blocked_dynamic, _sampler, _untold, _unread), how many are index-only, how many went back to the queue and how long the pass took.
+2. A pass no longer runs at every submission: it looks at every texture and at some 600,000 slots, 3 ms and more each time with nothing to let go. At most one every VICTORY_SLOT_EVICT_EVERY_MS (500; four times that, to 2 s, after one that let nothing go; 0: every submission; a pass takes some 12 ms with the title's 1.5 million slots), at most VICTORY_SLOT_EVICT_MAX (1024) textures and VICTORY_SLOT_EVICT_US (4000) microseconds of letting go. What a pass let go counts as not free for 4 s (a piece rests 2.5 s before it is free), or the passes in between would let go of as much again.
+3. First uploads (resource.rs `room_for_first_upload`): one refused for room, of a slot that never had a host copy and is held by a draw's table of the last frames or is small, asks the next pass to free what it needs to come under the limit (VICTORY_FIRST_UPLOAD_EVICT=0: not). With VICTORY_FIRST_UPLOAD_CREDIT (1; 0: as before) the free part of the texture blocks counts as room for an upload that fits it, by what the card holds less them: eviction frees pieces of blocks, which stay the card's memory, so the hard limit and the cap held every first upload however much was let go; an upload that does not fit them is still weighed by the use it would bring the card to. And VICTORY_FRAMEGEN_FLOOR_MB (1024; 0: no floor, the limit holds every upload as in 0067): when eviction cannot make room, a small first upload (a face, VICTORY_SMALL_UPLOAD_KB, 512) may go on to the budget less that, where the reserve (VICTORY_FRAMEGEN_RESERVE_MB, 1536) stopped it. The reserve stays for everything bigger.
+
+Unverified in game: how much the idle index-only copies of a world free (the run had 13.5 thousand of them), that no textures in use blank while parked (those go only after 20 s idle by their last upload and not for the lines' need), and that DLSS still logs no "out of VRAM". To check in the log: slot eviction `let_go` above 0, "first-upload room decisions" `allowed` above 0, no "out of VRAM".
+
+Tests: a_slot_no_draw_read_may_be_let_go_and_says_so, a_slot_let_go_by_eviction_waits_and_is_then_due_like_any, a_heap_hands_a_slot_let_go_back_to_the_queue_after_its_wait (a real heap), eviction_makes_room_for_the_first_uploads_refused, eviction_waits_longer_for_indexed_textures_and_spaces_its_passes, what_was_let_go_a_moment_ago_counts_as_free_before_it_is, the_hard_limit_lets_faces_in_to_a_floor_and_big_uploads_in_once_room_is_made (the run's numbers), the_cap_counts_free_pieces_as_room_for_what_fits_them.
+---
+ crates/victory-gpu/src/descriptor.rs      | 103 ++--
+ crates/victory-gpu/src/descriptor/host.rs | 263 +++++++++-
+ crates/victory-gpu/src/draw.rs            |  19 +-
+ crates/victory-gpu/src/resource.rs        | 575 +++++++++++++++++++---
+ 4 files changed, 856 insertions(+), 104 deletions(-)
+
+diff --git a/crates/victory-gpu/src/descriptor.rs b/crates/victory-gpu/src/descriptor.rs
+index 2176cbf6..ddac5d79 100644
+--- a/crates/victory-gpu/src/descriptor.rs
++++ b/crates/victory-gpu/src/descriptor.rs
+@@ -1560,24 +1560,44 @@ pub(crate) fn make_waiting() {
+ // Slot eviction (`VICTORY_SLOT_EVICT=1`, `crate::resource::slot_evict`): memory stack by
+ // skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0), patch 06 and its base.
+ 
++/// What [`evictable_slots`] found of the idle host textures it was given.
++#[cfg(windows)]
++#[derive(Default)]
++pub(crate) struct Evictable {
++    /// The textures that may go, by title texture (address): their slots as
++    /// (heap, index, whether only shaders pick the slot by index: nothing
++    /// but the queue of textures picked by index makes such a slot again).
++    pub(crate) slots: std::collections::HashMap<usize, Vec<(usize, u32, bool)>>,
++    /// Textures a draw's table showed after the cutoff frame (not taken).
++    pub(crate) kept: u64,
++    /// Textures some slot of which may not be let go (not taken), and of
++    /// them, by the first reason found: a dynamic slot, a sampler slot,
++    /// tables not told apart from the queue, a title slot no draw read
++    /// with `VICTORY_SLOT_EVICT_INDEXED=0`.
++    pub(crate) blocked: u64,
++    pub(crate) why: [u64; 4],
++    /// Of the textures that may go, those with a slot only shaders pick by
++    /// index.
++    pub(crate) indexed: u64,
++}
++
+ /// For `crate::resource::slot_evict`: of the host textures `raws` (raw
+-/// pointer to title texture), those shown only by title slots a draw makes
+-/// again by itself (`HostHeap::slots_showing`), with those slots as (heap,
+-/// index). A texture any other slot shows is left out (the third result
+-/// counts them). So is one any of whose slots a draw's table showed after
+-/// frame `cutoff` (the second result counts them): a texture drawn through
+-/// a table every frame never asks for its host copy again, so its last use
+-/// is old although it is on screen.
++/// pointer to title texture), those shown only by title slots that can be
++/// made again (`HostHeap::slots_showing`), with those slots as (heap,
++/// index, index-only). A slot a draw read through a table is made again by
++/// that draw; a slot no draw ever read (shaders pick it by index) is made
++/// again by the queue of textures picked by index, which
++/// [`evict_slots`] tells. A texture any other slot shows is left out
++/// ([`Evictable::blocked`]). So is one any of whose slots a draw's table
++/// showed after frame `cutoff` ([`Evictable::kept`]): a texture drawn
++/// through a table every frame never asks for its host copy again, so its
++/// last use is old although it is on screen.
+ #[cfg(windows)]
+-#[allow(clippy::type_complexity)]
+-pub(crate) fn evictable_slots(
+-    raws: &std::collections::HashMap<usize, usize>,
+-    frame: u64,
+-    cutoff: u64,
+-) -> (std::collections::HashMap<usize, Vec<(usize, u32)>>, u64, u64) {
++pub(crate) fn evictable_slots(raws: &std::collections::HashMap<usize, usize>, frame: u64, cutoff: u64) -> Evictable {
++    use host::SlotVerdict;
+     let set: std::collections::HashSet<usize> = raws.keys().copied().collect();
+-    let mut by_texture: std::collections::HashMap<usize, Vec<(usize, u32)>> = std::collections::HashMap::new();
+-    let mut blocked = std::collections::HashSet::new();
++    let mut by_texture: std::collections::HashMap<usize, Vec<(usize, u32, bool)>> = std::collections::HashMap::new();
++    let mut blocked: std::collections::HashMap<usize, SlotVerdict> = std::collections::HashMap::new();
+     let mut seen = std::collections::HashSet::new();
+     {
+         // (The heaps stay while the lock is held: `mirror`.)
+@@ -1587,35 +1607,51 @@ pub(crate) fn evictable_slots(
+             let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
+                 continue;
+             };
+-            for (index, raw, ok, lately) in host.slots_showing(&set, frame, cutoff) {
++            for (index, raw, verdict, lately) in host.slots_showing(&set, frame, cutoff) {
+                 if lately {
+                     seen.insert(raw);
+                 }
+-                if ok {
+-                    by_texture.entry(raw).or_default().push((at, index));
++                if verdict.may_go() {
++                    by_texture.entry(raw).or_default().push((at, index, verdict == SlotVerdict::Indexed));
+                 } else {
+-                    blocked.insert(raw);
++                    blocked.entry(raw).or_insert(verdict);
+                 }
+             }
+         }
+     }
+-    let kept = seen.iter().filter(|raw| !blocked.contains(raw)).count() as u64;
+-    by_texture.retain(|raw, _| !blocked.contains(raw) && !seen.contains(raw));
+-    (
+-        by_texture.into_iter().filter_map(|(raw, slots)| Some((*raws.get(&raw)?, slots))).collect(),
+-        kept,
+-        blocked.len() as u64,
+-    )
++    let kept = seen.iter().filter(|raw| !blocked.contains_key(raw)).count() as u64;
++    by_texture.retain(|raw, _| !blocked.contains_key(raw) && !seen.contains(raw));
++    let mut found = Evictable { kept, blocked: blocked.len() as u64, ..Default::default() };
++    for verdict in blocked.values() {
++        let at = match verdict {
++            SlotVerdict::Dynamic => 0,
++            SlotVerdict::Sampler => 1,
++            SlotVerdict::Untold => 2,
++            _ => 3,
++        };
++        found.why[at] += 1;
++    }
++    for (raw, slots) in by_texture {
++        let Some(&resource) = raws.get(&raw) else { continue };
++        found.indexed += u64::from(slots.iter().any(|s| s.2));
++        found.slots.insert(resource, slots);
++    }
++    found
+ }
+ 
+ /// Puts the slots of title texture `resource` back to waiting for its host
+ /// copy ([`evictable_slots`]): null now, made again when the texture is
+ /// ([`make_waiting`]) or after the draw that reads them through a table.
+-/// Returns how many were made. Called before the host copy is let go.
++/// A slot only shaders pick by index is also handed back to the queue of
++/// textures picked by index, parked until `until` (`crate::host::now_ms`):
++/// the pass makes it again then, as a slot written in `frame`
++/// ([`host::HostHeap::texture_slot_returns`]). Returns how many were made,
++/// and of them how many were handed back. Called before the host copy is
++/// let go.
+ #[cfg(windows)]
+-pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32)]) -> u64 {
+-    let mut n = 0;
+-    for &(at, index) in slots {
++pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)], frame: u64, until: u64) -> (u64, u64) {
++    let (mut n, mut returned) = (0, 0);
++    for &(at, index, indexed) in slots {
+         // (The heap stays while the lock is held: `mirror`.)
+         let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+         if !heaps.iter().any(|&(_, _, h)| h == at) {
+@@ -1627,6 +1663,10 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32)]) -> u64 {
+             continue;
+         };
+         if host.texture_slot_evicted(index) {
++            if indexed {
++                host.texture_slot_returns(index, frame, until);
++                returned += 1;
++            }
+             drop(heaps);
+             let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+             let handles = waiting.entry(resource).or_default();
+@@ -1636,9 +1676,8 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32)]) -> u64 {
+             n += 1;
+         }
+     }
+-    n
++    (n, returned)
+ }
+-
+ fn record(handle: u64, view: View) {
+     if handle == 0 {
+         return;
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 03a55722..114e49b0 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -1054,6 +1054,81 @@ pub(crate) fn seen_since(stamp: u32, cutoff: u64, frame: u64) -> bool {
+     age < limit
+ }
+ 
++/// Frames back a draw's table holds a slot for it to count as bound
++/// ([`HostHeap::texture_slot_bound`]).
++const BOUND_FRAMES: u64 = 8;
++
++/// Whether slot eviction (`crate::resource::slot_evict`) may let go of the
++/// host copy a title slot shows that no draw ever read through a table:
++/// `VICTORY_SLOT_EVICT_INDEXED` (1, the default: to make room for first
++/// uploads of slots a draw's table holds and of faces; 2: also when the
++/// card is over the eviction line; 0: not, such a slot blocks its texture,
++/// as before).
++pub(crate) fn evict_indexed() -> bool {
++    evict_indexed_mode() != 0
++}
++
++/// `VICTORY_SLOT_EVICT_INDEXED`: 0, 1 or 2 ([`evict_indexed`]).
++pub(crate) fn evict_indexed_mode() -> u8 {
++    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
++    *MODE.get_or_init(|| match std::env::var("VICTORY_SLOT_EVICT_INDEXED").ok().as_deref().map(str::trim) {
++        Some("0") => 0,
++        Some("2") => 2,
++        _ => 1,
++    })
++}
++
++/// What slot eviction may do with a slot that shows a host copy
++/// ([`slot_verdict`]).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum SlotVerdict {
++    /// A title slot a draw read through a table: that draw makes it again
++    /// by itself (`HostHeap::mirror_after`).
++    Table,
++    /// A title slot no draw ever read through a table: only shaders pick it
++    /// by index, and nothing but the queue of textures picked by index
++    /// would make it again.
++    Indexed,
++    /// A dynamic slot (a list not yet reset holds it), past the title's.
++    Dynamic,
++    /// A slot of a sampler heap.
++    Sampler,
++    /// Tables are not told apart from the queue (`VICTORY_TABLED_TEXTURES=1`),
++    /// so no slot is known to be made again.
++    Untold,
++    /// A title slot no draw read, with indexed eviction off
++    /// (`VICTORY_SLOT_EVICT_INDEXED=0`).
++    Never,
++}
++
++impl SlotVerdict {
++    /// Whether slot eviction may let go of the slot.
++    pub(crate) fn may_go(self) -> bool {
++        matches!(self, SlotVerdict::Table | SlotVerdict::Indexed)
++    }
++}
++
++/// [`SlotVerdict`] of title slot `index` of a heap of `count` title slots
++/// (`sampler`: a sampler heap), `tabled` saying whether draws' table reads
++/// are told apart from the queue ([`tabled_out`]) and `stamp` the slot's
++/// table stamp ([`HostHeap::tabled`]; 0: never read), with `indexed` for
++/// whether a slot never read may go ([`evict_indexed`]).
++pub(crate) fn slot_verdict(index: u32, count: u32, sampler: bool, tabled: bool, stamp: u32, indexed: bool) -> SlotVerdict {
++    if index >= count {
++        SlotVerdict::Dynamic
++    } else if sampler {
++        SlotVerdict::Sampler
++    } else if !tabled {
++        SlotVerdict::Untold
++    } else if stamp != 0 {
++        SlotVerdict::Table
++    } else if indexed {
++        SlotVerdict::Indexed
++    } else {
++        SlotVerdict::Never
++    }
++}
++
+ /// Since the start: writes of texture views into slots that count as a
+ /// table's (due later), and slots that left the queue because a draw read
+ /// them through a table; of the latter, those a draw read again in the
+@@ -1235,6 +1310,10 @@ pub(crate) struct TextureQueue {
+     /// they need ([`TextureQueue::hold`]), each with the write it was
+     /// held as.
+     held: std::collections::BTreeMap<u32, u64>,
++    /// Slots whose host copy slot eviction let go
++    /// ([`TextureQueue::park`]), each with the write it was put here as and
++    /// the time (`crate::host::now_ms`) from which it is due.
++    parked: std::collections::BTreeMap<u32, (u64, u64)>,
+     /// What `slots` holds, for reading without the lock (the host heap
+     /// keeps the same; none in tests made without a heap).
+     marks: std::sync::Arc<QueueMarks>,
+@@ -1248,12 +1327,48 @@ impl TextureQueue {
+ 
+     /// Slot `index` holds `waiting` now.
+     fn put(&mut self, index: u32, waiting: Waiting) {
++        self.parked.remove(&index);
+         self.marks.set(index, waiting.write);
+         self.slots.insert(index, waiting);
+     }
+ 
++    /// Slot `index`'s host copy was let go by slot eviction
++    /// (`crate::resource::slot_evict`) though only shaders pick the slot by
++    /// index, so nothing but this queue makes it again: it is due as a slot
++    /// written in `frame`, but not before the time `until` (`now_ms`), so
++    /// the room the eviction made goes first to what draws read and to
++    /// slots that never had a texture. A write of the slot by the title
++    /// (or anything that makes it due anew) ends the wait.
++    ///
++    /// A slot the queue holds already is left as it is: the title wrote it
++    /// with another view after the one the copy was shown for (a slot that
++    /// kept showing its old texture, `VICTORY_KEEP_SHOWN`), and the pass
++    /// makes it from that one when its turn comes, not later than that.
++    fn park(&mut self, index: u32, frame: u64, until: u64) {
++        if self.slots.contains_key(&index) {
++            return;
++        }
++        self.writes += 1;
++        let write = self.writes;
++        self.put(index, Waiting { due: frame, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
++        self.parked.insert(index, (write, until));
++    }
++
++    /// Whether slot `index`'s entry `write` is parked at `now_ms`
++    /// ([`TextureQueue::park`]).
++    fn parked_at(&self, index: u32, write: u64, now_ms: u64) -> bool {
++        self.parked.get(&index).is_some_and(|&(w, until)| w == write && now_ms < until)
++    }
++
++    /// How many slots wait parked at `now_ms`.
++    #[cfg(test)]
++    fn parked_count(&self, now_ms: u64) -> usize {
++        self.parked.iter().filter(|&(&index, &(write, _))| self.parked_at(index, write, now_ms)).count()
++    }
++
+     /// Slot `index` leaves the queue; whether it was there.
+     fn take_out(&mut self, index: u32) -> bool {
++        self.parked.remove(&index);
+         let was = self.slots.remove(&index).is_some();
+         if was {
+             self.marks.set(index, 0);
+@@ -1302,6 +1417,12 @@ impl TextureQueue {
+     /// title's recording threads, whose every descriptor copy notes its slot
+     /// here, waited that long behind it (run timeline, 2026-11-26).
+     fn due_and_census(&self, frame: u64) -> (Due, [u64; 6]) {
++        self.due_and_census_at(frame, crate::host::now_ms())
++    }
++
++    /// [`TextureQueue::due_and_census`] at time `now_ms`: slots parked
++    /// ([`TextureQueue::park`]) are not due until theirs.
++    fn due_and_census_at(&self, frame: u64, now_ms: u64) -> (Due, [u64; 6]) {
+         let mut due = Due::default();
+         let mut c = [self.slots.len() as u64, 0, 0, 0, 0, 0];
+         for (&index, w) in &self.slots {
+@@ -1313,7 +1434,7 @@ impl TextureQueue {
+             } else if w.looks > 0 {
+                 c[2] += 1;
+             }
+-            if w.due <= frame {
++            if w.due <= frame && !self.parked_at(index, w.write, now_ms) {
+                 c[1] += 1;
+                 if !again {
+                     c[4] = c[4].max(frame.saturating_sub(w.written));
+@@ -2701,6 +2822,14 @@ impl HostHeap {
+         self.queue(super::queue_site::TELL).hold(index, write, due);
+     }
+ 
++    /// Title slot `index` showed a host copy slot eviction let go and no draw
++    /// ever read it through a table: the queue makes it again from the time
++    /// `until` (`crate::host::now_ms`), as a slot written now. See
++    /// [`TextureQueue::park`].
++    pub(crate) fn texture_slot_returns(&self, index: u32, frame: u64, until: u64) {
++        self.queue(super::queue_site::OTHER).park(index, frame, until);
++    }
++
+     /// See [`TextureQueue::room`].
+     pub(crate) fn texture_slots_room(&self, frame: u64) -> usize {
+         self.queue(super::queue_site::MADE_DUE).room(frame)
+@@ -3377,12 +3506,21 @@ impl HostHeap {
+     /// ([`seen_since`]): a texture a draw reads through a table every frame
+     /// never asks for its host copy again, so its last use says nothing of
+     /// that.
++    ///
++    /// Each slot says whether it may be let go and why not
++    /// ([`SlotVerdict`]). A slot only shaders pick by index (no draw ever
++    /// read it through a table: its stamp is 0) was never let go, though
++    /// the title writes nearly all its slots so: every one of 13,489 idle
++    /// copies in a run was "blocked" by such a slot. It is let go now unless
++    /// `VICTORY_SLOT_EVICT_INDEXED=0`, and the queue of textures picked by
++    /// index makes it again ([`HostHeap::texture_slot_returns`]).
+     pub(crate) fn slots_showing(
+         &self,
+         raws: &std::collections::HashSet<usize>,
+         frame: u64,
+         cutoff: u64,
+-    ) -> Vec<(u32, usize, bool, bool)> {
++    ) -> Vec<(u32, usize, SlotVerdict, bool)> {
++        let indexed = evict_indexed();
+         self.kept
+             .iter()
+             .enumerate()
+@@ -3394,8 +3532,9 @@ impl HostHeap {
+                 };
+                 raws.contains(&raw).then(|| {
+                     let i = i as u32;
+-                    let ok = i < self.count && !self.sampler && tabled_out() && self.tabled_stamp(i) != 0;
+-                    (i, raw, ok, seen_since(self.tabled_stamp(i), cutoff, frame))
++                    let stamp = self.tabled_stamp(i);
++                    let verdict = slot_verdict(i, self.count, self.sampler, tabled_out(), stamp, indexed);
++                    (i, raw, verdict, seen_since(stamp, cutoff, frame))
+                 })
+             })
+             .collect()
+@@ -3526,6 +3665,13 @@ impl HostHeap {
+         self.queued(index) == Some(true)
+     }
+ 
++    /// Whether a draw's table held title slot `index` within the last
++    /// [`BOUND_FRAMES`] frames before `frame`: the slot is in use by what is
++    /// drawn now.
++    pub(crate) fn texture_slot_bound(&self, index: u32, frame: u64) -> bool {
++        tabled_out() && seen_since(self.tabled_stamp(index), frame.saturating_sub(BOUND_FRAMES), frame)
++    }
++
+     /// Whether title slot `index` was a table's within the last
+     /// [`TABLED_FRAMES`] frames before `frame` (never, if such slots are
+     /// to be queued as any other).
+@@ -7074,6 +7220,115 @@ mod tests {
+         assert_eq!((order.len(), known.len()), (1, 1));
+     }
+ 
++    /// Slot eviction's verdict on a slot (memory stack by skornuta,
++    /// skornuta/victory-memory-stack 57fb136, GPL-3.0, as patched here):
++    /// every one of 13,489 idle copies of a run was blocked by a title slot
++    /// no draw had read through a table (stamp 0), which it now lets go.
++    #[test]
++    fn a_slot_no_draw_read_may_be_let_go_and_says_so() {
++        use SlotVerdict::*;
++        // A slot a draw read through a table.
++        assert_eq!(slot_verdict(5, 100, false, true, 77, true), Table);
++        assert_eq!(slot_verdict(5, 100, false, true, 77, false), Table);
++        // One only shaders pick by index: let go, or as it was.
++        assert_eq!(slot_verdict(5, 100, false, true, 0, true), Indexed);
++        assert_eq!(slot_verdict(5, 100, false, true, 0, false), Never);
++        assert!(Indexed.may_go() && Table.may_go());
++        assert!(!Never.may_go());
++        // A dynamic slot (past the title's), a sampler, tables not told
++        // apart: never, whatever the stamp.
++        assert_eq!(slot_verdict(100, 100, false, true, 77, true), Dynamic);
++        assert_eq!(slot_verdict(5, 100, true, true, 77, true), Sampler);
++        assert_eq!(slot_verdict(5, 100, false, false, 77, true), Untold);
++        assert!([Dynamic, Sampler, Untold].iter().all(|v| !v.may_go()));
++    }
++
++    /// A slot slot eviction let go is due again, after its wait, as a slot
++    /// written when it was let go; before it, nothing; and what the title
++    /// does with the slot ends the wait.
++    #[test]
++    fn a_slot_let_go_by_eviction_waits_and_is_then_due_like_any() {
++        let mut q = TextureQueue::default();
++        q.written(5, 10, 0, false);
++        q.park(7, 20, 5_000);
++        let due = |q: &TextureQueue, frame: u64, ms: u64| {
++            let (due, census) = q.due_and_census_at(frame, ms);
++            let mut slots: Vec<u32> = due.order(100).into_iter().map(|d| d.0).collect();
++            slots.sort_unstable();
++            (slots, census[0], census[1])
++        };
++        // In the queue, not due: the plain slot alone is.
++        assert_eq!(due(&q, 30, 1_000), (vec![5], 2, 1));
++        assert_eq!(q.parked_count(1_000), 1);
++        // Its time has come.
++        assert_eq!(due(&q, 30, 5_000), (vec![5, 7], 2, 2));
++        assert_eq!(q.parked_count(5_000), 0);
++        // And not before the frame it was written in, as any slot.
++        assert_eq!(due(&q, 19, 9_000), (vec![5], 2, 1));
++        // A write of the slot ends the wait (the title wrote a view again).
++        q.park(8, 20, u64::MAX);
++        assert_eq!(due(&q, 30, 1_000).0, vec![5]);
++        q.written(8, 25, 0, false);
++        assert_eq!(due(&q, 30, 1_000).0, vec![5, 8]);
++        // So does what any look tells: done takes the slot out.
++        q.park(9, 20, u64::MAX);
++        let write = q.slots[&9].write;
++        q.done(9, write);
++        assert!(!q.slots.contains_key(&9) && !q.parked.contains_key(&9));
++        // A parked entry told of with another write is left parked.
++        q.park(10, 20, u64::MAX);
++        q.done(10, 0);
++        assert!(q.parked.contains_key(&10) && q.slots.contains_key(&10));
++        // A slot the queue holds already (the title wrote another view
++        // after the one the copy was shown for) is not parked: its write
++        // stands, due as it was.
++        q.written(11, 12, 15, false);
++        let write = q.slots[&11].write;
++        q.park(11, 20, u64::MAX);
++        assert_eq!((q.slots[&11].write, q.slots[&11].due), (write, 15));
++        assert!(!q.parked.contains_key(&11));
++    }
++
++    /// On a real heap: a slot slot eviction let go is handed back to the
++    /// queue, parked, and a slot a draw read is the table's.
++    #[test]
++    fn a_heap_hands_a_slot_let_go_back_to_the_queue_after_its_wait() {
++        let (Some(_), Some(heap), Some(texture)) = (host(), HostHeap::new(false, 8), neutral().cloned()) else {
++            return; // no host GPU
++        };
++        use SlotVerdict::{Indexed, Table};
++        let raw = windows::core::Interface::as_raw(&texture) as usize;
++        let raws: std::collections::HashSet<usize> = [raw].into();
++        for index in [2, 3] {
++            // Made from a view (a stale key: the slot goes null when let go)
++            // and showing a texture.
++            heap.made.set(index, 1);
++            heap.keep(index, Some(texture.clone()));
++        }
++        // Slot 3 was read by a draw in frame 40; slot 2 never was.
++        heap.tabled_in(3, true, 40);
++        let mut showing = heap.slots_showing(&raws, 100, 90);
++        showing.sort_by_key(|s| s.0);
++        let verdicts: Vec<_> = showing.iter().map(|s| (s.0, s.2)).collect();
++        assert_eq!(verdicts, vec![(2, Indexed), (3, Table)]);
++        // Neither shown by a table lately (frame 40 is before the cutoff 90).
++        assert!(showing.iter().all(|s| !s.3));
++        // A table of frame 95 shows slot 3 lately.
++        heap.tabled_in(3, true, 95);
++        assert!(heap.slots_showing(&raws, 100, 90).iter().any(|s| s.0 == 3 && s.3));
++        // Let go: both null again; the one only shaders pick is parked.
++        assert!(heap.texture_slot_evicted(2) && heap.texture_slot_evicted(3));
++        assert_eq!(heap.made.get(2), Some(0));
++        heap.texture_slot_returns(2, 100, crate::host::now_ms() + 60_000);
++        let due = |heap: &HostHeap| heap.texture_slots_due_known(u64::MAX, 100).0.into_iter().map(|d| d.0).collect::<Vec<_>>();
++        assert!(due(&heap).is_empty(), "parked: not due");
++        // Another, whose wait is over: due like any.
++        heap.texture_slot_returns(3, 100, 0);
++        assert_eq!(due(&heap), vec![3]);
++        // Not made twice.
++        assert!(!heap.texture_slot_evicted(2));
++    }
++
+     /// What the pass tells of several slots under one take of the lock ends
+     /// as told slot by slot.
+     #[test]
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 3f9d793c..83d6abfe 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -3778,7 +3778,24 @@ impl State {
+                         _ => None,
+                     };
+                     let reserve = first_upload_charge(placed_len, object);
+-                    first_upload = rest(6, || crate::resource::room_for_first_upload(latest, reserve))
++                    // Whether the texture ever had a host copy, and whether a
++                    // draw's table of the last frames holds the slot: a first
++                    // upload refused for room asks slot eviction to make
++                    // room only if it is one of the two.
++                    let never_had = match &held {
++                        Some(View::Placed(false, resource, desc)) => {
++                            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
++                            crate::resource::placed_known(address, resource)
++                                .and_then(crate::resource::copy_state)
++                                .is_none_or(|(state, ..)| state == 0)
++                        }
++                        Some(View::Shader(object, _)) => {
++                            crate::resource::copy_state(*object as This).is_none_or(|(state, ..)| state == 0)
++                        }
++                        _ => true,
++                    };
++                    let bound = host.texture_slot_bound(index, frame);
++                    first_upload = rest(6, || crate::resource::room_for_first_upload(latest, reserve, never_had, bound))
+                         // Both checks use the bytes this upload actually
+                         // takes. The window bounds the total per 5 s.
+                         && first_upload_reserve(reserve, latest, reserve);
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index 49c2d95f..4b9c8dfd 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -2061,8 +2061,12 @@ fn first_upload_allowance_mb() -> u64 {
+ /// the card holds ([`first_upload_over_cap`]). Render-target and buffer-copy
+ /// reserves still have to fit in the remaining budget, so a burst that would
+ /// exhaust the card as a whole shuts it off.
++///
++/// `never_had`: the slot never had a host copy (it draws black), and `bound`:
++/// a draw's table of the last frames holds it; one refused that is either
++/// that and bound or small asks slot eviction for room ([`slot_evict`]).
+ #[cfg(windows)]
+-pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> bool {
++pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64, never_had: bool, bound: bool) -> bool {
+     let mb = first_upload_allowance_mb();
+     let filled = KINDS[1].load(std::sync::atomic::Ordering::Relaxed) + crate::tiles::given_total();
+     // One look at the free part of the texture heaps: a placed texture takes
+@@ -2077,6 +2081,8 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> b
+         filled,
+         free_blocks,
+     );
++    let credit = first_upload_credit();
++    let small = reserve <= small_upload_bytes();
+     let why = if why == FirstUpload::Allow
+         && memory.is_some_and(|[budget, used, ..]| {
+             // The line and the budget are the card's now (the system's
+@@ -2090,33 +2096,83 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> b
+             );
+             // What the card holds: the heaps' free blocks are resident too.
+             let held = used.saturating_add(crate::shadow::card_room_kept()).saturating_add(targets_room_kept());
+-            first_upload_over_cap(
+-                held,
+-                reserve,
+-                free_blocks,
+-                cap,
+-                reserve <= small_upload_bytes(),
+-                small_upload_extra_bytes(reserve),
+-            )
++            first_upload_over_cap_with(held, reserve, free_blocks, cap, small, small_upload_extra_bytes(reserve), credit)
+         }) {
+         FirstUpload::CardCap
+     } else if why == FirstUpload::Allow
+         && memory.is_some_and(|[budget, used, ..]| {
+-            // The hard limit: no first upload, small or fitting the free
+-            // blocks or not, once what the card holds has come to the
+-            // budget less the room frame generation keeps for itself.
++            // The hard limit: no big first upload, fitting the free blocks
++            // or not, once what the card holds has come to the budget less
++            // the room frame generation keeps for itself; a small one (a
++            // face) goes on to the smaller floor of
++            // `VICTORY_FRAMEGEN_FLOOR_MB`.
+             let held = used.saturating_add(crate::shadow::card_room_kept()).saturating_add(targets_room_kept());
+-            first_upload_over_hard_limit(held, budget, crate::streamline::framegen_asked(), framegen_reserve_mb() << 20)
++            first_upload_over_hard_limit_with(
++                held,
++                free_blocks,
++                budget,
++                crate::streamline::framegen_asked(),
++                framegen_reserve_mb() << 20,
++                framegen_floor_mb().map(|mb| mb << 20),
++                reserve,
++                small,
++                credit,
++            )
+         })
+     {
+         FirstUpload::FrameGenReserve
+     } else {
+         why
+     };
++    // A first upload held for room: slot eviction makes room for it
++    // (`slot_evict`), so that it passes the next time it is asked for. Only
++    // for a slot that never had a host copy and that a draw's table holds
++    // (`bound`) or that is small (a face): it is known to be wanted, or
++    // costs little. The rest of the queue is prefetch, and letting go of
++    // what is on the card for it would only turn textures over.
++    if matches!(
++        why,
++        FirstUpload::CardCap | FirstUpload::FrameGenReserve | FirstUpload::FilledCeiling | FirstUpload::WholeCard
++    ) && never_had
++        && (bound || small)
++    {
++        note_first_upload_wanted(reserve);
++    }
+     FIRST_UPLOAD_REASONS[why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+     why == FirstUpload::Allow
+ }
+ 
++/// `VICTORY_FIRST_UPLOAD_CREDIT` (on; 0: off, as before): the free part of
++/// the texture blocks counts as room for a first upload that fits it.
++///
++/// Slot eviction frees a copy's piece of a block, which stays the card's
++/// memory (a block goes back to the card only when all of it is free), so the
++/// card's use did not fall by what was let go and the hard limit held every
++/// first upload back whatever eviction did. A first upload that fits the
++/// free pieces takes no more memory from the system: DLSS, which takes its
++/// buffers from that, is not asked for room (the pool makes no block that
++/// does not fit, `crate::pool::gate`). Such an upload is weighed by what the
++/// card holds less the free pieces, with itself; one that does not fit them
++/// by the use the card would come to, as before.
++#[cfg(windows)]
++fn first_upload_credit() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_FIRST_UPLOAD_CREDIT").is_none_or(|v| v != "0"))
++}
++
++/// `VICTORY_FRAMEGEN_FLOOR_MB` (default 1024, 0..=4096; 0: no floor, the
++/// hard limit holds every first upload as before): with frame generation
++/// asked for and slot eviction unable to make room, a small first upload (a
++/// face, `VICTORY_SMALL_UPLOAD_KB`) goes on until the card holds the budget
++/// less this many MB, which is more than the budget less the reserve
++/// (`VICTORY_FRAMEGEN_RESERVE_MB`, 1536). DLSS logged no "out of VRAM" with
++/// that reserve; the floor leaves it two thirds of it.
++#[cfg(windows)]
++fn framegen_floor_mb() -> Option<u64> {
++    static MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
++    *MB.get_or_init(|| Some(env_mb("VICTORY_FRAMEGEN_FLOOR_MB", 1024, 4096)).filter(|&mb| mb > 0))
++}
++
+ /// `VICTORY_FIRST_UPLOAD_SLACK_MB` (default 256, 0..=2048): how far over the
+ /// room line the card's use may go through first uploads of slots that have
+ /// no host texture.
+@@ -2180,9 +2236,53 @@ fn first_upload_cap(line: u64, budget: u64, framegen: bool, slack: u64, reserve:
+ /// and logs "out of VRAM" when it is gone (run 2026-11-29 22:42: 1-byte
+ /// "small" uploads took the card from the line to 10.84 GB of a 10.7 GB
+ /// budget).
+-#[cfg(any(windows, test))]
++#[cfg(test)]
+ fn first_upload_over_hard_limit(held: u64, budget: u64, framegen: bool, reserve: u64) -> bool {
+-    framegen && held >= budget.saturating_sub(reserve)
++    first_upload_over_hard_limit_with(held, 0, budget, framegen, reserve, None, 0, false, false)
++}
++
++/// [`first_upload_over_hard_limit`] for a first upload of `bytes` (`small`:
++/// a face), with the free part of the texture blocks (`free_blocks`) and
++/// the smaller reserve of the floor (`floor`: a small upload may go on to
++/// the budget less it) as the switches say.
++///
++/// Without `credit` it is the hard limit as it was: refused once `held`
++/// has come to the budget less `reserve` (less the floor's, for a small
++/// upload). With it, an upload that fits the free blocks takes no more memory
++/// from the system and is weighed by what the card holds less them, with the
++/// upload itself (the room to stay under is the textures'); one that does
++/// not fit by the use the card would come to with it, less the free blocks
++/// it takes.
++#[cfg(any(windows, test))]
++#[allow(clippy::too_many_arguments)]
++fn first_upload_over_hard_limit_with(
++    held: u64,
++    free_blocks: u64,
++    budget: u64,
++    framegen: bool,
++    reserve: u64,
++    floor: Option<u64>,
++    bytes: u64,
++    small: bool,
++    credit: bool,
++) -> bool {
++    if !framegen {
++        return false;
++    }
++    let reserve = match floor {
++        Some(floor) if small => floor.min(reserve),
++        _ => reserve,
++    };
++    let limit = budget.saturating_sub(reserve);
++    if !credit {
++        return held >= limit;
++    }
++    let measure = if bytes <= free_blocks {
++        held.saturating_sub(free_blocks).saturating_add(bytes)
++    } else {
++        held.saturating_add(bytes - free_blocks)
++    };
++    measure > limit
+ }
+ 
+ /// Whether a first upload of `bytes` would take what the card holds
+@@ -2192,12 +2292,24 @@ fn first_upload_over_hard_limit(held: u64, budget: u64, framegen: bool, reserve:
+ /// card growing 250 MB a minute. Only a small upload that fits them is let
+ /// through whatever the card holds: faces and particle atlases cost little,
+ /// and the free blocks are all there is of them.
+-#[cfg(any(windows, test))]
++#[cfg(test)]
+ fn first_upload_over_cap(held: u64, bytes: u64, free_blocks: u64, cap: u64, small: bool, extra: u64) -> bool {
++    first_upload_over_cap_with(held, bytes, free_blocks, cap, small, extra, false)
++}
++
++/// [`first_upload_over_cap`], and with `credit` an upload that fits the free
++/// blocks is weighed by what the card holds less them, with itself (it takes
++/// no more memory from the system: `first_upload_credit`).
++#[cfg(any(windows, test))]
++fn first_upload_over_cap_with(held: u64, bytes: u64, free_blocks: u64, cap: u64, small: bool, extra: u64, credit: bool) -> bool {
+     if small && bytes <= free_blocks {
+         return false;
+     }
+-    held.saturating_add(bytes) > cap.saturating_add(if small { extra } else { 0 })
++    let allowed = cap.saturating_add(if small { extra } else { 0 });
++    if credit && bytes <= free_blocks {
++        return held.saturating_sub(free_blocks).saturating_add(bytes) > allowed;
++    }
++    held.saturating_add(bytes) > allowed
+ }
+ 
+ /// Why a slot that has never had a host texture was refused or admitted just
+@@ -3153,12 +3265,32 @@ fn oldest_covering(mut copies: Vec<(usize, u64, u64)>, need: u64) -> Vec<usize>
+ /// shortcut: as the sweep's, a thread that took a view of the copy and has
+ /// not yet recorded its use is protected by the idle time alone.
+ /// Called by the sweep with the table of textures let go; holds it itself.
++///
++/// Every idle copy was "blocked" in a run (13,489 of 13,489, need 256 MB, none
++/// let go): a copy any of whose title slots no draw ever read through a table
++/// (the stamp of `HostHeap::tabled` is 0: only shaders pick it, by an index)
++/// was never taken, and the title writes nearly all its slots so. Now such a
++/// slot is let go too (`VICTORY_SLOT_EVICT_INDEXED=0`: as it was): its slot
++/// shows the neutral texture, and the queue of textures picked by index makes
++/// it again after `VICTORY_SLOT_EVICT_RETURN_S`
++/// (`crate::descriptor::host::TextureQueue::park`). Nothing says such a
++/// texture is idle, so those go only after a longer idle time
++/// (`VICTORY_SLOT_EVICT_INDEXED_S`) and, by default, only to make room for
++/// first uploads the room checks refused ([`note_first_upload_wanted`]); with
++/// `VICTORY_SLOT_EVICT_INDEXED=2` also for the lines' need. The biggest of
++/// the longest idle go first ([`oldest_covering`]).
++///
++/// A pass runs at most every `VICTORY_SLOT_EVICT_EVERY_MS`, lets go of at
++/// most `VICTORY_SLOT_EVICT_MAX` textures and spends at most
++/// `VICTORY_SLOT_EVICT_US` microseconds at that: it looks at every slot of
++/// every heap, and ran at every submission.
+ #[cfg(windows)]
+ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
+     use std::sync::atomic::Ordering::Relaxed;
+     let (Some((high, low, cap)), Some([budget, used, ..])) = (slot_evict_settings(), video) else {
+         return;
+     };
++    let extra = evict_extra();
+     static RING: std::sync::Mutex<std::collections::VecDeque<(u64, u64)>> =
+         std::sync::Mutex::new(std::collections::VecDeque::new());
+     let now_ms = crate::host::now_ms();
+@@ -3178,17 +3310,48 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
+     let line_pct = (room_line(budget) * 100 / budget.max(1)).clamp(50, 97);
+     let high = high.min(line_pct);
+     let low = low.min(high.saturating_sub(5).max(40));
+-    let used = used.saturating_sub(crate::pool::texture_room());
+-    let (on, need) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, cap);
++    // What passes let go a moment ago is not free yet (a piece rests for
++    // 2.5 s and the copy is retired behind the running submissions): the
++    // card is weighed as if it were, or the passes in between would let go of
++    // as much again, and again.
++    static RECENT: std::sync::Mutex<std::collections::VecDeque<(u64, u64)>> =
++        std::sync::Mutex::new(std::collections::VecDeque::new());
++    let pending = settling(&mut RECENT.lock().unwrap_or_else(|e| e.into_inner()), now_ms);
++    let used = used.saturating_sub(crate::pool::texture_room()).saturating_sub(pending);
++    let (on, plan) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, cap);
+     EVICTING.store(on, Relaxed);
+     SLOT_STATE[0].store(u64::from(on), Relaxed);
++    // First uploads the room checks refused since the last pass
++    // (`room_for_first_upload`): make room for them first, so that they stay
++    // under the limit they are held to (`VICTORY_FIRST_UPLOAD_EVICT=0`: not).
++    let wanted = if extra.for_uploads { UPLOAD_WANTED.load(Relaxed) } else { 0 };
++    let held = used.saturating_add(crate::shadow::card_room_kept()).saturating_add(targets_room_kept());
++    let limit = first_upload_cap(
++        room_line(budget),
++        budget,
++        crate::streamline::framegen_asked(),
++        first_upload_slack_mb() << 20,
++        framegen_reserve_mb() << 20,
++    );
++    let (need, need_wanted) = evict_need(plan, wanted, held, limit, cap);
+     if need == 0 {
++        // What was refused fits without it.
++        UPLOAD_WANTED.store(0, Relaxed);
+         return;
+     }
+     // Not yet a frame `idle_ms` back: nothing is known idle by its slots.
+     let Some(cutoff) = cutoff else {
+         return;
+     };
++    // At most a pass every `VICTORY_SLOT_EVICT_EVERY_MS`: a pass looks at
++    // every texture and every slot of every heap (some 600,000), and with
++    // nothing to let go it did so at every submission.
++    static NEXT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++    if now_ms < NEXT_MS.load(Relaxed) {
++        return;
++    }
++    UPLOAD_WANTED.store(0, Relaxed);
++    let began = std::time::Instant::now();
+     // Held to the end: a texture leaves the table before it is freed, under
+     // this lock (`Drop for Resource`).
+     let all = textures();
+@@ -3216,57 +3379,97 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
+             raws.insert(windows::core::Interface::as_raw(&host.texture) as usize, at);
+         }
+     }
+-    if copies.is_empty() {
+-        return;
+-    }
+-    let (slots, kept, blocked) = crate::descriptor::evictable_slots(&raws, frame, cutoff);
+-    SLOT_STATE[3].store(raws.len() as u64, Relaxed);
+-    SLOT_STATE[2].store(blocked, Relaxed);
+-    SLOT_STATE[1].store(kept, Relaxed);
+     let idle_copies = copies.len();
+-    copies.retain(|&(at, ..)| slots.contains_key(&at));
+-    let (mut n, mut bytes) = (0u64, 0u64);
+-    for at in oldest_covering(copies, need) {
+-        // SAFETY: as above (the table is held).
+-        let r = unsafe { &*(at as *const Resource) };
+-        let reset = crate::descriptor::evict_slots(at, &slots[&at]);
+-        SLOT_EVICT[2].fetch_add(reset, Relaxed);
+-        let gone = {
+-            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+-            let idle = made.as_ref().is_some_and(|(host, _)| {
+-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, frames) && std::sync::Arc::strong_count(host) == 1
+-            });
+-            if idle {
+-                // As the sweep lets a copy go (`let_go_idle`).
+-                crate::texture::unstage(at as This);
+-                r.host.wanted.store(u32::MAX, Relaxed);
+-                r.host.used.store(0, Relaxed);
+-                r.host.slot_evicted.store(crate::host::moment().max(1), Relaxed);
+-                made.take()
+-            } else {
+-                None
+-            }
+-        };
+-        match gone {
+-            Some((host, _)) => {
+-                r.host.gone.store(true, Relaxed);
+-                KINDS[2].fetch_add(1, Relaxed);
+-                KINDS[3].fetch_add(host.bytes, Relaxed);
+-                SLOT_EVICT[0].fetch_add(1, Relaxed);
+-                SLOT_EVICT[1].fetch_add(host.bytes, Relaxed);
+-                n += 1;
+-                bytes += host.bytes;
+-                crate::host::retire(host);
++    let (mut n, mut bytes, mut returned) = (0u64, 0u64, 0u64);
++    let found = if copies.is_empty() { crate::descriptor::Evictable::default() } else { crate::descriptor::evictable_slots(&raws, frame, cutoff) };
++    if !copies.is_empty() {
++        SLOT_STATE[3].store(raws.len() as u64, Relaxed);
++        SLOT_STATE[2].store(found.blocked, Relaxed);
++        SLOT_STATE[1].store(found.kept, Relaxed);
++        // Copies shown by title slots a draw's table read go for the lines'
++        // need and for first uploads; those only shaders pick by index (no
++        // draw ever read them, and the queue makes them again) only for
++        // first uploads, after the tables' own, and when idle for the longer
++        // time of [`EvictExtra::indexed_idle_ms`]: such a texture has no use
++        // stamp to say it is idle, nothing asks for its host copy once it
++        // is uploaded.
++        let (tabled, mut indexed): (Vec<_>, Vec<_>) = copies
++            .into_iter()
++            .filter(|&(at, ..)| found.slots.contains_key(&at))
++            .partition(|&(at, ..)| !found.slots[&at].iter().any(|s| s.2));
++        indexed.retain(|&(at, ..)| {
++            // SAFETY: as above (the table is held).
++            let r = unsafe { &*(at as *const Resource) };
++            crate::host::long_ago(r.host.used.load(Relaxed), idle_needed_ms(idle_ms, true, extra.indexed_idle_ms), frames)
++        });
++        let until = now_ms.saturating_add(extra.return_ms);
++        let first = oldest_covering(tabled, need);
++        let freed: u64 = first.iter().map(|&at| {
++            // SAFETY: as above (the table is held).
++            let r = unsafe { &*(at as *const Resource) };
++            r.host.made.try_lock().ok().and_then(|m| m.as_ref().map(|(h, _)| h.bytes)).unwrap_or(0)
++        }).sum();
++        // (With `VICTORY_SLOT_EVICT_INDEXED=2` they also go for the lines' need.)
++        let asked = if crate::descriptor::host::evict_indexed_mode() >= 2 { need } else { need_wanted };
++        let second = oldest_covering(indexed, asked.saturating_sub(freed));
++        // (The time counts from here: finding them took what it took.)
++        let letting_go = std::time::Instant::now();
++        for (looked, at) in first.into_iter().chain(second).enumerate() {
++            // Bounded: so many textures, so long, a pass; the rest at the
++            // next.
++            if looked >= extra.most || letting_go.elapsed().as_micros() as u64 > extra.budget_us {
++                break;
+             }
+-            None => {
+-                // Used meanwhile: its slots are made again before the next
+-                // submission.
+-                SLOT_EVICT[6].fetch_add(1, Relaxed);
+-                crate::descriptor::texture_made(at);
++            // SAFETY: as above (the table is held).
++            let r = unsafe { &*(at as *const Resource) };
++            let slots = &found.slots[&at];
++            let indexed = slots.iter().any(|s| s.2);
++            let idle_for = idle_needed_ms(idle_ms, indexed, extra.indexed_idle_ms);
++            let (reset, back) = crate::descriptor::evict_slots(at, slots, frame, until);
++            SLOT_EVICT[2].fetch_add(reset, Relaxed);
++            let gone = {
++                let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
++                let idle = made.as_ref().is_some_and(|(host, _)| {
++                    crate::host::long_ago(r.host.used.load(Relaxed), idle_for, frames) && std::sync::Arc::strong_count(host) == 1
++                });
++                if idle {
++                    // As the sweep lets a copy go (`let_go_idle`).
++                    crate::texture::unstage(at as This);
++                    r.host.wanted.store(u32::MAX, Relaxed);
++                    r.host.used.store(0, Relaxed);
++                    r.host.slot_evicted.store(crate::host::moment().max(1), Relaxed);
++                    made.take()
++                } else {
++                    None
++                }
++            };
++            match gone {
++                Some((host, _)) => {
++                    r.host.gone.store(true, Relaxed);
++                    KINDS[2].fetch_add(1, Relaxed);
++                    KINDS[3].fetch_add(host.bytes, Relaxed);
++                    SLOT_EVICT[0].fetch_add(1, Relaxed);
++                    SLOT_EVICT[1].fetch_add(host.bytes, Relaxed);
++                    SLOT_EVICT[7].fetch_add(back, Relaxed);
++                    n += 1;
++                    bytes += host.bytes;
++                    returned += back;
++                    crate::host::retire(host);
++                }
++                None => {
++                    // Used meanwhile: its slots are made again before the
++                    // next submission.
++                    SLOT_EVICT[6].fetch_add(1, Relaxed);
++                    crate::descriptor::texture_made(at);
++                }
+             }
+         }
+     }
+     drop(all);
++    if bytes > 0 {
++        RECENT.lock().unwrap_or_else(|e| e.into_inner()).push_back((now_ms, bytes));
++    }
++    NEXT_MS.store(evict_next(now_ms, extra.every_ms, n > 0), Relaxed);
+     if n > 0 {
+         crate::host::trail(|| format!("sweep: {n} host copies let go with their slots under pressure ({} KiB)", bytes >> 10));
+     }
+@@ -3278,20 +3481,139 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
+     if now_ms >= said + 5_000 && SAID_AT.compare_exchange(said, now_ms, Relaxed, Relaxed).is_ok() {
+         tracing::info!(
+             need_mb = need >> 20,
++            wanted_mb = wanted >> 20,
+             in_use_mb = used >> 20,
+             budget_mb = budget >> 20,
+             idle_copies,
+-            evictable = slots.len(),
+-            blocked,
+-            kept,
++            evictable = found.slots.len(),
++            indexed = found.indexed,
++            blocked = found.blocked,
++            blocked_dynamic = found.why[0],
++            blocked_sampler = found.why[1],
++            blocked_untold = found.why[2],
++            blocked_unread = found.why[3],
++            kept = found.kept,
+             let_go = n,
+             let_go_mb = bytes >> 20,
++            returned_to_queue = returned,
++            took_us = began.elapsed().as_micros() as u64,
+             idle_ms,
+             "slot eviction: the card is over its eviction line"
+         );
+     }
+ }
+ 
++/// Settings of [`slot_evict`] beyond its two lines.
++#[cfg(windows)]
++struct EvictExtra {
++    /// `VICTORY_SLOT_EVICT_INDEXED_S` (20, 1 to 3600): how long a texture
++    /// only shaders pick by index is idle before it may go. (A texture
++    /// drawn through a table is idle by the stamp of its use alone.)
++    indexed_idle_ms: u64,
++    /// `VICTORY_SLOT_EVICT_RETURN_S` (30, 0 to 3600): how long such a
++    /// texture's slots are parked before the queue of textures picked by
++    /// index makes them again.
++    return_ms: u64,
++    /// `VICTORY_SLOT_EVICT_EVERY_MS` (500, 0 to 10000): the time between two
++    /// passes that look at every texture and slot (some 12 ms for a heap of
++    /// 1.5 million; 4 times as long, to two seconds, after a pass that let
++    /// nothing go); 0: at every submission.
++    every_ms: u64,
++    /// `VICTORY_SLOT_EVICT_MAX` (1024, 1 to 65536): the textures one pass
++    /// lets go at most.
++    most: usize,
++    /// `VICTORY_SLOT_EVICT_US` (4000, 200 to 100000): the microseconds a
++    /// pass spends letting textures go, after it has found them.
++    budget_us: u64,
++    /// `VICTORY_FIRST_UPLOAD_EVICT` (on; 0: off): first uploads the room
++    /// checks refuse ask the pass to make room for them.
++    for_uploads: bool,
++}
++
++#[cfg(windows)]
++fn evict_extra() -> &'static EvictExtra {
++    static S: std::sync::OnceLock<EvictExtra> = std::sync::OnceLock::new();
++    S.get_or_init(|| {
++        let num = |name: &str, default: u64, lo: u64, hi: u64| {
++            std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default).clamp(lo, hi)
++        };
++        EvictExtra {
++            indexed_idle_ms: num("VICTORY_SLOT_EVICT_INDEXED_S", 20, 1, 3600) * 1000,
++            return_ms: num("VICTORY_SLOT_EVICT_RETURN_S", 30, 0, 3600) * 1000,
++            every_ms: num("VICTORY_SLOT_EVICT_EVERY_MS", 500, 0, 10_000),
++            most: num("VICTORY_SLOT_EVICT_MAX", 1024, 1, 65_536) as usize,
++            budget_us: num("VICTORY_SLOT_EVICT_US", 4000, 200, 100_000),
++            for_uploads: std::env::var_os("VICTORY_FIRST_UPLOAD_EVICT").is_none_or(|v| v != "0"),
++        }
++    })
++}
++
++/// Bytes of first uploads [`room_for_first_upload`] refused since the last
++/// pass of [`slot_evict`], which makes room for them.
++#[cfg(windows)]
++static UPLOAD_WANTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++/// A first upload of `bytes` was refused for room: [`slot_evict`] is to free
++/// that much (at most a pass's cap at once).
++#[cfg(windows)]
++fn note_first_upload_wanted(bytes: u64) {
++    if evict_extra().for_uploads && slot_evict_settings().is_some() {
++        let _ = UPLOAD_WANTED.fetch_update(
++            std::sync::atomic::Ordering::Relaxed,
++            std::sync::atomic::Ordering::Relaxed,
++            |now| Some(now.saturating_add(bytes).min(4 << 30)),
++        );
++    }
++}
++
++/// How many bytes a [`slot_evict`] pass lets go, and of them how many for
++/// the first uploads refused: `plan` is what its lines say ([`slot_plan`]);
++/// beside it the first uploads refused (`wanted` bytes) are made room for:
++/// the bytes by which the card's `held` and them pass `limit`, the most a
++/// first upload may bring the card to. At most `cap` in all (what the
++/// lines say stands).
++///
++/// Of the bytes for the lines, only copies a draw's table shows can go
++/// (it makes them again by itself); the bytes for first uploads may also
++/// take those only shaders pick by index (the queue makes them again), the
++/// copies of tables first.
++#[cfg_attr(not(windows), allow(dead_code))]
++fn evict_need(plan: u64, wanted: u64, held: u64, limit: u64, cap: u64) -> (u64, u64) {
++    let for_uploads = if wanted == 0 { 0 } else { held.saturating_add(wanted).saturating_sub(limit) };
++    let need = plan.max(for_uploads).min(cap.max(plan));
++    (need, for_uploads.min(need))
++}
++
++/// How long the bytes a pass let go are counted as not yet free: a piece of a
++/// block rests 2.5 s before it can be used again (`crate::pool`), and the
++/// copy is retired behind the submissions running.
++#[cfg_attr(not(windows), allow(dead_code))]
++const SETTLE_MS: u64 = 4_000;
++
++/// The bytes passes let go (`recent`: time, bytes) less than [`SETTLE_MS`]
++/// before `now_ms`, which the card does not count as free yet; older ones
++/// are dropped.
++#[cfg_attr(not(windows), allow(dead_code))]
++fn settling(recent: &mut std::collections::VecDeque<(u64, u64)>, now_ms: u64) -> u64 {
++    while recent.front().is_some_and(|&(at, _)| now_ms.saturating_sub(at) >= SETTLE_MS) {
++        recent.pop_front();
++    }
++    recent.iter().map(|&(_, bytes)| bytes).sum()
++}
++
++/// How long a host copy is idle before it may go: `idle_ms`, and for a
++/// texture only shaders pick by index (`indexed`) at least `indexed_ms`.
++#[cfg_attr(not(windows), allow(dead_code))]
++fn idle_needed_ms(idle_ms: u64, indexed: bool, indexed_ms: u64) -> u64 {
++    if indexed { idle_ms.max(indexed_ms) } else { idle_ms }
++}
++
++/// When the next pass of [`slot_evict`] may run, after one at `now_ms` that
++/// let something go (`freed`) or nothing.
++#[cfg_attr(not(windows), allow(dead_code))]
++fn evict_next(now_ms: u64, every_ms: u64, freed: bool) -> u64 {
++    now_ms.saturating_add(if freed { every_ms } else { every_ms.saturating_mul(4).clamp(every_ms, 2_000.max(every_ms)) })
++}
+ /// Since the start: looks of [`let_go_idle`], their microseconds, and the
+ /// longest one's.
+ #[cfg(windows)]
+@@ -4585,6 +4907,125 @@ mod tests {
+         assert_eq!(oldest_covering(copies, 52), vec![0x100, 0x300, 0x400]);
+     }
+ 
++    /// First uploads the room checks refused ask slot eviction for room: it
++    /// takes what they need to pass the limit they are held to, and no more
++    /// than a pass's cap; with none refused the lines alone say.
++    #[test]
++    fn eviction_makes_room_for_the_first_uploads_refused() {
++        let mb = |n: u64| n << 20;
++        // The log's card: 9,436 MB held against a limit of 9,237; 4 MB of
++        // faces and 300 MB of other first uploads refused since the last pass.
++        assert_eq!(evict_need(0, mb(304), mb(9436), mb(9237), mb(256)), (mb(256), mb(256)), "capped by a pass");
++        assert_eq!(evict_need(0, mb(4), mb(9436), mb(9237), mb(256)), (mb(203), mb(203)), "what puts them under the limit");
++        // Under the limit with room for them: nothing.
++        assert_eq!(evict_need(0, mb(4), mb(9000), mb(9237), mb(256)), (0, 0));
++        // Nothing refused: the lines' plan stands, however much is over the
++        // limit, and none of it is for first uploads.
++        assert_eq!(evict_need(0, 0, mb(9436), mb(9237), mb(256)), (0, 0));
++        assert_eq!(evict_need(mb(100), 0, mb(9436), mb(9237), mb(256)), (mb(100), 0));
++        // The bigger of the two; the part for first uploads is what they need.
++        assert_eq!(evict_need(mb(256), mb(4), mb(9436), mb(9237), mb(256)), (mb(256), mb(203)));
++        assert_eq!(evict_need(mb(50), mb(4), mb(9436), mb(9237), mb(256)), (mb(203), mb(203)));
++    }
++
++    /// What a pass let go is counted as not free for a few seconds, so the
++    /// passes in between do not let go of the same again.
++    #[test]
++    fn what_was_let_go_a_moment_ago_counts_as_free_before_it_is() {
++        let mut recent = std::collections::VecDeque::new();
++        assert_eq!(settling(&mut recent, 1_000), 0);
++        recent.push_back((1_000, 256 << 20));
++        recent.push_back((1_250, 100 << 20));
++        assert_eq!(settling(&mut recent, 1_500), 356 << 20);
++        assert_eq!(settling(&mut recent, 4_999), 356 << 20, "not settled before four seconds");
++        assert_eq!(settling(&mut recent, 5_000), 100 << 20, "the first is settled");
++        assert_eq!(settling(&mut recent, 5_250), 0);
++        assert!(recent.is_empty());
++        // The card weighed that way needs nothing more of a card that was
++        // over its need by what was let go.
++        let mb = |n: u64| n << 20;
++        let (plan, _) = evict_need(slot_plan(true, mb(10_000), mb(8_300) - mb(256), 85, 75, mb(1_024)).1, 0, 0, 0, mb(1_024));
++        assert_eq!(plan, mb(800 - 256), "8,300 less the 256 let go: 800 over 7,500 becomes 544");
++    }
++
++    /// A texture only shaders pick by index has no use stamp to say it is
++    /// idle, so it needs the longer time; the passes are spaced, more so
++    /// after one that let nothing go.
++    #[test]
++    fn eviction_waits_longer_for_indexed_textures_and_spaces_its_passes() {
++        assert_eq!(idle_needed_ms(1_500, false, 20_000), 1_500);
++        assert_eq!(idle_needed_ms(1_500, true, 20_000), 20_000);
++        assert_eq!(idle_needed_ms(60_000, true, 20_000), 60_000);
++        assert_eq!(evict_next(10_000, 250, true), 10_250);
++        assert_eq!(evict_next(10_000, 250, false), 11_000);
++        assert_eq!(evict_next(10_000, 1_000, false), 12_000, "at most two seconds, but not under the interval");
++        assert_eq!(evict_next(10_000, 5_000, false), 15_000);
++        assert_eq!(evict_next(10_000, 0, false), 10_000, "0: at every submission");
++    }
++
++    /// The run of 2026-11-30 01:13 (budget 10,773 MB, the card holding
++    /// 10,261 MB of which 825 MB free in the texture blocks, frame generation
++    /// on, reserve 1,536): the hard limit held every first upload, 22,529 in
++    /// five seconds. Now: a face goes on to the floor, a big upload waits for
++    /// eviction to make room and then passes, and the old limit comes back
++    /// with its switches.
++    #[test]
++    fn the_hard_limit_lets_faces_in_to_a_floor_and_big_uploads_in_once_room_is_made() {
++        let mb = |n: u64| n << 20;
++        let (budget, reserve, floor) = (mb(10_773), mb(1_536), Some(mb(1_024)));
++        let over = |held, free, bytes, credit, floor| {
++            first_upload_over_hard_limit_with(held, free, budget, true, reserve, floor, bytes, bytes <= 512 << 10, credit)
++        };
++        let (held, free) = (mb(10_261), mb(825));
++        // As it was: nothing passes, a face no more than a texture.
++        assert!(over(held, free, 200 << 10, false, None));
++        assert!(over(held, free, mb(2), false, None));
++        assert!(first_upload_over_hard_limit(held, budget, true, reserve));
++        // The free blocks count as room, but the card is still over the limit
++        // (9,436 against 9,237): a big upload waits, a face goes to the floor.
++        assert!(over(held, free, mb(2), true, None));
++        assert!(over(held, free, 200 << 10, true, None));
++        assert!(!over(held, free, 200 << 10, true, floor), "a face is under the budget less 1,024 MB");
++        assert!(over(held, free, mb(2), true, floor), "the floor is for faces");
++        // Eviction let 1,000 MB of copies go: their pieces are free blocks.
++        // Held is what it was (the blocks stay the card's), the occupied part
++        // fell to 8,436, and a big upload that fits goes in.
++        let free = free + mb(1_000);
++        assert!(!over(held, free, mb(2), true, None));
++        assert!(!over(held, free, mb(300), true, None));
++        // One that does not fit the free pieces grows the card: by the use it
++        // would come to, as before.
++        assert!(over(held, free, mb(2_000), true, None));
++        assert!(over(held, mb(1), mb(2), true, None));
++        // The floor does not let a face over it.
++        let full = mb(10_773 - 1_024);
++        assert!(over(full, 0, 200 << 10, true, floor));
++        assert!(!over(full - (300 << 10), 0, 200 << 10, true, floor), "just under the floor with the face");
++        // Without frame generation there is no such limit.
++        assert!(!first_upload_over_hard_limit_with(held, free, budget, false, reserve, floor, mb(2), false, true));
++    }
++
++    /// The cap on the card's use counts the free pieces of the blocks as room
++    /// for an upload that fits them, when asked to (and as it did when not).
++    #[test]
++    fn the_cap_counts_free_pieces_as_room_for_what_fits_them() {
++        let mb = |n: u64| n << 20;
++        // A card over its cap (9,237 MB) by what the free blocks hold.
++        let (held, cap) = (mb(10_261), mb(9_237));
++        assert!(first_upload_over_cap_with(held, mb(2), mb(825), cap, false, 0, false));
++        assert!(first_upload_over_cap_with(held, mb(2), mb(825), cap, false, 0, true), "still over: 9,436 held");
++        assert!(!first_upload_over_cap_with(held, mb(2), mb(1_825), cap, false, 0, true), "8,436 held, 2 MB more");
++        assert!(first_upload_over_cap_with(held, mb(2), mb(1_825), cap, false, 0, false), "as it was");
++        // Not fitting them: by the use it comes to.
++        assert!(first_upload_over_cap_with(held, mb(2_000), mb(1_825), cap, false, 0, true));
++        // A small one that fits the free pieces always passed this check.
++        assert!(!first_upload_over_cap_with(held, 200 << 10, mb(825), cap, true, mb(64), false));
++        assert_eq!(
++            first_upload_over_cap_with(held, mb(2), mb(825), cap, false, 0, false),
++            first_upload_over_cap(held, mb(2), mb(825), cap, false, 0)
++        );
++    }
++
+     /// A slot's table stamp is the frame plus one in 31 bits: "seen since
+     /// the cutoff" holds for a frame after it, also across the wrap, and
+     /// never for a slot never seen.

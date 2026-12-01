@@ -1,0 +1,333 @@
+From 4e9c3c3c43a334dcb3d53cd4a4f861b655de738b Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 19:23:22 +0000
+Subject: [PATCH 113/156] Leila: max/min/med3 and the legacy product in exact
+ native forms on NVIDIA (VICTORY_HOST_FLOAT=0: the spelled-out forms)
+
+On hosts other than AMD RDNA the translator spells out v_max/v_min/v_med3
+(-0 ordered below +0) and v_mul_legacy/v_mac_legacy/v_mad_legacy (0 times
+anything is 0) in four to seven host operations each. On an NVIDIA adapter
+(PCI vendor 0x10DE, set_host_nvidia) they are now written as the host's
+FMax/FMin, a minimum of a maximum, and a product with one compare of its
+factors (min(|a|,|b|) == 0, or the other factor's where one is a non-zero
+constant; a value times itself plainly). What makes it correct, checked on
+the card by host_forms_give_what_the_spelled_out_ones_give: every form
+gives the console's bits on NVIDIA, including the legacy product's +0 where
+a factor is 0 (asked of the factors, not of the product, so a product of
+two non-zero numbers that rounds or underflows to -0 stays -0 and an
+infinity or NaN times 0 is 0), -0 below +0 in max/min, a NaN operand
+skipped by max/min, and values below the normal range. Never FRACT (hosts
+that give 1.0). AMD keeps VICTORY_RDNA_FLOAT; other vendors are as before.
+
+VICTORY_HOST_FLOAT is a set of bits (1 max/min, 2 legacy, 4 med3, 16 the
+legacy zero asked of the factors; decimal or 0x hex); unset: all four, 0:
+none (the spelled-out forms). The settings are part of the shader cache key
+through host_settings, as VICTORY_RDNA_FLOAT's are; `victory replay
+--retranslate` takes NVIDIA's forms with VICTORY_HOST_RDNA=0 unless
+VICTORY_HOST_NVIDIA=0.
+
+Foxhound measured on an RTX 4070 SUPER (a night drive replayed with the
+CPU's writes as recorded): in two of four replays the title's pipelines
+took 50.7 -> 40.3 and 44.4 -> 36.5 ms (a ray-marched light gather 5.0 -> 1.2
+ms, tiled lighting 4.1 -> 0.2 ms); in the other two the old forms were fast
+too. Not measured here; the exactness test passes on this build's card (an
+RTX 5070).
+
+Ported from foxhound (readmet3xt-lab) 03ab739, adapted to this base: the
+mechanism (host_rdna bits, TEST_RDNA, minmax.rs, legacy_mul) was already
+here, so only the NVIDIA vendor flag, host_float, ZERO_SIGN and the legacy
+product's change are added; the vendor is read in indirect::vendor (amd()
+now calls it).
+---
+ apps/victory/src/replay.rs                   |  7 +-
+ crates/victory-gpu/src/host.rs               |  6 +-
+ crates/victory-gpu/src/indirect.rs           |  8 ++-
+ crates/victory-shader/src/emit/lower.rs      | 39 ++++++++--
+ crates/victory-shader/src/emit/mod.rs        | 39 +++++++++-
+ crates/victory-shader/src/emit/valu_tests.rs | 75 ++++++++++++++++++++
+ 6 files changed, 161 insertions(+), 13 deletions(-)
+
+diff --git a/apps/victory/src/replay.rs b/apps/victory/src/replay.rs
+index 4741462a..7661d485 100644
+--- a/apps/victory/src/replay.rs
++++ b/apps/victory/src/replay.rs
+@@ -465,10 +465,13 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
+         }
+     }
+     println!("{} containers not found", missing.len());
+-    // (`VICTORY_HOST_WAVE=32`: as for a host of 32-lane waves; `VICTORY_HOST_RDNA=0`: not AMD's.)
++    // (`VICTORY_HOST_WAVE=32`: as for a host of 32-lane waves; `VICTORY_HOST_RDNA=0`: not AMD's,
++    // then NVIDIA's unless `VICTORY_HOST_NVIDIA=0`.)
+     let wave = std::env::var("VICTORY_HOST_WAVE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64);
+     victory_shader::emit::set_host_max_wave(wave);
+-    victory_shader::emit::set_host_rdna(std::env::var_os("VICTORY_HOST_RDNA").is_none_or(|v| v != "0"));
++    let rdna = std::env::var_os("VICTORY_HOST_RDNA").is_none_or(|v| v != "0");
++    victory_shader::emit::set_host_rdna(rdna);
++    victory_shader::emit::set_host_nvidia(!rdna && std::env::var_os("VICTORY_HOST_NVIDIA").is_none_or(|v| v != "0"));
+     victory_shader::emit::set_view_heap_limit(view_limit);
+     victory_shader::emit::set_raw_views(raw_views);
+     let all: Vec<_> = wanted.iter().collect();
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 0d8b2a91..a2e21b40 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -1071,8 +1071,10 @@ fn create() -> anyhow::Result<Host> {
+             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host wave lanes");
+             victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
+-            let amd = crate::indirect::amd(&device);
+-            victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
++            let vendor = crate::indirect::vendor(&device);
++            victory_shader::emit::set_host_rdna(vendor == Some(0x1002) && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
++            // (NVIDIA's forms: `VICTORY_HOST_FLOAT`.)
++            victory_shader::emit::set_host_nvidia(vendor == Some(0x10DE));
+         }
+         // Every translated shader is SM 6.6: below it each pipeline is refused (E_INVALIDARG),
+         // and the title falls over within seconds (Windows 10's own D3D12, 2026-11-27).
+diff --git a/crates/victory-gpu/src/indirect.rs b/crates/victory-gpu/src/indirect.rs
+index faa32dc4..4d7a1322 100644
+--- a/crates/victory-gpu/src/indirect.rs
++++ b/crates/victory-gpu/src/indirect.rs
+@@ -284,13 +284,19 @@ fn widest(amd: bool) -> u32 {
+ 
+ /// Whether `device` is an AMD card's.
+ pub(crate) fn amd(device: &ID3D12Device) -> bool {
++    vendor(device) == Some(0x1002)
++}
++
++/// The PCI vendor of the device's adapter (0x1002 AMD, 0x10DE NVIDIA).
++pub(crate) fn vendor(device: &ID3D12Device) -> Option<u32> {
+     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
+     // SAFETY: plain queries.
+     unsafe {
+         CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+             .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
+             .and_then(|a| a.GetDesc1())
+-            .is_ok_and(|d| d.VendorId == 0x1002)
++            .ok()
++            .map(|d| d.VendorId)
+     }
+ }
+ 
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 27378f38..3b30b461 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -1756,6 +1756,14 @@ pub fn set_host_rdna(on: bool) {
+     HOST_RDNA.store(on, std::sync::atomic::Ordering::Relaxed);
+ }
+ 
++static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// Tells the translator that the host's shaders run on NVIDIA hardware
++/// ([`super::host_float`]: its forms were checked on such a card only).
++pub fn set_host_nvidia(on: bool) {
++    HOST_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);
++}
++
+ #[cfg(test)]
+ thread_local! {
+     /// A test's choice for [`host_rdna`], for its thread only.
+@@ -1768,7 +1776,13 @@ pub(super) fn host_rdna() -> u32 {
+     if let Some(bits) = TEST_RDNA.get() {
+         return bits;
+     }
+-    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
++    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) {
++        super::rdna_float()
++    } else if HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed) {
++        super::host_float()
++    } else {
++        0
++    }
+ }
+ 
+ /// Whether dword-or-wider `buffer_load_*`/`buffer_store_*` clear the two low
+@@ -5016,20 +5030,31 @@ impl<'a> Lower<'a> {
+     /// `0 × anything = 0`, as in D3D9.
+     fn legacy_mul(&mut self, a: V, b: V) -> V {
+         let c = self.cur;
+-        if host_rdna() & super::rdna::LEGACY != 0 {
+-            let m = self.s.m.bin(c, Bin::Mul, a, b);
++        let bits = host_rdna();
++        if bits & super::rdna::LEGACY != 0 {
+             let zero = self.s.m.f32(0);
+             // A product is not 0 only where one factor is 0 and the other an
+             // infinity or no number: never of a value with itself, nor of two
+             // finite ones, and only where the finite one of two is 0.
+             let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
+             let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
+-            if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
+-                return m;
++            if a == b {
++                // Never -0.
++                return self.s.m.bin(c, Bin::Mul, a, b);
++            }
++            // With the hardware's zero kept, +0 exactly where a factor is 0:
++            // asked of the factors, not of the product (a product of two
++            // numbers that are not 0 may round to -0, and stays -0).
++            let exact = bits & super::rdna::ZERO_SIGN != 0;
++            if !exact && (fa && fb || not_zero(self, a) || not_zero(self, b)) {
++                return self.s.m.bin(c, Bin::Mul, a, b);
+             }
++            let m = self.s.m.bin(c, Bin::Mul, a, b);
+             let asked = match (fa, fb) {
+-                (true, _) => a,
+-                (_, true) => b,
++                _ if exact && not_zero(self, a) => b,
++                _ if exact && not_zero(self, b) => a,
++                (true, _) if !exact => a,
++                (_, true) if !exact => b,
+                 _ => {
+                     let (a, b) = (self.unary(6, a), self.unary(6, b));
+                     self.binary(36, a, b)
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index f630843d..f3b1191a 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -122,7 +122,7 @@ use crate::{ShaderError, io, ir, resource, structure};
+ 
+ pub use bitcode::census;
+ pub use sampler::StaticSampler;
+-pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
++pub use lower::{host_settings, set_host_max_wave, set_host_nvidia, set_host_rdna};
+ pub use rect::rect_list_gs;
+ pub use shader::{
+     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_STRIDES,
+@@ -358,6 +358,39 @@ pub fn rdna_float() -> u32 {
+     })
+ }
+ 
++/// On an NVIDIA host ([`set_host_nvidia`]): which of [`rdna`]'s forms are written all the
++/// same, each kept only where it gives the console's result to the bit on the
++/// card (`valu_tests::host_forms_give_what_the_spelled_out_ones_give`); the
++/// legacy product then asks its factors whether one is 0 even where they are
++/// bounded ([`rdna::ZERO_SIGN`]), so its zeros are the hardware's. Never
++/// [`rdna::FRACT`] (hosts that give 1.0). `VICTORY_HOST_FLOAT`: a set of those
++/// bits; unset: [`HOST_FLOAT_DEFAULT`], `0` none (the spelled-out forms, as
++/// before this switch).
++///
++/// Measured by foxhound (readmet3xt-lab) on an RTX 4070 SUPER (a night drive,
++/// replayed turn by turn with the CPU's writes as recorded). In two of four
++/// replays the title's pipelines took 50.7 -> 40.3 and 44.4 -> 36.5 ms with
++/// all four bits: `CS_GatherRaymarchedLocalLightsClassified30`
++/// (`1ac5f63486c4698b`) 5.0 -> 1.2 and 3.3 -> 0.9 ms, the tiled lighting
++/// `TL_PS_NoDir` (`48e74d16cbfa45e3`) 4.1 -> 0.2 and 2.6 -> 0.2 ms; in the
++/// other two the old forms ran fast too (no pipeline off by more than its
++/// noise). Not measured on this build or on a Blackwell card: the test above
++/// checks the bits there.
++///
++/// Part of the translation: the shader cache keys on it ([`host_settings`]).
++pub fn host_float() -> u32 {
++    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++    *BITS.get_or_init(|| {
++        let value = std::env::var("VICTORY_HOST_FLOAT").ok();
++        parse_set(value.as_deref(), HOST_FLOAT_DEFAULT, HOST_FLOAT_ALL)
++    })
++}
++
++/// What [`host_float`] may hold.
++pub const HOST_FLOAT_ALL: u32 = rdna::MAX_MIN | rdna::LEGACY | rdna::MED3 | rdna::ZERO_SIGN;
++/// [`host_float`] when unset.
++pub const HOST_FLOAT_DEFAULT: u32 = HOST_FLOAT_ALL;
++
+ /// The bits of [`rdna_float`].
+ pub mod rdna {
+     /// `v_max_f32` and the like: the host's FMax and FMin, without the code
+@@ -373,6 +406,10 @@ pub mod rdna {
+     /// `v_fract_f32`: the host's Frc as it is.
+     pub const FRACT: u32 = 8;
+     pub const ALL: u32 = 15;
++    /// With [`LEGACY`], +0 where a factor is 0 (as the hardware's zero), and
++    /// the product as it rounds elsewhere: no plain product of bounded
++    /// factors (only [`super::host_float`]).
++    pub const ZERO_SIGN: u32 = 16;
+ }
+ 
+ /// Loop limits of single programs (`VICTORY_SHADER_LOOP_LIMIT_OF=<hash>:<limit>,...`, in any
+diff --git a/crates/victory-shader/src/emit/valu_tests.rs b/crates/victory-shader/src/emit/valu_tests.rs
+index 8a9768ba..2df22d5e 100644
+--- a/crates/victory-shader/src/emit/valu_tests.rs
++++ b/crates/victory-shader/src/emit/valu_tests.rs
+@@ -2171,6 +2171,81 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
+     }
+ }
+ 
++/// On a card of another kind (NVIDIA), each of [`super::host_float`]'s forms
++/// gives, to the bit, what the ones spelled out for every host give (NaNs:
++/// any NaN). A form that does not is named, with the bit to leave out.
++#[test]
++fn host_forms_give_what_the_spelled_out_ones_give() {
++    if rdna_card() {
++        eprintln!("an RDNA card; skipped");
++        return;
++    }
++    use super::rdna::{LEGACY, MAX_MIN, MED3, ZERO_SIGN};
++    const ONE: u16 = 242;
++    const MINUS_ONE: u16 = 243;
++    let (a, b, c) = (vgpr(1), vgpr(2), vgpr(3));
++    let saturated = vop3_mod(0x110, 5, vgpr(1), vgpr(1), 0, 0, 0, 0, true);
++    let two = |x: [u32; 2], y: [u32; 2]| [x, y].concat();
++    let legacy = LEGACY | ZERO_SIGN;
++    let bodies: [(&str, Vec<u32>, u32); 13] = [
++        ("max", vop3(0x110, 0, a, b, 0).to_vec(), MAX_MIN),
++        ("min", vop3(0x10F, 0, a, b, 0).to_vec(), MAX_MIN),
++        ("max3", vop3(0x154, 0, a, b, c).to_vec(), MAX_MIN),
++        ("min3", vop3(0x151, 0, a, b, c).to_vec(), MAX_MIN),
++        ("med3 0 1", vop3(0x157, 0, a, 128, ONE).to_vec(), MED3),
++        ("med3 1 0", vop3(0x157, 0, ONE, a, 128).to_vec(), MED3),
++        ("med3 1 -1", vop3(0x157, 0, ONE, MINUS_ONE, a).to_vec(), MED3),
++        ("mul_legacy", vop3(0x107, 0, a, b, 0).to_vec(), legacy),
++        ("mul_legacy by itself", vop3(0x107, 0, a, a, 0).to_vec(), legacy),
++        ("mul_legacy by a constant", vop3(0x107, 0, a, MINUS_ONE, 0).to_vec(), legacy),
++        ("mul_legacy of a saturated", two(saturated, vop3(0x107, 0, vgpr(5), b, 0)), legacy),
++        ("mad_legacy", vop3(0x140, 0, a, b, c).to_vec(), legacy),
++        ("max of a mul_legacy", two(vop3(0x107, 5, a, b, 0), vop3(0x110, 0, vgpr(5), c, 0)), legacy | MAX_MIN),
++    ];
++    // With products that round to -0 or +0 from factors that are not 0, and
++    // a value below the normal range.
++    let numbers = [
++        0.0f32, -0.0, 1.0, -1.0, 0.3, -2.5e-7, 3e38, 1e-30, -1e-30, 1e-40,
++        f32::INFINITY, f32::NEG_INFINITY, f32::NAN,
++    ];
++    let mut cases = Vec::new();
++    for (i, x) in numbers.iter().enumerate() {
++        for (j, y) in numbers.iter().enumerate() {
++            let z = numbers[(3 * i + j) % numbers.len()];
++            cases.push([x.to_bits(), y.to_bits(), z.to_bits(), 0]);
++        }
++    }
++    let mut wrong = Vec::new();
++    for (name, body, bits) in bodies {
++        let mut got: Vec<Vec<u32>> = Vec::new();
++        let mut written = Vec::new();
++        for bits in [0, bits] {
++            lower::TEST_RDNA.set(Some(bits));
++            let shader = build_valu_cs(&body);
++            lower::TEST_RDNA.set(None);
++            written.push(shader.dxil.clone());
++            let mut all = Vec::new();
++            run_cases_on(&shader, &cases, &[("hardware", false)], |_, _, _, r| all.push(r));
++            got.push(all);
++        }
++        if got[0].is_empty() {
++            eprintln!("no hardware device; skipped");
++            return;
++        }
++        // (A form may be the spelled-out one, as `mul_legacy by a constant`.)
++        for (case, (&was, &is)) in cases.iter().zip(got[0].iter().zip(&got[1])) {
++            let (x, y) = (f32::from_bits(was), f32::from_bits(is));
++            if !(was == is || x.is_nan() && y.is_nan()) {
++                wrong.push(format!(
++                    "{name} (bits {bits}) of {:?}: {x} ({was:#x}), now {y} ({is:#x})",
++                    case.map(f32::from_bits)
++                ));
++            }
++        }
++    }
++    assert!(wrong.is_empty(), "{} cases differ:\n{}", wrong.len(), wrong.join("\n"));
++}
++
+ /// MUBUF `op vdata, vaddr, s[srsrc:srsrc+3], 0 idxen`.
+ const fn mubuf_idxen(op: u8, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
+     [

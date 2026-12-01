@@ -1,0 +1,219 @@
+From 55f8fed69b44e10a84da847642238851bb0ede59 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 17:45:36 +0000
+Subject: [PATCH 047/156] Leila: Batch::add remembers what the tables held of
+ the copy added last
+
+Most refreshes of a copy come several times on end. What the batch's two tables (the ranges done ahead, the refresh index) held of the copy added last is now kept until either changes (the places that change them forget it) instead of being looked for again, and the number of refreshes that looked nothing up is said in the submit line.
+
+Tests: new unit test in host::refresh_tests (refreshes added in a row merge to one range per copy however the copies come mixed, and what a flush, a title write or a copy given to shaders changes in the tables is seen); the test's one-submission lock is now a helper the submission helper shares.
+---
+ crates/victory-gpu/src/host.rs | 108 +++++++++++++++++++++++++++++++--
+ 1 file changed, 102 insertions(+), 6 deletions(-)
+
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index e4f4e37b..0f317fb1 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -8871,6 +8871,13 @@ fn submit_split_line(frames: f64) {
+         ms[14],
+         ms[15],
+     );
++    let hits = LAST_ADDED_HITS.swap(0, Ordering::Relaxed) as f64;
++    if hits > 0.0 {
++        tracing::info!(
++            "refreshes added to a batch per frame that looked nothing up, the copy being the one added before: {:.0}",
++            hits / frames
++        );
++    }
+     let [first, again] = [0, 1].map(|i| HEAP_SYNC_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
+     if first + again > 0.0 {
+         tracing::info!(
+@@ -9015,8 +9022,27 @@ struct Batch {
+     /// [`Batch::refresh_front`]'s walk over the steps.
+     ranges: Vec<(usize, usize)>,
+     touches: Vec<Touch>,
++    /// What `ahead` and `index` held of the copy last added ([`Batch::add`]);
++    /// forgotten wherever they change.
++    last: LastAdded,
++    /// Refreshes added that found it so, counted into [`LAST_ADDED_HITS`] when
++    /// the batch is given back.
++    last_hits: u64,
++}
++
++/// What [`Batch::ahead`] and [`Batch::index`] held of the copy (by address)
++/// [`Batch::add`] saw last; `key` 0: nothing.
++#[derive(Default)]
++struct LastAdded {
++    key: usize,
++    ahead: Option<(usize, usize)>,
++    at: Option<usize>,
+ }
+ 
++/// Since the last frame line: refreshes added to a batch whose copy was the
++/// one added before, which looked nothing up.
++static LAST_ADDED_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
+ thread_local! {
+     /// The last submission's [`Batch`] on this thread, emptied, with the
+     /// room its tables and lists grew to: some 28 submissions a frame
+@@ -9255,12 +9281,15 @@ impl Batch {
+     fn give_back(mut self) {
+         self.refreshes.clear();
+         self.index.clear();
++        self.last = LastAdded::default();
+         self.textures.clear();
+         self.due.clear();
+         self.placed.clear();
+         self.fills.clear();
+         self.ahead.clear();
+         self.front = false;
++        LAST_ADDED_HITS.fetch_add(std::mem::take(&mut self.last_hits), Ordering::Relaxed);
++        self.last = LastAdded::default();
+         self.spans.clear();
+         self.spans_at.clear();
+         self.ranges.clear();
+@@ -9315,15 +9344,24 @@ impl Batch {
+     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+         let end = address + len;
+         let key = std::sync::Arc::as_ptr(shadow) as usize;
+-        if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
++        // Most refreshes of a copy come several times on end: what the two
++        // tables held of it is kept, until either changes (the places that
++        // change them forget it), instead of being looked for again.
++        if self.last.key != key {
++            self.last = LastAdded { key, ahead: self.ahead.get(&key).copied(), at: self.index.get(&key).copied() };
++        } else {
++            self.last_hits += 1;
++        }
++        if self.last.ahead.is_some_and(|(from, to)| from <= address && end <= to) {
+             return;
+         }
+-        match self.index.get(&key) {
+-            Some(&at) => {
++        match self.last.at {
++            Some(at) => {
+                 let r = &mut self.refreshes[at];
+                 (r.1, r.2) = (r.1.min(address), r.2.max(end));
+             }
+             None => {
++                self.last.at = Some(self.refreshes.len());
+                 self.index.insert(key, self.refreshes.len());
+                 self.refreshes.push((shadow.clone(), address, end));
+             }
+@@ -9335,6 +9373,7 @@ impl Batch {
+     fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+         // From here on it is refreshed around what the shaders write. (What
+         // is in front of all the steps was, up to here.)
++        self.last = LastAdded::default();
+         if !self.front {
+             self.ahead.remove(&(std::sync::Arc::as_ptr(shadow) as usize));
+         }
+@@ -9379,6 +9418,7 @@ impl Batch {
+     fn title_written(&mut self) {
+         self.flush();
+         self.ahead.clear();
++        self.last = LastAdded::default();
+         self.textures.clear();
+     }
+ 
+@@ -9417,6 +9457,7 @@ impl Batch {
+             .filter_map(|(key, from, to)| Some((self.spans.get(*self.spans_at.get(&key)?)?.0.clone(), from, to)))
+             .collect();
+         self.front = true;
++        self.last = LastAdded::default();
+         for (shadow, from, to) in &spans {
+             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
+         }
+@@ -9513,6 +9554,7 @@ impl Batch {
+             .into_iter()
+             .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
+             .collect();
++        self.last = LastAdded::default();
+         for (shadow, from, to) in &due {
+             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
+         }
+@@ -9577,6 +9619,7 @@ impl Batch {
+     fn flush(&mut self) {
+         self.refresh_textures();
+         self.index.clear();
++        self.last = LastAdded::default();
+         if self.refreshes.is_empty() {
+             return;
+         }
+@@ -12093,12 +12136,18 @@ mod refresh_tests {
+         }
+     }
+ 
++    /// One submission's asking at a time in this test process, as in the
++    /// layer (one thread prepares them): taken by [`submission`] and by the
++    /// tests that ask as a submission does themselves.
++    fn one_submission() -> std::sync::MutexGuard<'static, ()> {
++        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
++        ONE.lock().unwrap_or_else(|e| e.into_inner())
++    }
++
+     /// Prepares as a submission does: one asking for all the ranges, the
+     /// refreshes in several flushes, the asking's end.
+     fn submission(ranges: &[(Arc<Shadow>, usize, usize)], flushes: usize) {
+-        // One at a time, as submissions are.
+-        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
++        let _one = one_submission();
+         let asked: Vec<(usize, usize)> = ranges.iter().filter(|r| !r.0.unwatched()).map(|r| (r.1, r.1 + r.2)).collect();
+         crate::watch::ask_once(&asked);
+         let mut batch = Batch::default();
+@@ -12175,6 +12224,53 @@ mod refresh_tests {
+         }
+     }
+ 
++    /// A batch keeps one range per copy however the refreshes of several come
++    /// mixed, ahead of what a title write or a copy given to shaders changes
++    /// in the tables it looks them up in.
++    #[test]
++    fn refreshes_added_in_a_row_merge_and_the_tables_changing_are_seen() {
++        let _one = one_submission();
++        let region = title(4 * PAGE, false);
++        let copy = |i: usize| Shadow::unbacked((region + i * PAGE) as u64, memory(PAGE), PAGE as u64, false);
++        let (a, b, c) = (copy(0), copy(1), copy(2));
++        let at = |i: usize| region + i * PAGE;
++        let key = |s: &Arc<Shadow>| Arc::as_ptr(s) as usize;
++        let mut batch = Batch::default();
++        batch.add(&a, at(0) + 100, 50);
++        batch.add(&a, at(0) + 10, 20);
++        batch.add(&b, at(1), 10);
++        batch.add(&a, at(0) + 200, 5);
++        batch.add(&b, at(1) + 30, 10);
++        batch.add(&b, at(1) + 30, 10);
++        let held = |batch: &Batch| batch.refreshes.iter().map(|r| (key(&r.0), r.1, r.2)).collect::<Vec<_>>();
++        assert_eq!(held(&batch), [(key(&a), at(0) + 10, at(0) + 205), (key(&b), at(1), at(1) + 40)]);
++        // One copy's refresh done: the other takes its place in the list.
++        batch.flush_one(&a);
++        assert_eq!(held(&batch), [(key(&b), at(1), at(1) + 40)]);
++        batch.add(&b, at(1) + 60, 4);
++        batch.add(&a, at(0), 1);
++        batch.add(&a, at(0) + 7, 1);
++        assert_eq!(held(&batch), [(key(&b), at(1), at(1) + 64), (key(&a), at(0), at(0) + 8)]);
++        // What was brought up to date ahead is not added, around the rest of it.
++        batch.flush();
++        assert!(batch.refreshes.is_empty());
++        batch.front = true;
++        batch.ahead.insert(key(&c), (at(2), at(2) + 100));
++        batch.add(&c, at(2) + 10, 20);
++        assert!(batch.refreshes.is_empty(), "inside what was done ahead");
++        batch.add(&c, at(2) + 90, 20);
++        assert_eq!(held(&batch), [(key(&c), at(2) + 90, at(2) + 110)]);
++        batch.add(&c, at(2) + 95, 20);
++        batch.add(&c, at(2) + 10, 20);
++        assert_eq!(held(&batch), [(key(&c), at(2) + 90, at(2) + 115)], "outside it, merged; inside it, not");
++        // A write of the title's: what was done ahead is checked again.
++        batch.title_written();
++        assert!(batch.refreshes.is_empty());
++        batch.add(&c, at(2) + 10, 20);
++        assert_eq!(held(&batch), [(key(&c), at(2) + 10, at(2) + 30)], "after a write, inside what was done ahead");
++        batch.flush();
++    }
++
+     /// A copy in the card's memory, with the card's side and the sends to it
+     /// played by the test.
+     struct Carded {

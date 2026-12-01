@@ -1,0 +1,260 @@
+From b0a4caa59fe4d69f5473e1eef2b517709b0b64f8 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 00:54:09 +0000
+Subject: [PATCH 080/156] Leila: a fixed-function set that changes nothing is
+ not recorded again (VICTORY_SAME_STATE=0 records every one)
+
+The pipeline, the root signatures and the descriptor heaps were already set on the host list only when they change. The topology, the viewports, the scissors, the blend factor and the stencil reference went straight onto it at every set the title made. Now each is held per host list (same_state.rs) and compared by its bytes, exactly, with no float rounding. The same value set again on the same host list is skipped.
+
+The draw state still keeps every value the title sets for the host list that continues a list after a cut. State::replay forgets what was held first and sets everything again through the same setters. The engine's one pass that leaves its own viewport, scissor and topology on a title's list (the mirror's light) is followed by that replay, so what is held is always what the host list has.
+
+Tests: the same value is skipped; values are compared exactly (-0.0, NaN bits, more or fewer values); a forgotten value is set again; off sets everything; the switch reads.
+---
+ crates/victory-gpu/src/draw.rs       |  33 +++++--
+ crates/victory-gpu/src/lib.rs        |   2 +
+ crates/victory-gpu/src/same_state.rs | 126 +++++++++++++++++++++++++++
+ 3 files changed, 155 insertions(+), 6 deletions(-)
+ create mode 100644 crates/victory-gpu/src/same_state.rs
+
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 081bc720..745b3d44 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -546,6 +546,8 @@ pub(crate) struct State {
+     host_roots: [usize; 2],
+     host_heaps: [usize; 2],
+     host_heaps_set: bool,
++    /// The fixed-function state the host list has (`crate::same_state`).
++    host_fixed: crate::same_state::Fixed,
+     /// Tables made afresh in this list: (table, slot count, contents) → first
+     /// dynamic slot.
+     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+@@ -1529,6 +1531,9 @@ impl State {
+             }
+             t => t,
+         };
++        if !self.host_fixed.topology.changed(&[host], crate::same_state::on()) {
++            return;
++        }
+         // SAFETY: an open list.
+         unsafe {
+             list.list
+@@ -1720,12 +1725,19 @@ impl State {
+         }
+         self.viewports.clear();
+         self.viewports.extend_from_slice(viewports);
+-        crate::draw::viewports(list, viewports);
++        if self.host_fixed.viewports.changed(viewports, crate::same_state::on()) {
++            crate::draw::viewports(list, viewports);
++        }
+     }
+ 
+     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+         self.scissors.clear();
+         self.scissors.extend_from_slice(rects);
++        // By the title's rectangles: the experiment below makes the same
++        // ones of the same.
++        if !self.host_fixed.scissors.changed(rects, crate::same_state::on()) {
++            return;
++        }
+         if scissor_test() {
+             // The experiment: every rectangle the title sets is widened to
+             // the largest target there is, so nothing is cut by one. What
+@@ -1744,12 +1756,19 @@ impl State {
+ 
+     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
+         self.blend = factor.copied();
+-        crate::draw::blend_factor(list, factor);
++        // `None` (the host's default factor) is held apart from any factor.
++        let f = factor.copied().unwrap_or_default().map(f32::to_bits);
++        let held = [u32::from(factor.is_some()), f[0], f[1], f[2], f[3]];
++        if self.host_fixed.blend.changed(&held, crate::same_state::on()) {
++            crate::draw::blend_factor(list, factor);
++        }
+     }
+ 
+     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+         self.stencil = Some(reference);
+-        crate::draw::stencil_ref(list, reference);
++        if self.host_fixed.stencil.changed(&[reference], crate::same_state::on()) {
++            crate::draw::stencil_ref(list, reference);
++        }
+     }
+ 
+     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
+@@ -1774,6 +1793,7 @@ impl State {
+         self.host_roots = [0; 2];
+         self.host_heaps = [0; 2];
+         self.host_heaps_set = false;
++        self.host_fixed.forget();
+         if self.topology_set {
+             self.set_topology(list, self.topology);
+         }
+@@ -1783,17 +1803,18 @@ impl State {
+             self.set_targets(list, &handles, self.depth_handle);
+         }
+         if !self.viewports.is_empty() {
+-            crate::draw::viewports(list, &self.viewports);
++            let viewports = std::mem::take(&mut self.viewports);
++            self.set_viewports(list, &viewports);
+         }
+         if !self.scissors.is_empty() {
+             let rects = std::mem::take(&mut self.scissors);
+             self.set_scissors(list, &rects);
+         }
+         if let Some(factor) = self.blend {
+-            crate::draw::blend_factor(list, Some(&factor));
++            self.set_blend_factor(list, Some(&factor));
+         }
+         if let Some(reference) = self.stencil {
+-            crate::draw::stencil_ref(list, reference);
++            self.set_stencil_ref(list, reference);
+         }
+         if let Some([min, max]) = self.depth_bounds {
+             crate::draw::depth_bounds(list, min, max);
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index 681830e0..72cd42fc 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -98,6 +98,8 @@ pub mod root;
+ #[cfg(windows)]
+ mod safecopy;
+ #[cfg(windows)]
++mod same_state;
++#[cfg(windows)]
+ mod sampler;
+ #[cfg(windows)]
+ pub mod shader_cache;
+diff --git a/crates/victory-gpu/src/same_state.rs b/crates/victory-gpu/src/same_state.rs
+new file mode 100644
+index 00000000..96911436
+--- /dev/null
++++ b/crates/victory-gpu/src/same_state.rs
+@@ -0,0 +1,126 @@
++//! What the host list was last given of the fixed-function state that goes
++//! straight onto it (topology, viewports, scissors, blend factor, stencil
++//! reference): the same value set again on the same host list is not
++//! recorded again. Every value the title sets is still kept by the draw
++//! state for the host list that continues a list after a cut
++//! (`State::replay`), which forgets all of this first.
++//!
++//! The engine's own passes that record on a title's list and leave their
++//! state there (the mirror's light) are followed by that replay, so what is
++//! held here is always what the host list has.
++//! `VICTORY_SAME_STATE=0`: every set is recorded, as before.
++
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU64, Ordering};
++
++/// Whether sets that change nothing are skipped (on unless `VICTORY_SAME_STATE=0`).
++pub(crate) fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| parse(std::env::var("VICTORY_SAME_STATE").ok().as_deref()))
++}
++
++fn parse(value: Option<&str>) -> bool {
++    value.is_none_or(|v| v.trim() != "0")
++}
++
++/// Sets skipped since the start, for the log.
++pub(crate) static SKIPPED: AtomicU64 = AtomicU64::new(0);
++
++/// One value the host list has, compared by its bytes (exact: no float
++/// rounding, `-0.0` and `0.0` differ, a NaN equals the same NaN).
++#[derive(Default)]
++pub(crate) struct Held {
++    bytes: Vec<u8>,
++    known: bool,
++}
++
++impl Held {
++    /// Whether `value` must be recorded on the host list: it differs from
++    /// what was held, nothing was held, or skipping is off. Holds it.
++    pub(crate) fn changed<T: Copy>(&mut self, value: &[T], skipping: bool) -> bool {
++        // SAFETY: plain data of `size_of_val(value)` bytes, read only.
++        let bytes = unsafe { std::slice::from_raw_parts(value.as_ptr().cast::<u8>(), std::mem::size_of_val(value)) };
++        if skipping && self.known && self.bytes == bytes {
++            SKIPPED.fetch_add(1, Ordering::Relaxed);
++            return false;
++        }
++        self.bytes.clear();
++        self.bytes.extend_from_slice(bytes);
++        self.known = true;
++        true
++    }
++
++    pub(crate) fn forget(&mut self) {
++        self.known = false;
++    }
++}
++
++/// The fixed-function state a host list has.
++#[derive(Default)]
++pub(crate) struct Fixed {
++    pub(crate) topology: Held,
++    pub(crate) viewports: Held,
++    pub(crate) scissors: Held,
++    pub(crate) blend: Held,
++    pub(crate) stencil: Held,
++}
++
++impl Fixed {
++    /// A new host list: it has nothing set.
++    pub(crate) fn forget(&mut self) {
++        for held in [&mut self.topology, &mut self.viewports, &mut self.scissors, &mut self.blend, &mut self.stencil] {
++            held.forget();
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_same_value_again_is_skipped() {
++        let mut held = Held::default();
++        assert!(held.changed(&[4u32], true), "nothing held yet");
++        assert!(!held.changed(&[4u32], true));
++        assert!(held.changed(&[5u32], true));
++        assert!(!held.changed(&[5u32], true));
++    }
++
++    #[test]
++    fn values_are_compared_exactly() {
++        let mut held = Held::default();
++        assert!(held.changed(&[0.0f32, 1.0], true));
++        assert!(held.changed(&[-0.0f32, 1.0], true), "-0 is another value");
++        assert!(held.changed(&[-0.0f32], true), "fewer values");
++        assert!(held.changed(&[-0.0f32, 1.0, 2.0], true), "more values");
++        assert!(!held.changed(&[-0.0f32, 1.0, 2.0], true));
++        let nan = f32::from_bits(0x7fc0_0001);
++        assert!(held.changed(&[nan], true));
++        assert!(!held.changed(&[nan], true), "the same bits");
++    }
++
++    #[test]
++    fn a_forgotten_value_is_set_again() {
++        let mut fixed = Fixed::default();
++        assert!(fixed.stencil.changed(&[7u32], true));
++        assert!(!fixed.stencil.changed(&[7u32], true));
++        fixed.forget();
++        assert!(fixed.stencil.changed(&[7u32], true));
++    }
++
++    #[test]
++    fn off_sets_everything() {
++        let mut held = Held::default();
++        assert!(held.changed(&[1u8], false));
++        assert!(held.changed(&[1u8], false));
++    }
++
++    #[test]
++    fn the_switch_reads() {
++        assert!(parse(None));
++        assert!(parse(Some("1")));
++        assert!(!parse(Some("0")));
++        assert!(!parse(Some(" 0 ")));
++    }
++}
+\ No newline at end of file

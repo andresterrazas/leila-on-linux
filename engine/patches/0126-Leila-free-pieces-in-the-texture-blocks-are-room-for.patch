@@ -1,0 +1,65 @@
+From 26f4d246ebfc598084758ee7052c01d1dd656d95 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 23:52:09 +0000
+Subject: [PATCH 126/156] Leila: free pieces in the texture blocks are room for
+ textures whatever the card's use (VICTORY_ROOM_IN_BLOCKS_MB=0: as before)
+
+The card's use counts a texture block whole, so room() said no while the blocks had 1,690 MB free: after a camera turned round the pass over textures picked by index held 13,628 slots back for room in 5 s, with 2,939 slots waiting on the stand-in (the white). With 64 MB or more free in the blocks there is room; new blocks keep their own test.
+---
+ crates/victory-gpu/src/resource.rs | 32 ++++++++++++++++++++++++++++++
+ 1 file changed, 32 insertions(+)
+
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index ec5e0ac8..9f6986a4 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -2016,6 +2016,13 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
+     if filled < floor {
+         return true;
+     }
++    // Free pieces in the texture blocks the card already holds take no more of its memory: the
++    // pass over textures picked by index held 13,628 slots back for room in 5 s, after a camera
++    // turned round, with 1,690 MB of its blocks free (the card's use counts a block whole). New
++    // blocks keep their own test (lock_room).
++    if room_in_blocks(crate::pool::texture_room(), room_in_blocks_min()) {
++        return true;
++    }
+     match memory {
+         // What is kept for card copies of title buffers not made yet
+         // (`crate::shadow::card_room_kept`) and for the render targets a
+@@ -2026,6 +2033,19 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
+     }
+ }
+ 
++/// `VICTORY_ROOM_IN_BLOCKS_MB` in bytes (64 MB; 0: the blocks' free pieces are not room, as
++/// before): what the texture blocks must have free for [`room`] to say there is room whatever
++/// the card's use.
++#[cfg(windows)]
++fn room_in_blocks_min() -> u64 {
++    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *MB.get_or_init(|| env_mb("VICTORY_ROOM_IN_BLOCKS_MB", 64, 4096)) << 20
++}
++
++fn room_in_blocks(free: u64, min: u64) -> bool {
++    min > 0 && free >= min
++}
++
+ /// The line the queue stops at: [`room_line`] less the headroom kept inside
+ /// it for slots that have never had a host texture ([`face_headroom_bytes`]).
+ #[cfg(windows)]
+@@ -7535,3 +7555,15 @@ mod evict_floor_tests {
+         assert_eq!(super::evict_idle_floor_for(Some([10 * gib, 8 * gib, 0, 0]), 0), 0);
+     }
+ }
++
++#[cfg(test)]
++mod room_in_blocks_tests {
++    #[test]
++    fn free_pieces_in_the_blocks_are_room() {
++        let mb = 1u64 << 20;
++        assert!(super::room_in_blocks(1690 * mb, 64 * mb));
++        assert!(super::room_in_blocks(64 * mb, 64 * mb));
++        assert!(!super::room_in_blocks(63 * mb, 64 * mb));
++        assert!(!super::room_in_blocks(1690 * mb, 0));
++    }
++}

@@ -1,0 +1,367 @@
+From e85efc9666b67db6081bea7c49546a164fc8802c Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 22:13:13 +0000
+Subject: [PATCH 060/156] Leila: bind CopyPageMappingsX and ClearPageMappingsX,
+ and make page mappings in the order of the queue
+
+The queue bound only the batch form of the page mapping copy. The single-destination copy and the clear (the older slots 27 and 28, 0xe8 and 0xf0 in newer layouts) fell through to the logging stubs, so a title that remaps or evicts texture pages that way had it skipped: pages never mapped (missing textures) or never unmapped (a later remap of the pool showing stale or foreign data).
+
+- queue.rs: copy_page_mappings_one and clear_page_mappings are bound. All three share page_runs (the ranges of a call as runs `(to, from, bytes)`, as before: ranges of pool pages, of one pool page repeated, of unmapped pages, ranges left as they are) and one call path. A clear is one range of unmapped pages.
+- Order: the mappings used to be made when the call was made, in front of whatever the queue was still holding back behind a fence or a memory value, so a texture built from the range by then read the new pages although the console's GPU would still have been working with the old ones. They now go into the queue's line (Held::Map) when the queue holds anything, are made when the line reaches them (after the earlier submissions and waits, before the signal or submission the title gives the queue after), and are made at once when the queue holds nothing, as before.
+- Left at once, and why: with submissions on a thread of ours (VICTORY_ASYNC_SUBMIT) that thread's notes already settle it (what a list reads of title memory was read when it was recorded), and a submission sent to the card and not waited for is not waited for here either; routing the mappings through that thread's scheduler is a larger change than this fix and was not made.
+- A flag asking for 2 MiB GPU pages on a copy is still read as 64 KiB pages and now said once; the meaning of the range numbers then is not known.
+- Not changed: a range that leaves the pages as they are (kind 3) still moves the destination on; whether it should is not settled.
+
+Unverified in game: that the title calls the single copy or the clear at all, and whether holding the mappings behind a waiting queue changes anything it draws.
+
+Tests: page_mapping_methods_are_bound, ranges_become_runs, page_mappings_wait_their_turn_in_the_queue (held behind a wait, made before the next signal, in call order; at once when nothing is held).
+---
+ crates/victory-gpu/src/queue.rs | 269 ++++++++++++++++++++++++++------
+ 1 file changed, 221 insertions(+), 48 deletions(-)
+
+diff --git a/crates/victory-gpu/src/queue.rs b/crates/victory-gpu/src/queue.rs
+index 6ab5a907..9d7d01dd 100644
+--- a/crates/victory-gpu/src/queue.rs
++++ b/crates/victory-gpu/src/queue.rs
+@@ -63,6 +63,9 @@ enum Held {
+     /// A signal of the queue's, due after what it holds before it (the fence
+     /// is held as for a wait).
+     Signal(crate::fence::FenceRef, u64),
++    /// Page mappings of the queue's (`(to, from, bytes)`, `from` 0 unmaps),
++    /// due after what it holds before them.
++    Map(Vec<(u64, u64, u64)>),
+ }
+ 
+ // SAFETY: what a line holds is host lists and the title's blocks and state
+@@ -471,6 +474,7 @@ pub(crate) fn release_held(all: bool) {
+                             crate::fence::set(fence.as_this(), value);
+                         }
+                     }
++                    Held::Map(runs) => apply_runs(&runs),
+                 }
+                 moved = true;
+             }
+@@ -1236,23 +1240,127 @@ const PAGE: u64 = 64 << 10;
+ /// not to wait for the GPU to be idle first).
+ const LARGE_PAGES: u32 = 2;
+ 
++/// The ranges of a page-mapping call as runs `(to, from, len)` in bytes
++/// (`from` 0 unmaps), in order, and whether every range was valid.
++fn page_runs(batches: &[PageBatch], pool: u64, pool_pages: u32) -> (Vec<(u64, u64, u64)>, bool) {
++    let mut runs = Vec::new();
++    let mut ok = true;
++    for b in batches {
++        if b.ranges.is_null() {
++            continue;
++        }
++        // SAFETY: each batch holds `count` ranges.
++        let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
++        let mut at = b.destination;
++        for r in ranges {
++            let len = u64::from(r.count) * PAGE;
++            let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
++            let source = pool + u64::from(r.start) * PAGE;
++            match r.kind {
++                0 if inside(r.count) => runs.push((at, source, len)),
++                1 if inside(1) => runs.extend((0..u64::from(r.count)).map(|k| (at + k * PAGE, source, PAGE))),
++                2 => runs.push((at, 0, len)),
++                3 => {}
++                _ => ok = false,
++            }
++            at += len;
++        }
++    }
++    (runs, ok)
++}
++
++/// Maps `runs` through the runtime's page mapper(s); false if one failed.
++fn map_runs(runs: &[(u64, u64, u64)]) -> bool {
++    let Some(map) = crate::resource::page_mapper() else {
++        return false;
++    };
++    match crate::resource::many_page_mapper() {
++        Some(many) => many(runs),
++        None => runs.iter().fold(true, |ok, &(to, from, len)| map(to, from, len) && ok),
++    }
++}
++
++/// Maps `runs` and says once if one failed.
++fn apply_runs(runs: &[(u64, u64, u64)]) {
++    if !map_runs(runs) {
++        static ONCE: std::sync::Once = std::sync::Once::new();
++        ONCE.call_once(|| tracing::warn!("a page mapping failed"));
++    }
++}
++
++/// Page mappings in the order of the queue's submissions: if the queue
++/// holds anything back (it waits for a fence or a memory value), they go
++/// into its line behind that and are made when the line gets there, before
++/// what the title gives the queue after them. A queue that holds nothing has
++/// run what it was given, so they are made at once.
++///
++/// shortcut: with submissions on a thread of ours (`VICTORY_ASYNC_SUBMIT`)
++/// they are made at once, as that thread's notes say they may be (what the
++/// lists read of title memory was read when they were recorded), and a
++/// submission sent to the card and not waited for is not waited for either.
++fn in_queue_order(this: This, runs: Vec<(u64, u64, u64)>) {
++    #[cfg(windows)]
++    if !behind::on() && hold(this, || Held::Map(runs.clone())) {
++        return;
++    }
++    let _ = this;
++    apply_runs(&runs);
++}
++
+ /// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: maps
+ /// pages of a pool (memory the title mapped physical pages into) at the
+ /// batches' addresses. The title streams textures into pool pages
+ /// and maps them into its tiled heap this way (title+0xf2c470, ranges of
+-/// one constant page or of unmapped pages). Done at once: every earlier
+-/// submission has run.
++/// one constant page or of unmapped pages). In the order of the queue's
++/// submissions ([`in_queue_order`]).
+ extern "system" fn copy_page_mappings(
+-    _: This,
++    this: This,
+     count: u32,
+     batches: *const PageBatch,
+     pool: u64,
+     pool_pages: u32,
+     flags: u32,
+ ) -> HRESULT {
+-    let Some(map) = crate::resource::page_mapper() else {
++    if batches.is_null() && count > 0 {
+         return E_INVALIDARG;
+-    };
++    }
++    let batches = (count > 0).then(|| {
++        // SAFETY: the title passes `count` batches.
++        unsafe { std::slice::from_raw_parts(batches, count as usize) }
++    });
++    page_mapping_call(this, batches.unwrap_or_default(), pool, pool_pages, flags)
++}
++
++/// `CopyPageMappingsX(destination, count, ranges, pool, pool pages,
++/// flags)`: the same for one destination.
++extern "system" fn copy_page_mappings_one(
++    this: This,
++    destination: u64,
++    count: u32,
++    ranges: *const PageRange,
++    pool: u64,
++    pool_pages: u32,
++    flags: u32,
++) -> HRESULT {
++    if ranges.is_null() && count > 0 {
++        return E_INVALIDARG;
++    }
++    let batch = PageBatch { destination, count, ranges };
++    page_mapping_call(this, std::slice::from_ref(&batch), pool, pool_pages, flags)
++}
++
++/// `ClearPageMappingsX(destination, pages, flags)`: unmaps pages, as one
++/// range of unmapped pages.
++extern "system" fn clear_page_mappings(this: This, destination: u64, pages: u32, flags: u32) -> HRESULT {
++    let range = PageRange { kind: 2, start: 0, count: pages };
++    let batch = PageBatch { destination, count: 1, ranges: &range };
++    page_mapping_call(this, std::slice::from_ref(&batch), 0, 0, flags)
++}
++
++fn page_mapping_call(this: This, batches: &[PageBatch], pool: u64, pool_pages: u32, flags: u32) -> HRESULT {
++    if crate::resource::page_mapper().is_none() {
++        return E_INVALIDARG;
++    }
+     if flags & LARGE_PAGES != 0 {
+         // shortcut: the ranges are read as 64 KiB pages whatever the flag
+         // says. What a range's start and count are then (pages of 2 MiB,
+@@ -1261,55 +1369,17 @@ extern "system" fn copy_page_mappings(
+         static ONCE: std::sync::Once = std::sync::Once::new();
+         ONCE.call_once(|| tracing::warn!(flags, "a page mapping copy asks for 2 MiB GPU pages; read as 64 KiB pages"));
+     }
+-    if batches.is_null() && count > 0 {
+-        return E_INVALIDARG;
+-    }
+     let _called = crate::timeline::span("the title's CopyPageMappings");
+-    let batches = (count > 0).then(|| {
+-        // SAFETY: the title passes `count` batches.
+-        unsafe { std::slice::from_raw_parts(batches, count as usize) }
+-    });
+-    let mut ok = true;
+-    let many = crate::resource::many_page_mapper();
+-    let mut gathered: Vec<(u64, u64, u64)> = Vec::new();
+-    let mut map = |to: u64, from: u64, len: u64| match many {
+-        Some(_) => {
+-            gathered.push((to, from, len));
+-            true
+-        }
+-        None => map(to, from, len),
+-    };
+-    for b in batches.into_iter().flatten() {
+-        if b.ranges.is_null() {
+-            continue;
+-        }
+-        // SAFETY: each batch holds `count` ranges.
+-        let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
+-        let mut at = b.destination;
+-        for r in ranges {
+-            let len = u64::from(r.count) * PAGE;
+-            let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
+-            let source = pool + u64::from(r.start) * PAGE;
+-            ok &= match r.kind {
+-                0 if inside(r.count) => map(at, source, len),
+-                1 if inside(1) => (0..u64::from(r.count)).all(|k| map(at + k * PAGE, source, PAGE)),
+-                2 => map(at, 0, len),
+-                3 => true,
+-                _ => false,
+-            };
+-            at += len;
+-        }
+-    }
+-    if let Some(many) = many {
+-        ok &= many(&gathered);
+-    }
+-    if !ok {
++    let (runs, valid) = page_runs(batches, pool, pool_pages);
++    if !valid {
+         static ONCE: std::sync::Once = std::sync::Once::new();
+         ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
+     }
++    in_queue_order(this, runs);
+     S_OK
+ }
+ 
++
+ extern "system" fn desc(this: This, out: *mut QueueDesc) {
+     if !out.is_null() {
+         // SAFETY: checked non-null; the title passes room for a description.
+@@ -1320,7 +1390,7 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
+ /// The queue methods by their slot in older titles' queues (the 2020-era
+ /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
+ /// then console ones).
+-const METHODS: [(usize, *const ()); 15] = [
++const METHODS: [(usize, *const ()); 17] = [
+     (0, query as *const ()),
+     (2, release as *const ()),
+     (7, object::parent_device as *const ()), // 0x38
+@@ -1331,11 +1401,15 @@ const METHODS: [(usize, *const ()); 15] = [
+     (14, signal as *const ()),               // 0x70
+     (15, wait as *const ()),                 // 0x78
+     (16, timestamp_frequency as *const ()),  // 0x80
++
+     (26, desc as *const ()),                 // 0xd0
++    (27, copy_page_mappings_one as *const ()), // 0xd8 page mapping copy
++    (28, clear_page_mappings as *const ()),  // 0xe0
+     (29, copy_page_mappings as *const ()),   // 0xe8 page mapping batch
+     (30, present as *const ()),              // 0xf0
+     (33, execute_x as *const ()),            // 0x108
+     (32, signal2_x as *const ()),            // 0x100
++
+ ];
+ 
+ /// Newer titles' queues have two more methods before Signal, which moved
+@@ -1435,6 +1509,105 @@ mod tests {
+         assert_eq!(new[35], execute_x as *const ()); // 0x118
+     }
+ 
++    /// The copy and clear methods are in the table at the slots the title
++    /// calls them (0xe8 and 0xf0 in newer layouts), beside the batch form.
++    #[test]
++    fn page_mapping_methods_are_bound() {
++        let (old, new) = (queue_table(false), queue_table(true));
++        let missing = object::missing_table::<QUEUE, 36>();
++        for (slot, method) in [
++            (27, copy_page_mappings_one as *const ()),
++            (28, clear_page_mappings as *const ()),
++            (29, copy_page_mappings as *const ()),
++        ] {
++            assert_eq!(old[slot], method);
++            assert_eq!(new[slot + 2], method);
++            assert_ne!(old[slot], missing[slot]);
++        }
++    }
++
++    fn page_runs_of(ranges: &[PageRange], destination: u64, pool: u64, pool_pages: u32) -> (Vec<(u64, u64, u64)>, bool) {
++        let batch = PageBatch { destination, count: ranges.len() as u32, ranges: ranges.as_ptr() };
++        page_runs(std::slice::from_ref(&batch), pool, pool_pages)
++    }
++
++    #[test]
++    fn ranges_become_runs() {
++        let range = |kind, start, count| PageRange { kind, start, count };
++        let (dst, pool) = (0x10_0000_0000u64, 0x20_0000_0000u64);
++        let (runs, ok) = page_runs_of(
++            &[range(0, 2, 3), range(1, 5, 2), range(2, 0, 4), range(3, 0, 1), range(0, 0, 1)],
++            dst,
++            pool,
++            8,
++        );
++        assert!(ok);
++        assert_eq!(
++            runs,
++            [
++                (dst, pool + 2 * PAGE, 3 * PAGE),
++                (dst + 3 * PAGE, pool + 5 * PAGE, PAGE),
++                (dst + 4 * PAGE, pool + 5 * PAGE, PAGE),
++                (dst + 5 * PAGE, 0, 4 * PAGE),
++                // A range left as it is moves the destination on (as before).
++                (dst + 10 * PAGE, pool, PAGE),
++            ]
++        );
++        // Outside the pool, or of an unknown kind: not mapped, and said.
++        let (runs, ok) = page_runs_of(&[range(0, 7, 2), range(1, 8, 1), range(9, 0, 1)], dst, pool, 8);
++        assert!(!ok);
++        assert!(runs.is_empty());
++    }
++
++    static MADE: Mutex<Vec<(u64, u64, u64, u64)>> = Mutex::new(Vec::new());
++    static SIGNALLED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++
++    /// A page mapper that notes what it was asked, and what a fence stood at
++    /// then.
++    fn note_map(to: u64, from: u64, len: u64) -> bool {
++        let fence = SIGNALLED.load(Ordering::Relaxed);
++        let at = if fence == 0 { 0 } else { crate::fence::completed(fence as This) };
++        lock(&MADE).push((to, from, len, at));
++        true
++    }
++
++    /// Page mappings follow what the queue was given before them: a queue
++    /// that waits for a fence holds them behind the wait and in front of
++    /// its next signal, and a queue that holds nothing makes them at once.
++    #[cfg(windows)]
++    #[test]
++    fn page_mappings_wait_their_turn_in_the_queue() {
++        crate::resource::use_page_mapper(note_map);
++        let (q, gate, signalled) = (new_queue(), new_fence(), new_fence());
++        SIGNALLED.store(signalled as usize, Ordering::Relaxed);
++        let made = |dest: u64| lock(&MADE).iter().filter(|m| m.0 == dest).copied().collect::<Vec<_>>();
++        let range = PageRange { kind: 2, start: 0, count: 2 };
++        let (one, two, three) = (0x7700_0000_0000u64, 0x7700_1000_0000u64, 0x7700_2000_0000u64);
++
++        // Nothing held: at once.
++        assert_eq!(copy_page_mappings_one(q, one, 1, &range, 0, 0, 0), S_OK);
++        assert_eq!(made(one), [(one, 0, 2 * PAGE, 0)]);
++
++        // Held behind a fence that is not reached: not yet, and in order.
++        assert_eq!(wait(q, gate, 1), S_OK);
++        assert_eq!(copy_page_mappings_one(q, two, 1, &range, 0, 0, 0), S_OK);
++        assert_eq!(clear_page_mappings(q, three, 3, 0), S_OK);
++        assert_eq!(signal(q, signalled, 9), S_OK);
++        assert!(made(two).is_empty() && made(three).is_empty(), "held behind the wait");
++        crate::fence::set(gate, 1);
++        release_held(false);
++        // Made after the wait, before the signal (the fence read 0 then).
++        assert_eq!(made(two), [(two, 0, 2 * PAGE, 0)]);
++        assert_eq!(made(three), [(three, 0, 3 * PAGE, 0)]);
++        assert_eq!(crate::fence::completed(signalled), 9);
++        let order: Vec<u64> = lock(&MADE).iter().map(|m| m.0).collect();
++        assert_eq!(order, [one, two, three]);
++        assert!(lock(&queue(q).held.commands).is_empty());
++        title_release(signalled);
++        title_release(gate);
++        title_release(q);
++    }
++
+     #[test]
+     fn a_pair_of_timestamps_shows_the_load_it_is_given() {
+         let (start, end) = (0x000d_0419_6698, 0x000d_0419_6690);

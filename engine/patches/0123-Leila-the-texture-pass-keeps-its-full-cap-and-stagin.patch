@@ -1,0 +1,48 @@
+From 9ef153a0c4bb961a9a15f497f80d2c22a4fdd023 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 23:10:30 +0000
+Subject: [PATCH 123/156] Leila: the texture pass keeps its full cap and
+ staging unless the PC is short of memory now, and slot eviction lets go of up
+ to 4,096 copies a pass (VICTORY_SLOT_EVICT_MAX=1024: as before)
+
+limited_host_ram() is true on every PC with 32 GB or less, so the pass's cap ceiling was halved (16 ms) and its staging held at 128 MB a frame for good, with 7 GB of the PC's memory free: 29 runs in 5 s stopped at their time with 875 slots waiting. Both now also need the host memory pressure the residency watch declares. Eviction stopped at 1,024 copies (64 MB) a pass while 1,265 MB were wanted; the default is now 4,096 copies.
+---
+ crates/victory-gpu/src/draw.rs     | 4 ++--
+ crates/victory-gpu/src/resource.rs | 2 +-
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 457b5a86..6aba8556 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -3613,7 +3613,7 @@ impl State {
+             Some(mb) => mb << 20,
+             None => {
+                 let base = staging_budget_per_frame(memory.map(|[budget, ..]| budget));
+-                if crate::residency::limited_host_ram() {
++                if crate::residency::limited_host_ram() && crate::residency::pressured() {
+                     base.min(128 << 20)
+                 } else {
+                     base
+@@ -6935,7 +6935,7 @@ pub(crate) static PASS_CAP_SEEN: [AtomicU64; 4] = [const { AtomicU64::new(0) };
+ /// backlog of `backlog` slots due that had no upload yet (of `due` in all).
+ fn texspk_cap_now(base_ms: u64, backlog: usize, due: usize, frame: u64) -> u64 {
+     let ms = if texspk_adapt() {
+-        let ceiling = cap_ceiling(base_ms, crate::residency::limited_host_ram());
++        let ceiling = cap_ceiling(base_ms, crate::residency::limited_host_ram() && crate::residency::pressured());
+         let mut now = base_ms;
+         let _ = PASS_CAP.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
+             let next = adapt_cap(PassCap::unpack(word), base_ms, ceiling, backlog, frame);
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index 16a76331..bfac3433 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -3888,7 +3888,7 @@ fn evict_extra() -> &'static EvictExtra {
+             refused_idle_ms: num("VICTORY_SLOT_EVICT_INDEXED_S", REFUSED_IDLE_S, 1, 3600) * 1000,
+             return_ms: num("VICTORY_SLOT_EVICT_RETURN_S", 30, 0, 3600) * 1000,
+             every_ms: num("VICTORY_SLOT_EVICT_EVERY_MS", 500, 0, 10_000),
+-            most: num("VICTORY_SLOT_EVICT_MAX", 1024, 1, 65_536) as usize,
++            most: num("VICTORY_SLOT_EVICT_MAX", 4096, 1, 65_536) as usize,
+             budget_us: num("VICTORY_SLOT_EVICT_US", 4000, 200, 100_000),
+             for_uploads: std::env::var_os("VICTORY_FIRST_UPLOAD_EVICT").is_none_or(|v| v != "0"),
+         }

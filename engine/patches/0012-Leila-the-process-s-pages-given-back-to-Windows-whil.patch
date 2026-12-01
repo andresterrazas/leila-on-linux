@@ -1,8 +1,8 @@
-From e2dcea6f2f5b6ec45a55404ce5502915e9c38226 Mon Sep 17 00:00:00 2001
+From 2a4cbd98a1ac7e37c42f7aa2502f0d5f253b19b5 Mon Sep 17 00:00:00 2001
 From: ALi <159044754+tshadofr@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 02:44:43 +0300
-Subject: [PATCH 12/19] Leila: the process's pages given back to Windows while
- the PC is short of memory
+Subject: [PATCH 012/156] Leila: the process's pages given back to Windows
+ while the PC is short of memory
 
 A thread of its own looks every 2 s; while less than VICTORY_TRIM_BELOW_MB
 (8192 unless set; 0: never) of the PC's memory is available, at most once in
@@ -27,7 +27,7 @@ Tests: victory-gpu residency 4 passed.
  1 file changed, 164 insertions(+)
 
 diff --git a/crates/victory-gpu/src/residency.rs b/crates/victory-gpu/src/residency.rs
-index b0492f3..258e1f6 100644
+index b0492f3d..258e1f69 100644
 --- a/crates/victory-gpu/src/residency.rs
 +++ b/crates/victory-gpu/src/residency.rs
 @@ -250,8 +250,172 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {

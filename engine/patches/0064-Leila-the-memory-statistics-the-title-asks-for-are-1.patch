@@ -1,0 +1,108 @@
+From 1fa7a1457ce1a28d9ad217ae78a776897943ae6f Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 22:17:06 +0000
+Subject: [PATCH 064/156] Leila: the memory statistics the title asks for are
+ 120 bytes, all of them filled
+
+XMemGetWorkingSetStatistics wrote an 80-byte structure (up to the kernel pool limit). The title's is 120 bytes, so the direct-storage and frame-preserve figures, the peak use, the page-table sizes and the two reserved words were left as whatever its stack held, and its peak use was garbage a streamer could budget from.
+
+- xmem.rs: WorkingSet is the full layout, with its size and the peak's offset asserted at build time. The fields we do not track (direct-storage use, frame-preserve buffer, page-table sizes, reserved) are zero; the peak is the most `title_used` has been, never under it.
+
+Not changed: what "used" counts. It is still the whole process's commit, which reads far over what the title itself holds; making it the title's own memory (and shaping the limit to the card's free room, so that the title's streamer backs off) is a design change that the title's use of these figures has to justify first. The log line "the title asks how much memory it uses" shows whether and how often it asks.
+
+Unverified in game: whether the title budgets from the peak or the tail fields; the written size is the one it expects.
+
+Tests: statistics_have_the_console_layout (size 120 and every offset from 0x48), statistics_fill_the_whole_structure (the whole structure written, nothing past it).
+---
+ crates/victory-hle/src/modules/xmem.rs | 51 ++++++++++++++++++++++++--
+ 1 file changed, 47 insertions(+), 4 deletions(-)
+
+diff --git a/crates/victory-hle/src/modules/xmem.rs b/crates/victory-hle/src/modules/xmem.rs
+index 24d19062..5307d4b5 100644
+--- a/crates/victory-hle/src/modules/xmem.rs
++++ b/crates/victory-hle/src/modules/xmem.rs
+@@ -2829,8 +2829,10 @@ fn materialize_for(at: usize, len: usize, touch: Touch) -> bool {
+     all
+ }
+ 
+-/// The oldest layout we know; newer titles pass other flag values (Minecraft
+-/// 0x20000001) and read the same leading fields.
++/// The statistics as the title reads them, 120 bytes: the leading fields
++/// were all the oldest layout had (80 bytes, up to the kernel pool limit),
++/// and the title expects every field after them to be there, whatever flags
++/// it asks with (Minecraft passes 0x20000001).
+ #[repr(C)]
+ #[derive(Debug, Default)]
+ pub struct WorkingSet {
+@@ -2846,7 +2848,16 @@ pub struct WorkingSet {
+     pub tools_gpu_optimal_used: usize,
+     pub kernel_pool_used: u32,
+     pub kernel_pool_limit: u32,
++    pub direct_storage_used: u32,
++    pub frame_preserve_buffer: u32,
++    /// The most the title has used, at least what it uses now.
++    pub title_used_peak: usize,
++    pub gpu_page_table_size: u32,
++    pub cpu_page_table_size: u32,
++    pub reserved: [usize; 2],
+ }
++const _: () = assert!(size_of::<WorkingSet>() == 0x78);
++const _: () = assert!(std::mem::offset_of!(WorkingSet, title_used_peak) == 0x58);
+ 
+ /// The title's budget and our process's commit as what it uses. No tools
+ /// memory: a retail console.
+@@ -2864,10 +2875,15 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
+     // SAFETY: our own process and a sized structure.
+     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
++    static PEAK: AtomicUsize = AtomicUsize::new(0);
++    let used = counters.PagefileUsage;
+     let stats = WorkingSet {
+         title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
+-        title_used: counters.PagefileUsage,
++        title_used: used,
+         gpu_optimal_limit: gpu_optimal,
++        // The rest of the layout is not tracked: zeros, not what the title's
++        // stack held.
++        title_used_peak: PEAK.fetch_max(used, Ordering::Relaxed).max(used),
+         ..Default::default()
+     };
+     // What the title is told, logged at the first asking and at every
+@@ -3078,9 +3094,36 @@ mod tests {
+ 
+     #[test]
+     fn statistics_have_the_console_layout() {
+-        assert_eq!(size_of::<WorkingSet>(), 0x50);
++        assert_eq!(size_of::<WorkingSet>(), 120);
+         assert_eq!(size_of::<BasicInformation>(), 0x40);
+         assert_eq!(std::mem::offset_of!(WorkingSet, gpu_optimal_limit), 0x28);
++        assert_eq!(std::mem::offset_of!(WorkingSet, kernel_pool_used), 0x48);
++        assert_eq!(std::mem::offset_of!(WorkingSet, direct_storage_used), 0x50);
++        assert_eq!(std::mem::offset_of!(WorkingSet, title_used_peak), 0x58);
++        assert_eq!(std::mem::offset_of!(WorkingSet, gpu_page_table_size), 0x60);
++        assert_eq!(std::mem::offset_of!(WorkingSet, reserved), 0x68);
++    }
++
++    /// Every byte of the 120 the title passes is written: what the stack
++    /// held there before is gone, and the peak is never under the use.
++    #[test]
++    fn statistics_fill_the_whole_structure() {
++        // 128 bytes of a pattern, the structure at the start (aligned).
++        let mut raw = [0xa5a5_a5a5_a5a5_a5a5_usize; 16];
++        let at = raw.as_mut_ptr().cast::<WorkingSet>();
++        assert_eq!(XMemGetWorkingSetStatistics(0x2000_0001, at), 1);
++        // SAFETY: filled in above; plain data.
++        let stats = unsafe { at.read() };
++        // SAFETY: the same 128 bytes as bytes.
++        let raw = unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), 128) };
++        assert!(raw[120..].iter().all(|&b| b == 0xa5), "nothing written past 120 bytes");
++        assert!(stats.title_used > 0);
++        assert!(stats.title_used_peak >= stats.title_used);
++        assert_eq!((stats.direct_storage_used, stats.frame_preserve_buffer), (0, 0));
++        assert_eq!((stats.gpu_page_table_size, stats.cpu_page_table_size), (0, 0));
++        assert_eq!(stats.reserved, [0, 0]);
++        // The pattern is gone from the fields the old layout did not write.
++        assert!(raw[0x50..0x58].iter().all(|&b| b == 0));
+     }
+ 
+     #[test]

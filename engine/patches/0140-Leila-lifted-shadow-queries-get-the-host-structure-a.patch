@@ -1,0 +1,54 @@
+From 46e2fb28aa033e9805ce1419c27ef09a3850d58c Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 00:36:53 +0000
+Subject: [PATCH 140/156] Leila: lifted shadow queries get the host structure
+ at their root SRV, an empty one until it is built (VICTORY_RT_LEVEL=1; unset:
+ as before)
+
+The binding the three pieces left open: at a draw or dispatch whose program reads a structure at t230.., the host structure of the console structure the title's table names is bound (kept on the list); until it is built the empty structure is (every ray misses), and with no manager the dispatch is dropped. Ported from upstream VIctory-NVIDIA PR #3706.
+---
+ crates/victory-gpu/src/draw.rs | 31 +++++++++++++++++++++++++++++++
+ 1 file changed, 31 insertions(+)
+
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 6aba8556..ec850481 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -2569,6 +2569,37 @@ impl State {
+                         }
+                         continue;
+                     }
++                    #[cfg(windows)]
++                    if srv
++                        && crate::rt::enabled()
++                        && (victory_shader::emit::SLOT_TLAS_BASE..=victory_shader::emit::SLOT_TLAS_MAX).contains(&slot)
++                    {
++                        // Ours (`VICTORY_RT_LEVEL`): the host structure of the console structure whose
++                        // address is in the buffer descriptor the title's table holds there; an empty
++                        // structure until it is built (every ray misses, nothing hangs). No manager: the
++                        // dispatch is dropped. (Ported from upstream VIctory-NVIDIA PR #3706.)
++                        let console_va = t
++                            .host
++                            .ray_queries
++                            .tlas_srvs
++                            .iter()
++                            .find(|&&(s, _, _)| s == slot)
++                            .map_or(0, |&(_, table, dword)| self.view_address(compute, table, dword));
++                        let gpu = crate::hwrt::tlas_gpu_va(list, console_va);
++                        if gpu == 0 {
++                            once!(slot, "a ray query without hardware ray tracing on: the dispatch is dropped");
++                            return false;
++                        }
++                        // SAFETY: an open list; `tlas_gpu_va` keeps the host structure on it.
++                        unsafe {
++                            if compute {
++                                l.SetComputeRootShaderResourceView(param, gpu);
++                            } else {
++                                l.SetGraphicsRootShaderResourceView(param, gpu);
++                            }
++                        }
++                        continue;
++                    }
+                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
+                     let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
+                     else {

@@ -1,7 +1,7 @@
-From a9bc643a904e74f52595e7ea50e5198561bc73ca Mon Sep 17 00:00:00 2001
+From 3624779056f2eb18ee94db4b337e532eecbc16b6 Mon Sep 17 00:00:00 2001
 From: ALi <159044754+tshadofr@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 04:47:05 +0300
-Subject: [PATCH 07/19] Leila: refresh checks batched, sweeps every 15 s,
+Subject: [PATCH 007/156] Leila: refresh checks batched, sweeps every 15 s,
  page-file growth as commit left, frame-time spread
 
 None of these touches the translator, so cached translations stay valid.
@@ -27,7 +27,7 @@ Tests: victory-gpu watch 48, shadow 37, residency 4 passed.
  5 files changed, 371 insertions(+), 32 deletions(-)
 
 diff --git a/crates/victory-gpu/Cargo.toml b/crates/victory-gpu/Cargo.toml
-index 2b4c5b0..1ffff95 100644
+index 2b4c5b00..1ffff952 100644
 --- a/crates/victory-gpu/Cargo.toml
 +++ b/crates/victory-gpu/Cargo.toml
 @@ -30,7 +30,7 @@ diagnostics = []
@@ -40,7 +40,7 @@ index 2b4c5b0..1ffff95 100644
      "Win32_Graphics_Direct3D",
      "Win32_Graphics_Direct3D_Fxc",
 diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
-index 0ea3ad3..59b3693 100644
+index 0ea3ad31..59b3693b 100644
 --- a/crates/victory-gpu/src/host.rs
 +++ b/crates/victory-gpu/src/host.rs
 @@ -6433,7 +6433,7 @@ impl Host {
@@ -173,7 +173,7 @@ index 0ea3ad3..59b3693 100644
          let adapter = self.adapter.as_ref()?;
          let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
 diff --git a/crates/victory-gpu/src/residency.rs b/crates/victory-gpu/src/residency.rs
-index 0e701e5..b0492f3 100644
+index 0e701e5d..b0492f3d 100644
 --- a/crates/victory-gpu/src/residency.rs
 +++ b/crates/victory-gpu/src/residency.rs
 @@ -15,6 +15,153 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
@@ -367,7 +367,7 @@ index 0e701e5..b0492f3 100644
      fn bake_and_lookahead_leave_room_for_live_game_allocations() {
          for (commit, bake, lookahead, growth) in [
 diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
-index a315d2d..91d8bba 100644
+index a315d2d4..91d8bbab 100644
 --- a/crates/victory-gpu/src/shadow.rs
 +++ b/crates/victory-gpu/src/shadow.rs
 @@ -16,7 +16,7 @@
@@ -580,7 +580,7 @@ index a315d2d..91d8bba 100644
  
  struct Entry {
 diff --git a/crates/victory-gpu/src/watch.rs b/crates/victory-gpu/src/watch.rs
-index 1e63f34..f958cc4 100644
+index 1e63f343..f958cc4c 100644
 --- a/crates/victory-gpu/src/watch.rs
 +++ b/crates/victory-gpu/src/watch.rs
 @@ -750,29 +750,49 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve

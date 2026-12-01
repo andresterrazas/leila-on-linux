@@ -1,7 +1,7 @@
-From ace30a72e52db13c8be458348df59e5e46c6f29f Mon Sep 17 00:00:00 2001
+From 6683fd7787ae968baffd86076a73d9dc9164d341 Mon Sep 17 00:00:00 2001
 From: ALi <159044754+tshadofr@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 14:48:47 +0300
-Subject: [PATCH 26/28] Leila: buffer copy-back runs compared with the AVX2
+Subject: [PATCH 026/156] Leila: buffer copy-back runs compared with the AVX2
  routine
 
 ---

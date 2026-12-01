@@ -1,7 +1,7 @@
-From 0de838335091b789009d08cfb57b26fe2eb16c11 Mon Sep 17 00:00:00 2001
+From 18185f1161e4063cfd6f8c5f8e4374b42f92e885 Mon Sep 17 00:00:00 2001
 From: ALi <159044754+tshadofr@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 04:02:07 +0300
-Subject: [PATCH 04/19] Leila: open water without dark patches, the card kept
+Subject: [PATCH 004/156] Leila: open water without dark patches, the card kept
  under its memory budget
 
 On 32-lane hosts each lane of the water light's tile lists
@@ -28,7 +28,7 @@ A "texture blocks:" line reports it. VICTORY_POOL_GATE=0 turns it off.
  create mode 100644 crates/victory-shader/src/emit/water_tile_slots.rs
 
 diff --git a/apps/victory/src/play.rs b/apps/victory/src/play.rs
-index f57d942..b330887 100644
+index f57d942f..b3308871 100644
 --- a/apps/victory/src/play.rs
 +++ b/apps/victory/src/play.rs
 @@ -106,6 +106,10 @@ const SETTINGS: &[(&str, &str)] = &[
@@ -43,7 +43,7 @@ index f57d942..b330887 100644
      ("VICTORY_AMBIENT", "0.8"),
      ("VICTORY_AMBIENT_AIR", "1.5"),
 diff --git a/apps/victory/src/translate.rs b/apps/victory/src/translate.rs
-index a86ab3e..781851c 100644
+index a86ab3e6..781851c3 100644
 --- a/apps/victory/src/translate.rs
 +++ b/apps/victory/src/translate.rs
 @@ -546,10 +546,14 @@ fn translate(
@@ -63,7 +63,7 @@ index a86ab3e..781851c 100644
      // has them (`.cdxil`), to work on a translator gap offline
      let dump = std::env::var_os("VICTORY_FAIL_DUMP");
 diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
-index 9966234..65fd5dc 100644
+index 9966234a..65fd5dc4 100644
 --- a/crates/victory-gpu/src/draw.rs
 +++ b/crates/victory-gpu/src/draw.rs
 @@ -876,6 +876,11 @@ pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
@@ -107,7 +107,7 @@ index 9966234..65fd5dc 100644
              // from another level) goes on doing so until the upload of what
              // the new one shows has run.
 diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
-index a6af7b8..0ea3ad3 100644
+index a6af7b87..0ea3ad31 100644
 --- a/crates/victory-gpu/src/host.rs
 +++ b/crates/victory-gpu/src/host.rs
 @@ -10291,7 +10291,7 @@ impl Meter {
@@ -159,7 +159,7 @@ index a6af7b8..0ea3ad3 100644
                  }
                  let [looks, mapped, same, staged, all, made, views] =
 diff --git a/crates/victory-gpu/src/memory.rs b/crates/victory-gpu/src/memory.rs
-index 949c02d..6304e13 100644
+index 949c02da..6304e13a 100644
 --- a/crates/victory-gpu/src/memory.rs
 +++ b/crates/victory-gpu/src/memory.rs
 @@ -508,12 +508,15 @@ impl Memory {
@@ -182,7 +182,7 @@ index 949c02d..6304e13 100644
      }
  
 diff --git a/crates/victory-gpu/src/pool.rs b/crates/victory-gpu/src/pool.rs
-index f94df04..2e7a352 100644
+index f94df048..2e7a352c 100644
 --- a/crates/victory-gpu/src/pool.rs
 +++ b/crates/victory-gpu/src/pool.rs
 @@ -90,6 +90,155 @@ pub(crate) fn on() -> bool {
@@ -711,7 +711,7 @@ index f94df04..2e7a352 100644
      /// before; its staging piece begins as zeros.
      #[test]
 diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
-index 597ede5..85619f1 100644
+index 597ede59..85619f14 100644
 --- a/crates/victory-gpu/src/resource.rs
 +++ b/crates/victory-gpu/src/resource.rs
 @@ -1768,7 +1768,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
@@ -1023,7 +1023,7 @@ index 597ede5..85619f1 100644
      fn room_for_targets_is_given_up_once_they_settle() {
          const MIB: u64 = 1 << 20;
 diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
-index fb323a5..a315d2d 100644
+index fb323a53..a315d2d4 100644
 --- a/crates/victory-gpu/src/shadow.rs
 +++ b/crates/victory-gpu/src/shadow.rs
 @@ -620,7 +620,8 @@ pub(crate) fn window_line() {
@@ -1083,7 +1083,7 @@ index fb323a5..a315d2d 100644
  static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
  
 diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
-index 5f0d025..3c9967b 100644
+index 5f0d025d..3c9967b5 100644
 --- a/crates/victory-shader/src/emit/mod.rs
 +++ b/crates/victory-shader/src/emit/mod.rs
 @@ -113,6 +113,7 @@ mod waterfall_tests;
@@ -1132,7 +1132,7 @@ index 5f0d025..3c9967b 100644
      // failure is reported after the earlier stages').
 diff --git a/crates/victory-shader/src/emit/water_tile_slots.rs b/crates/victory-shader/src/emit/water_tile_slots.rs
 new file mode 100644
-index 0000000..1207372
+index 00000000..1207372a
 --- /dev/null
 +++ b/crates/victory-shader/src/emit/water_tile_slots.rs
 @@ -0,0 +1,164 @@

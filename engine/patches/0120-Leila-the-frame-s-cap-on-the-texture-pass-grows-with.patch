@@ -1,0 +1,234 @@
+From 60d3ffead0f3fc885a2ae9e839c147327f294fd2 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 22:19:16 +0000
+Subject: [PATCH 120/156] Leila: the frame's cap on the texture pass grows with
+ the backlog (VICTORY_TEXSPK_ADAPT=0: as before)
+
+The runs of the pass over textures picked by index in a frame together took at most VICTORY_TEXSPK_PASS_MS (8 in the launcher). In a busy stretch 133-142 of some 170 runs in 5 seconds stopped at that time with 300-800 slots due, the oldest 8-11 frames old.
+
+The cap now rises at once to what the slots due with no upload yet ask for: the configured cap up to 64 of them, four times it (32 ms at most, twice it on a machine short of memory) from 512, in a line between. It comes down a quarter of the way a frame once 8 frames in a row asked for less, and never within a frame. The 5 s line says the cap now, its highest, and the backlog. Unit tests of the cap function.
+---
+ crates/victory-gpu/src/draw.rs | 156 +++++++++++++++++++++++++++++++++
+ crates/victory-gpu/src/host.rs |  14 ++-
+ 2 files changed, 169 insertions(+), 1 deletion(-)
+
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index da154122..457b5a86 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -3770,6 +3770,10 @@ impl State {
+                 if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
+                     PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
+                 }
++                // The cap grows with the slots due that had no upload yet
++                // (`VICTORY_TEXSPK_ADAPT=0`: the configured one).
++                let backlog = known.iter().take(on_time).filter(|k| k.is_none()).count();
++                let cap = texspk_cap_now(cap, backlog, on_time, frame);
+                 pass_span_left(span, cap, PASS_FRAME_NANOS.load(Ordering::Relaxed))
+             }
+             _ => span,
+@@ -6848,6 +6852,107 @@ fn texspk_pass_ms() -> Option<u64> {
+     })
+ }
+ 
++/// Whether the frame's cap grows with the backlog of textures
++/// (`VICTORY_TEXSPK_ADAPT=0`: the configured cap, as before).
++fn texspk_adapt() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXSPK_ADAPT").is_none_or(|v| v != "0"))
++}
++
++/// Slots due that had no upload yet: from this many the frame's cap begins
++/// to grow, and at [`CAP_FULL`] it is at its ceiling.
++const CAP_LOW: usize = 64;
++const CAP_FULL: usize = 512;
++/// Frames of a backlog under what the cap is for, before it comes down.
++const CAP_CALM_FRAMES: u32 = 8;
++
++/// The most the frame's cap grows to: four times the configured one (twice
++/// on a machine short of memory) and 32 ms at most, never under it.
++fn cap_ceiling(base_ms: u64, limited: bool) -> u64 {
++    (base_ms * if limited { 2 } else { 4 }).min(32).max(base_ms)
++}
++
++/// The frame's cap of the pass over textures picked by index as it stands:
++/// milliseconds, the frames in a row the backlog asked for less, and the
++/// frame it was last looked at in (`0`: not started).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct PassCap {
++    ms: u64,
++    calm: u32,
++    frame: u64,
++}
++
++impl PassCap {
++    /// In a word: 16 bits of milliseconds, 16 of calm frames, the frame's
++    /// low 32 bits.
++    fn pack(self) -> u64 {
++        self.ms.min(0xffff) << 48 | u64::from(self.calm.min(0xffff)) << 32 | (self.frame & 0xffff_ffff)
++    }
++
++    fn unpack(word: u64) -> PassCap {
++        PassCap { ms: word >> 48, calm: (word >> 32 & 0xffff) as u32, frame: word & 0xffff_ffff }
++    }
++}
++
++/// The cap a backlog of `backlog` slots asks for between `base_ms` and
++/// `ceiling_ms`: the configured one up to [`CAP_LOW`] of them, the ceiling
++/// from [`CAP_FULL`], in a line between.
++fn cap_wanted(base_ms: u64, ceiling_ms: u64, backlog: usize) -> u64 {
++    let over = backlog.clamp(CAP_LOW, CAP_FULL) - CAP_LOW;
++    let range = (CAP_FULL - CAP_LOW) as u64;
++    base_ms + ((ceiling_ms - base_ms) * over as u64).div_ceil(range)
++}
++
++/// What the cap is in `frame` when a backlog of `backlog` slots was found:
++/// up at once to what the backlog asks, and down one step (a quarter of
++/// the way from the configured cap to the ceiling) a frame once
++/// [`CAP_CALM_FRAMES`] frames in a row asked for less. A frame's later runs
++/// of the pass never lower it.
++fn adapt_cap(was: PassCap, base_ms: u64, ceiling_ms: u64, backlog: usize, frame: u64) -> PassCap {
++    let wanted = cap_wanted(base_ms, ceiling_ms, backlog);
++    let now = was.ms.clamp(base_ms, ceiling_ms);
++    let same_frame = was.frame == (frame & 0xffff_ffff) && was.ms != 0;
++    if wanted >= now {
++        return PassCap { ms: wanted, calm: 0, frame };
++    }
++    if same_frame {
++        return PassCap { ms: now, ..was };
++    }
++    let calm = was.calm.saturating_add(1);
++    if calm < CAP_CALM_FRAMES {
++        return PassCap { ms: now, calm, frame };
++    }
++    let step = ((ceiling_ms - base_ms) / 4).max(1);
++    PassCap { ms: wanted.max(now.saturating_sub(step)), calm, frame }
++}
++
++static PASS_CAP: AtomicU64 = AtomicU64::new(0);
++/// For the 5 s line: the cap now, the highest since the last line, the
++/// most slots due that had no upload yet, and the most slots due.
++pub(crate) static PASS_CAP_SEEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
++
++/// The cap of this frame's runs of the pass, `base_ms` configured, for a
++/// backlog of `backlog` slots due that had no upload yet (of `due` in all).
++fn texspk_cap_now(base_ms: u64, backlog: usize, due: usize, frame: u64) -> u64 {
++    let ms = if texspk_adapt() {
++        let ceiling = cap_ceiling(base_ms, crate::residency::limited_host_ram());
++        let mut now = base_ms;
++        let _ = PASS_CAP.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
++            let next = adapt_cap(PassCap::unpack(word), base_ms, ceiling, backlog, frame);
++            now = next.ms;
++            Some(next.pack())
++        });
++        now
++    } else {
++        base_ms
++    };
++    PASS_CAP_SEEN[0].store(ms, Ordering::Relaxed);
++    PASS_CAP_SEEN[1].fetch_max(ms, Ordering::Relaxed);
++    PASS_CAP_SEEN[2].fetch_max(backlog as u64, Ordering::Relaxed);
++    PASS_CAP_SEEN[3].fetch_max(due as u64, Ordering::Relaxed);
++    ms
++}
++
+ /// A run's time within the frame's cap of `cap_ms` milliseconds when the
+ /// frame's runs took `spent_ns` nanoseconds already: no more than `span`.
+ fn pass_span_left(span: std::time::Duration, cap_ms: u64, spent_ns: u64) -> std::time::Duration {
+@@ -6872,6 +6977,57 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
+ mod tests {
+     use super::staging_budget_per_frame;
+ 
++    #[test]
++    fn the_texspk_cap_grows_with_the_backlog_and_comes_down_slowly() {
++        use super::{CAP_CALM_FRAMES, CAP_FULL, CAP_LOW, PassCap, adapt_cap, cap_ceiling, cap_wanted};
++        // 8 ms configured: 32 at most, and 16 on a machine short of memory;
++        // a configured cap over the ceiling stays.
++        assert_eq!((cap_ceiling(8, false), cap_ceiling(8, true)), (32, 16));
++        assert_eq!((cap_ceiling(2, false), cap_ceiling(40, false)), (8, 40));
++        // The line between: the configured cap to CAP_LOW, the ceiling from CAP_FULL.
++        assert_eq!(cap_wanted(8, 32, 0), 8);
++        assert_eq!(cap_wanted(8, 32, CAP_LOW), 8);
++        assert_eq!(cap_wanted(8, 32, CAP_FULL), 32);
++        assert_eq!(cap_wanted(8, 32, 100_000), 32);
++        let mid = cap_wanted(8, 32, (CAP_LOW + CAP_FULL) / 2);
++        assert!((19..=21).contains(&mid), "{mid}");
++        let all: Vec<u64> = (0..2000).map(|n| cap_wanted(8, 32, n)).collect();
++        assert!(all.windows(2).all(|w| w[0] <= w[1]) && all.iter().all(|c| (8..=32).contains(c)));
++        // Configured is also the answer when there is no room to grow.
++        assert_eq!(cap_wanted(8, 8, 1000), 8);
++        // A backlog raises it at once, in the frame's later runs too.
++        let mut cap = PassCap { ms: 0, calm: 0, frame: 0 };
++        cap = adapt_cap(cap, 8, 32, 0, 1);
++        assert_eq!(cap.ms, 8);
++        cap = adapt_cap(cap, 8, 32, 600, 2);
++        assert_eq!(cap.ms, 32);
++        // A calmer backlog does not lower it within the frame, nor at once.
++        cap = adapt_cap(cap, 8, 32, 0, 2);
++        assert_eq!(cap.ms, 32);
++        for frame in 3..3 + u64::from(CAP_CALM_FRAMES) - 1 {
++            cap = adapt_cap(cap, 8, 32, 0, frame);
++            assert_eq!(cap.ms, 32, "frame {frame}");
++        }
++        // Then a step a frame (6 ms) down to the configured one, and no lower.
++        let mut seen = Vec::new();
++        for frame in 100..110 {
++            cap = adapt_cap(cap, 8, 32, 0, frame);
++            seen.push(cap.ms);
++        }
++        assert_eq!(seen, [26, 20, 14, 8, 8, 8, 8, 8, 8, 8]);
++        // A backlog in the middle of the way down stops the fall there, and
++        // a bigger one raises it again; calm starts over.
++        let mut cap = PassCap { ms: 32, calm: CAP_CALM_FRAMES, frame: 1 };
++        cap = adapt_cap(cap, 8, 32, 200, 2);
++        assert_eq!(cap.ms, 26.max(cap_wanted(8, 32, 200)));
++        cap = adapt_cap(cap, 8, 32, 400, 3);
++        assert_eq!((cap.ms, cap.calm), (cap_wanted(8, 32, 400), 0));
++        // Packed in a word and back.
++        for cap in [PassCap { ms: 32, calm: 5, frame: 77 }, PassCap { ms: 8, calm: 0, frame: 0xffff_ffff }] {
++            assert_eq!(PassCap::unpack(cap.pack()), cap);
++        }
++    }
++
+     #[test]
+     fn a_frames_pass_runs_share_the_texspk_cap() {
+         use super::pass_span_left;
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 9c6f9f19..65763748 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -11302,6 +11302,12 @@ impl Meter {
+                 let waits = crate::descriptor::LOCK_WAITS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) / 1_000_000);
+                 let passes = crate::draw::HEAP_TEXTURE_PASSES.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+                 let slots = crate::draw::HEAP_TEXTURE_SLOTS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
++                let cap = [
++                    crate::draw::PASS_CAP_SEEN[0].load(Ordering::Relaxed),
++                    crate::draw::PASS_CAP_SEEN[1].swap(0, Ordering::Relaxed),
++                    crate::draw::PASS_CAP_SEEN[2].swap(0, Ordering::Relaxed),
++                    crate::draw::PASS_CAP_SEEN[3].swap(0, Ordering::Relaxed),
++                ];
+                 if all > 0 {
+                     tracing::info!(
+                         "the pass over textures picked by index, in the last 5 seconds: {all} ms in all, of them {looks} ms looking \
+@@ -11342,7 +11348,9 @@ impl Meter {
+                          {n_early} early ({} ms), {n_bake} before bakes ({} ms), {at_time} stopped at their time, {at_bytes} at their \
+                          bytes; slots taken {}: {} looked at again and unchanged, {} memory not there, {} no more of it there, \
+                          {} nothing to bring up to date, {} held back for room, {} the same as their host copy, {} uploaded \
+-                         ahead, {} uploaded in the pass's list, {} read through tables",
++                         ahead, {} uploaded in the pass's list, {} read through tables; the frame's cap on its runs: {} ms now \
++                         ({} at most in these 5 seconds; VICTORY_TEXSPK_ADAPT=0: fixed), backlog at most {} slots due with no upload \
++                         yet and {} due in all",
+                         rest.saturating_sub(queue + records + prints + ahead + shown + whole + checks),
+                         waits[0],
+                         waits[1],
+@@ -11361,6 +11369,10 @@ impl Meter {
+                         slots[7],
+                         slots[8],
+                         slots[9],
++                        cap[0],
++                        cap[1],
++                        cap[2],
++                        cap[3],
+                     );
+                 }
+                 let shown = crate::draw::HEAP_TEXTURE_SHOWN.each_ref().map(|n| n.swap(0, Ordering::Relaxed));

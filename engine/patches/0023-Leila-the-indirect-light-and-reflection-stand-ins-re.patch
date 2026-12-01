@@ -1,8 +1,8 @@
-From 721f7b16e751d1d97ff9c5b8ad9998ebdc79aa30 Mon Sep 17 00:00:00 2001
+From ba0f94e1f4e197ab9e290634cdc021ba4435e14b Mon Sep 17 00:00:00 2001
 From: ALi <159044754+tshadofr@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 14:26:31 +0300
-Subject: [PATCH 23/25] Leila: the indirect-light and reflection stand-ins read
- their depth in a valid state and type
+Subject: [PATCH 023/156] Leila: the indirect-light and reflection stand-ins
+ read their depth in a valid state and type
 
 ---
  crates/victory-gpu/src/ambient.rs |  5 ++++-

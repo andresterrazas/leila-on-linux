@@ -1,7 +1,7 @@
-From c3b6cc81e0c13588678494ef33166d078831b221 Mon Sep 17 00:00:00 2001
+From 1687ece771d4778e361b243950b2b3e67fda8990 Mon Sep 17 00:00:00 2001
 From: ALi <159044754+tshadofr@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 07:12:06 +0300
-Subject: [PATCH 08/19] Leila: paired wave64 form as the last one tried on
+Subject: [PATCH 008/156] Leila: paired wave64 form as the last one tried on
  32-lane cards
 
 One host thread runs two console lanes, so a console wave of 64 is one
@@ -50,7 +50,7 @@ Tests: victory-shader 309 passed, 0 failed.
  create mode 100644 crates/victory-shader/src/emit/wave64_after_loop.rs
 
 diff --git a/crates/victory-gpu/src/shader_cache.rs b/crates/victory-gpu/src/shader_cache.rs
-index 39687d8..9a518f0 100644
+index 39687d8b..9a518f00 100644
 --- a/crates/victory-gpu/src/shader_cache.rs
 +++ b/crates/victory-gpu/src/shader_cache.rs
 @@ -81,6 +81,8 @@ fn build() -> [u8; 32] {
@@ -63,7 +63,7 @@ index 39687d8..9a518f0 100644
              bytes.extend_from_slice(name.as_bytes());
              bytes.push(b'=');
 diff --git a/crates/victory-shader/src/emit/bitcode.rs b/crates/victory-shader/src/emit/bitcode.rs
-index 18e0a31..bfa7311 100644
+index 18e0a31d..bfa7311d 100644
 --- a/crates/victory-shader/src/emit/bitcode.rs
 +++ b/crates/victory-shader/src/emit/bitcode.rs
 @@ -108,6 +108,9 @@ pub(crate) enum Cast {
@@ -89,7 +89,7 @@ index 18e0a31..bfa7311 100644
  
  impl Module {
 diff --git a/crates/victory-shader/src/emit/host.rs b/crates/victory-shader/src/emit/host.rs
-index d62706b..e801339 100644
+index d62706bf..e8013391 100644
 --- a/crates/victory-shader/src/emit/host.rs
 +++ b/crates/victory-shader/src/emit/host.rs
 @@ -169,6 +169,34 @@ mod adapter_tests {
@@ -226,7 +226,7 @@ index d62706b..e801339 100644
  }
 diff --git a/crates/victory-shader/src/emit/loop_regions.rs b/crates/victory-shader/src/emit/loop_regions.rs
 new file mode 100644
-index 0000000..9f93cc1
+index 00000000..9f93cc1a
 --- /dev/null
 +++ b/crates/victory-shader/src/emit/loop_regions.rs
 @@ -0,0 +1,51 @@
@@ -282,7 +282,7 @@ index 0000000..9f93cc1
 +    loops.into_values().collect()
 +}
 diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
-index 92beac7..48513de 100644
+index 92beac77..48513de7 100644
 --- a/crates/victory-shader/src/emit/lower.rs
 +++ b/crates/victory-shader/src/emit/lower.rs
 @@ -25,6 +25,12 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
@@ -1331,7 +1331,7 @@ index 92beac7..48513de 100644
 +    }
  }
 diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
-index f58a9b4..0bc93f6 100644
+index f58a9b48..0bc93f68 100644
 --- a/crates/victory-shader/src/emit/mod.rs
 +++ b/crates/victory-shader/src/emit/mod.rs
 @@ -394,6 +394,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
@@ -1666,7 +1666,7 @@ index f58a9b4..0bc93f6 100644
  /// together where cross-lane code depends on the wave ([`emit_program`]):
 diff --git a/crates/victory-shader/src/emit/paired.rs b/crates/victory-shader/src/emit/paired.rs
 new file mode 100644
-index 0000000..a305f7d
+index 00000000..a305f7d0
 --- /dev/null
 +++ b/crates/victory-shader/src/emit/paired.rs
 @@ -0,0 +1,560 @@
@@ -2232,7 +2232,7 @@ index 0000000..a305f7d
 +}
 diff --git a/crates/victory-shader/src/emit/paired_fp32.rs b/crates/victory-shader/src/emit/paired_fp32.rs
 new file mode 100644
-index 0000000..1dcf866
+index 00000000..1dcf8666
 --- /dev/null
 +++ b/crates/victory-shader/src/emit/paired_fp32.rs
 @@ -0,0 +1,402 @@
@@ -2639,7 +2639,7 @@ index 0000000..1dcf866
 +    }
 +}
 diff --git a/crates/victory-shader/src/emit/wave.rs b/crates/victory-shader/src/emit/wave.rs
-index 56f981b..2253413 100644
+index 56f981bd..22534135 100644
 --- a/crates/victory-shader/src/emit/wave.rs
 +++ b/crates/victory-shader/src/emit/wave.rs
 @@ -254,7 +254,7 @@ fn dpp_lane(d: Dpp, l: u32) -> Option<(u32, bool, bool)> {
@@ -2777,7 +2777,7 @@ index 56f981b..2253413 100644
                      out_hi[l] = if exec >> l & 1 != 0 { rh } else { old_hi[l] };
 diff --git a/crates/victory-shader/src/emit/wave64_after_loop.rs b/crates/victory-shader/src/emit/wave64_after_loop.rs
 new file mode 100644
-index 0000000..dbb17fa
+index 00000000..dbb17fa3
 --- /dev/null
 +++ b/crates/victory-shader/src/emit/wave64_after_loop.rs
 @@ -0,0 +1,1018 @@
@@ -3800,7 +3800,7 @@ index 0000000..dbb17fa
 +    }
 +}
 diff --git a/crates/victory-shader/src/emit/wave64_tests.rs b/crates/victory-shader/src/emit/wave64_tests.rs
-index 11fd461..ffb98af 100644
+index 11fd4616..ffb98af4 100644
 --- a/crates/victory-shader/src/emit/wave64_tests.rs
 +++ b/crates/victory-shader/src/emit/wave64_tests.rs
 @@ -534,7 +534,7 @@ fn a_wave_or_inside(skip: u32, name: &str) {

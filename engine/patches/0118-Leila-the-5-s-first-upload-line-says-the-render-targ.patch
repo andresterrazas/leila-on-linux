@@ -1,0 +1,67 @@
+From 34bf810f6bf0c6858153379e86fe64a8bf886ad8 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 22:03:34 +0000
+Subject: [PATCH 118/156] Leila: the 5 s first-upload line says the render
+ targets, the room kept for them, the frame-generation reserve and the
+ textures refused for room (logging only: no switch changes)
+
+Added to the first-upload room decisions line: what the render targets hold
+now, what is kept for them and what they are taken to come to, the
+frame-generation reserve in use and whether it is measured, adapted, fixed
+or the default, and how many textures picked by index found no room
+(HEAP_TEXTURES_FULL) since the last line. That count was only in the
+diagnostics.
+---
+ crates/victory-gpu/src/host.rs     | 12 +++++++++++-
+ crates/victory-gpu/src/resource.rs |  8 ++++++++
+ 2 files changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 124909af..9c6f9f19 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -11276,6 +11276,13 @@ impl Meter {
+                     );
+                 }
+                 let first_full = crate::draw::HEAP_TEXTURES_FIRST_FULL.swap(0, Ordering::Relaxed);
++                // Textures picked by index that found no room (they draw the
++                // stand-in), since the last line, and what the room is made of.
++                static FULL_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++                let full_total = crate::draw::HEAP_TEXTURES_FULL.load(Ordering::Relaxed);
++                let full = full_total.saturating_sub(FULL_SEEN.swap(full_total, Ordering::Relaxed));
++                let [targets_now, targets_kept, targets_most] = crate::resource::targets_terms();
++                let (reserve, reserve_how) = crate::resource::framegen_reserve_now();
+                 let [allow, explicit, no_memory, allowance_off, filled, whole, capped, reserved] =
+                     crate::resource::first_upload_reasons();
+                 tracing::info!(
+@@ -11283,7 +11290,10 @@ impl Meter {
+                      first-upload room decisions: {allow} allowed, {explicit} refused by an explicit byte limit, {no_memory} without memory info, \
+                      {allowance_off} with the allowance off, {filled} at the texture-copy ceiling, {whole} at the whole-card budget, \
+                      {capped} at the room line plus slack (or the frame-generation reserve), \
+-                     {reserved} at the frame-generation reserve (a hard limit)"
++                     {reserved} at the frame-generation reserve (a hard limit); render targets {targets_now} MB now, \
++                     {targets_kept} MB kept for them (taken to come to {targets_most} MB); frame-generation reserve {} MB ({reserve_how}); \
++                     textures picked by index refused for want of room since the last line: {full}",
++                    reserve >> 20
+                 );
+                 let [looks, mapped, same, staged, all, made, views] =
+                     [0, 1, 2, 3, 4, 5, 6].map(|i| crate::draw::HEAP_TEXTURE_NANOS[i].swap(0, Ordering::Relaxed) / 1_000_000);
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index 233a4f3c..16a76331 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -2869,6 +2869,14 @@ fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
+     }
+ }
+ 
++/// For the log: what the render targets hold now, what is kept for them
++/// ([`targets_room_kept`]) and what they are taken to come to
++/// ([`targets_most`]), in MB.
++#[cfg(windows)]
++pub(crate) fn targets_terms() -> [u64; 3] {
++    [targets_now(), targets_room_kept(), targets_most()].map(|bytes| bytes >> 20)
++}
++
+ /// What [`room`] weighs now, in MB, for the log: the card's budget, its
+ /// use, the free part of the texture blocks, what is kept for card copies
+ /// of title buffers and for render targets, and the line; then what it

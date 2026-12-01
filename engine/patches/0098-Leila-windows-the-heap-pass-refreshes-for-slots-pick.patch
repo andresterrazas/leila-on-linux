@@ -1,0 +1,62 @@
+From 9f7e9e463c803f3f89cd237504083a63692b3c84 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 19:02:19 +0000
+Subject: [PATCH 098/156] Leila: windows the heap pass refreshes for slots
+ picked by index count as used (VICTORY_HEAP_WINDOWS_USED=0: old behaviour)
+
+The pass over the heap (`heap_buffer_pass`, draw.rs) keeps the host copies it found for slots that shaders pick by index from pass to pass and looks a slot up again only when it is written. Windows read only through the heap therefore never had their use stamp refreshed by a draw, looked cold to the idle sweep (`let_go_idle`) however often the mesh shaders read them, and stayed in the PC's memory, read over PCIe. Upstream measured 266 such windows (1,140 MB) on an 8 GB card.
+
+Now `shadow::heap_used` stamps a window as used once per copy per pass, as a draw naming it does. VICTORY_HEAP_WINDOWS_USED=0 leaves it out. More windows will be wanted on the card; on 12 GB the slot eviction (0094 and after) is what keeps that in bounds.
+
+Ported from upstream VIctory-NVIDIA PR #4036 (trustno1-coder), only its heap_used part (not VICTORY_PIPELINE_WAIT_ALL), adapted to this base: Leila's shadows have no frame counter, so only the use stamp is set.
+---
+ crates/victory-gpu/src/draw.rs   |  5 ++++-
+ crates/victory-gpu/src/shadow.rs | 19 +++++++++++++++++++
+ 2 files changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 5fcac674..da154122 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -1622,7 +1622,10 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
+     for (shadow, from, to) in ranges.ranges() {
+         views += 1;
+         let key = std::sync::Arc::as_ptr(shadow) as usize;
+-        let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
++        let span = spans.entry(key).or_insert_with(|| {
++            crate::shadow::heap_used(shadow);
++            (shadow.clone(), *from, *to)
++        });
+         span.1 = span.1.min(*from);
+         span.2 = span.2.max(*to);
+     }
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index a8fcc432..050480ba 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -6626,6 +6626,25 @@ static BY_ADDRESS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+ /// Copies of title memory outside buffers, by (start, length).
+ static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
+ 
++/// A window the pass over the heap brought up to date for slots that shaders
++/// pick by index (`draw.rs`, `heap_buffer_pass`) counts as asked for in this
++/// frame, as one a draw names does ([`loose`]'s note). The pass keeps the
++/// copies it found from pass to pass and looks a slot up again only when it
++/// is written, so without this the windows read only through the heap looked
++/// cold to [`let_go_idle`] however often the mesh shaders read them (upstream
++/// issue 4036: 266 windows, 1,140 MB, all left in the PC's memory).
++/// `VICTORY_HEAP_WINDOWS_USED=0` leaves it out.
++pub(crate) fn heap_used(shadow: &Shadow) {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_WINDOWS_USED").is_none_or(|v| v != "0")) || !shadow.window {
++        return;
++    }
++    let now = crate::host::moment();
++    if shadow.used.load(Ordering::Relaxed) != now {
++        shadow.used.store(now, Ordering::Relaxed);
++    }
++}
++
+ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+     let (cell, _) = window_of(address, end, WINDOW);
+     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });

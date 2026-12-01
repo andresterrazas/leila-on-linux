@@ -1,0 +1,175 @@
+From 2c37f86560bb8545954a0eb27d95732a7b1358fb Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 19:05:45 +0000
+Subject: [PATCH 110/156] Leila: shadow rays are occluded, not lit, while the
+ structures are not built (VICTORY_SHADOW_RAYS_LIT=1: as before)
+
+With VICTORY_BVH_MISS on (our default while the title's builder is off)
+every node test misses. The shadow program CS_RaytraceShadows_Mixed
+(0873f80dd84a3c5c) traces one ray per block of pixels at a jittered place
+and writes the ray's entry (bit 15 set: occluded) only when its walk ends
+on a triangle; a miss leaves the entry as it was, which the title reads as
+lit. So every shadow ray in the shade came out lit, and the title's filter
+spread each into a small disc: a regular grid of white dots on walls, skin,
+clothes and railings in shade.
+
+Now, in programs whose container names CS_RaytraceShadows, a node test
+under VICTORY_BVH_MISS answers as occluding geometry would: a box enters one
+child (a triangle one node past the structure's start), and a triangle is
+hit just short of the ray's end. Nothing is read by the node test, so the
+memory directory and fault notes stay out of it as before. Reflection,
+probe, water and collision rays miss as before, and with the builder on
+(VICTORY_BVH_BUILDER=1, BVH_MISS off) the walk is the title's. The switch
+is in the shader cache key; so is the translator's source, so old cached
+translations are not reused.
+
+Ported from upstream VIctory-NVIDIA PR #3874 (stasadance), adapted to this
+base: Leila has no VICTORY_BVH_NO_HIT, so only BVH_MISS selects the
+occluded walk; the cache switch goes in shader_cache's list of keyed
+switches.
+---
+ crates/victory-gpu/src/shader_cache.rs        |  1 +
+ crates/victory-shader/src/emit/intersect.rs   | 73 +++++++++++++++++++
+ .../src/emit/intersect_tests.rs               | 12 +++
+ crates/victory-shader/src/emit/mod.rs         |  2 +
+ 4 files changed, 88 insertions(+)
+
+diff --git a/crates/victory-gpu/src/shader_cache.rs b/crates/victory-gpu/src/shader_cache.rs
+index e20ee23d..dd52236a 100644
+--- a/crates/victory-gpu/src/shader_cache.rs
++++ b/crates/victory-gpu/src/shader_cache.rs
+@@ -86,6 +86,7 @@ fn build() -> [u8; 32] {
+             "VICTORY_SCALAR_MINMAX_SCC",
+             "VICTORY_NULL_VIEW_SIZE",
+             "VICTORY_HDR_CLAMP",
++            "VICTORY_SHADOW_RAYS_LIT",
+         ] {
+             bytes.extend_from_slice(name.as_bytes());
+             bytes.push(b'=');
+diff --git a/crates/victory-shader/src/emit/intersect.rs b/crates/victory-shader/src/emit/intersect.rs
+index 11796070..106d6731 100644
+--- a/crates/victory-shader/src/emit/intersect.rs
++++ b/crates/victory-shader/src/emit/intersect.rs
+@@ -76,6 +76,53 @@ pub(in crate::emit) fn bvh_miss() -> bool {
+     }
+ }
+ 
++thread_local! {
++    /// Whether the program being translated traces shadow rays
++    /// ([`occlusion_program`]); set by [`crate::emit::translate`] for each
++    /// container, as `lower::pair::PROGRAM_KEY` is.
++    pub(in crate::emit) static OCCLUSION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// Notes whether `container` is a program of the title's shadow rays
++/// ([`OCCLUSION`]), before it is translated.
++pub(in crate::emit) fn note_program(container: &[u8]) {
++    OCCLUSION.set(occlusion_program(container));
++}
++
++/// Whether a program's rays are shadow rays: `CS_RaytraceShadows_*` (the
++/// `_Mixed` variant, `0873f80dd84a3c5c`, among them). Such a program marks a
++/// ray occluded only when its walk ends on a triangle (it writes the ray's
++/// entry, with bit 15 set, on a hit and leaves it as it was otherwise), so
++/// with [`bvh_miss`] every ray it traces counts as unshadowed. It traces one
++/// ray in a block of pixels at a jittered place, and in shade each of them
++/// came out lit: after the title's filter, a regular grid of white dots on
++/// walls, skin and clothes in the shade. `VICTORY_SHADOW_RAYS_LIT=1`: as
++/// before, its rays miss too.
++pub(in crate::emit) fn occlusion_program(container: &[u8]) -> bool {
++    const NAME: &[u8] = b"CS_RaytraceShadows";
++    !shadow_rays_lit() && container.windows(NAME.len()).any(|w| w == NAME)
++}
++
++/// `VICTORY_SHADOW_RAYS_LIT=1`: shadow rays miss every node as other rays do
++/// while the structures are not built ([`occlusion_program`]). Part of the
++/// translation: the shader cache keys on it.
++fn shadow_rays_lit() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADOW_RAYS_LIT").is_some_and(|v| v == "1"))
++}
++
++/// The pointer a box of a shadow program gives as its one child while the
++/// structures are not built ([`OCCLUSION`]): a triangle (kind 0) one node
++/// past the structure's start, so in memory the structure holds (the
++/// program reads the triangle's flags itself) and not 0, which the title's
++/// walk takes for "no hit".
++const OCCLUDER: u32 = 8;
++
++/// Where along the ray the stand-in triangle is hit: just short of the ray's
++/// end, so past its start (which the walk takes as the least distance), and
++/// never at infinity.
++const OCCLUDER_AT: f32 = 0.996;
++
+ /// [`bvh_miss`] for the two switches' values.
+ pub(in crate::emit) fn bvh_miss_for(miss: Option<&str>, builder: Option<&str>) -> bool {
+     builder != Some("1") && miss.map(str::trim) != Some("0")
+@@ -188,6 +235,32 @@ impl<'a> Lower<'a> {
+             let pair = self.s.m.bin(c, Bin::And, pointer, k6);
+             let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+             let none = self.s.m.i32(bvh::NONE);
++            if OCCLUSION.get() {
++                // Shadow rays: occluded, as the title's own structures would
++                // have them in shade. A box enters one child, a triangle that
++                // every triangle test hits just short of the ray's end;
++                // instances and procedural nodes are missed. Nothing is read.
++                let k7 = self.s.m.i32(7);
++                let kind = self.s.m.bin(c, Bin::And, pointer, k7);
++                let is_triangle = self.s.m.cmp(c, pred::IULT, kind, k4);
++                let at = self.s.m.f32(OCCLUDER_AT.to_bits());
++                let t = self.s.m.bin(c, Bin::Mul, ray.extent, at);
++                let far = self.s.m.f32(1e38f32.to_bits());
++                let near = self.s.m.cmp(c, pred::OLT, t, far);
++                let t = self.s.m.select(c, near, t, far);
++                let t = self.as_int(t);
++                let hit = [1.0f32, 0.25, 0.25].map(|f| self.s.m.i32(f.to_bits()));
++                let child = self.s.m.i32(OCCLUDER);
++                let boxes = [child, none, none, none];
++                let triangle = [t, hit[0], hit[1], hit[2]];
++                for k in 0..4 {
++                    let miss = self.s.m.i32(bvh::MISS[k].to_bits());
++                    let leaf = self.s.m.select(c, is_triangle, triangle[k], miss);
++                    let r = self.s.m.select(c, is_box, boxes[k], leaf);
++                    self.write(inst, Reg::V(dst + k as u8), r, guard);
++                }
++                return Ok(());
++            }
+             for (k, miss) in bvh::MISS.into_iter().enumerate() {
+                 let miss = self.s.m.i32(miss.to_bits());
+                 let r = self.s.m.select(c, is_box, none, miss);
+diff --git a/crates/victory-shader/src/emit/intersect_tests.rs b/crates/victory-shader/src/emit/intersect_tests.rs
+index 4b006c75..6d086985 100644
+--- a/crates/victory-shader/src/emit/intersect_tests.rs
++++ b/crates/victory-shader/src/emit/intersect_tests.rs
+@@ -690,6 +690,18 @@ fn the_miss_shortcut_is_on_while_the_builder_is_off() {
+     assert!(!miss(Some("1"), Some("1")));
+ }
+ 
++/// Shadow-ray programs are told by name: the shadow programs, not the other
++/// tracers (reflections, probes, the collision rays).
++#[test]
++fn shadow_ray_programs_are_told_by_name() {
++    use super::lower::intersect::occlusion_program;
++    assert!(occlusion_program(b"..CS_RaytraceShadows_Mixed_22f3acbc_Wrapped.."));
++    assert!(!occlusion_program(b"..CS_RaytraceVBuffer_0a1b2c3d_Wrapped.."));
++    assert!(!occlusion_program(b"..CS_ScreenProbes_TraceRays_BVH.."));
++    assert!(!occlusion_program(b"..CS_CollisionRaytraced.."));
++    assert!(!occlusion_program(b"..CS_RayMiss_de6b91a6_Wrapped.."));
++}
++
+ /// With the shortcut a node test misses without a look in the directory of
+ /// title memory: no `SLOT_MEMORY` load and no `SLOT_FAULTS` note, so the
+ /// host maps and sends up no page for a node no branch reads.
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index 51eeff62..f630843d 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -565,6 +565,8 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+     // VICTORY_WAVE_PAIR_NOT keeps the program out of the pair form)
+     lower::pair::PROGRAM_KEY.set(program_key(container));
+     lower::pair::keep_out(container);
++    // (whether its rays are shadow rays: occluded while the structures are not built)
++    lower::intersect::note_program(container);
+     with_program_loop_limit(container, || match translate_plain(container) {
+         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
+             lower::with_first_half_pairs(|| translate_plain(container))

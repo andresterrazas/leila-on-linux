@@ -1,0 +1,375 @@
+From 9d0f03eeb4e4754cd9c8e9110b9af057fd53a85c Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 03:37:29 +0000
+Subject: [PATCH 097/156] Leila: slot eviction does not wait for a slot being
+ made while it holds the table of textures
+
+The game froze about a minute into a run with three threads in a cycle (seen in a dump of the frozen game):
+
+- the recording thread, in `texture_at`, held the table of textures placed by address (`PLACED_TEXTURES`) across `create_at_address`, and there `hand_out_resource` waited for the table of textures (`textures()`);
+- the submit lane, in `slot_evict`, held `textures()` to the end of the pass and, in `evict_slots`, waited for the lock of a slot (`Made`, `texture_slot_evicted`);
+- the thread that makes textures ahead held that slot's lock (`texture_slots_flip`), and in `make_twinned` -> `placed_texture` -> `texture_at` waited for `PLACED_TEXTURES`.
+
+The edge from `textures()` to a slot's lock came from `slot_evict` waiting for the lock while holding the table. Patch 0094 (`VICTORY_SLOT_EVICT_INDEXED`, `VICTORY_FIRST_UPLOAD_EVICT`) made that path run all the time, which is why it showed.
+
+Now `Made::try_lock` takes the lock of a slot only if nobody holds it, and `HostHeap::texture_slot_evicted` returns `None` for a slot that is busy. `evict_slots` drops the heaps' lock and stops there, returning a busy flag with the counts. The pass takes it as the texture being used meanwhile: the slots already reset are made again (`texture_made`, through the queue that waits for a host copy), the copy stays, `SLOT_EVICT[6]` counts it and the pass goes on to the next texture. The table is not given back early: `Drop for Resource` relies on it. The per-texture step is now `let_go_with_slots`, so that it can be tried alone.
+
+The other locks the pass and the sweep (`let_go_idle`) take under the table were looked at: the copy's own lock (`Hosted.made`) is taken in the one order, table first, and nothing that holds it asks for the table, a slot's lock or `PLACED_TEXTURES` (`hosted` calls `texture_made` and the spans, which hold only leaf locks); the rest are leaf locks.
+
+Tests: a_slot_being_made_by_another_thread_is_not_waited_for (a slot's lock held by another thread: `texture_slot_evicted` says busy at once, leaves the slot, and lets it go when the lock is free), slot_eviction_does_not_wait_for_a_slot_being_made (`evict_slots` and `let_go_with_slots` return busy with the table held, the texture keeps its copy, and it goes once the lock is free).
+---
+ crates/victory-gpu/src/descriptor.rs      |  32 ++++-
+ crates/victory-gpu/src/descriptor/host.rs |  67 +++++++++-
+ crates/victory-gpu/src/resource.rs        | 154 ++++++++++++++++------
+ 3 files changed, 201 insertions(+), 52 deletions(-)
+
+diff --git a/crates/victory-gpu/src/descriptor.rs b/crates/victory-gpu/src/descriptor.rs
+index ddac5d79..1fb943e9 100644
+--- a/crates/victory-gpu/src/descriptor.rs
++++ b/crates/victory-gpu/src/descriptor.rs
+@@ -1646,10 +1646,14 @@ pub(crate) fn evictable_slots(raws: &std::collections::HashMap<usize, usize>, fr
+ /// textures picked by index, parked until `until` (`crate::host::now_ms`):
+ /// the pass makes it again then, as a slot written in `frame`
+ /// ([`host::HostHeap::texture_slot_returns`]). Returns how many were made,
+-/// and of them how many were handed back. Called before the host copy is
+-/// let go.
++/// and of them how many were handed back, and whether it stopped at a slot
++/// being made by another thread (its lock is not waited for: the caller
++/// holds the table of textures, which a maker of a slot may wait for). The
++/// slots reset before it are null; the caller makes them again
++/// ([`texture_made`]) and leaves the host copy. Called before the host copy
++/// is let go.
+ #[cfg(windows)]
+-pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)], frame: u64, until: u64) -> (u64, u64) {
++pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)], frame: u64, until: u64) -> (u64, u64, bool) {
+     let (mut n, mut returned) = (0, 0);
+     for &(at, index, indexed) in slots {
+         // (The heap stays while the lock is held: `mirror`.)
+@@ -1662,7 +1666,11 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)], frame:
+         let (Some(handle), Some(Some(host))) = (heap.handle(index), heap.host.get()) else {
+             continue;
+         };
+-        if host.texture_slot_evicted(index) {
++        let Some(was_made) = host.texture_slot_evicted(index) else {
++            drop(heaps);
++            return (n, returned, true);
++        };
++        if was_made {
+             if indexed {
+                 host.texture_slot_returns(index, frame, until);
+                 returned += 1;
+@@ -1676,7 +1684,7 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)], frame:
+             n += 1;
+         }
+     }
+-    (n, returned)
++    (n, returned, false)
+ }
+ fn record(handle: u64, view: View) {
+     if handle == 0 {
+@@ -2016,6 +2024,20 @@ fn tagged_record(handle: u64, tag: u32) -> Option<RtvRecord> {
+     (record.tag == tag).then_some(record)
+ }
+ 
++/// A shader-visible view heap of `count` slots, for tests of the code that
++/// lets slots go.
++#[cfg(all(test, windows))]
++pub(crate) fn test_heap(count: u32) -> This {
++    #[repr(C)]
++    struct Extended(HeapDesc, Placement);
++    let extended = Extended(
++        HeapDesc { kind: VIEWS_KIND, count, flags: SHADER_VISIBLE, nodes: 1 },
++        Placement { address: 0, size: 0 },
++    );
++    let mut heap = std::ptr::null();
++    assert_eq!(create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], &mut heap), crate::object::S_OK);
++    heap
++}
+ /// Device method.
+ pub(crate) extern "system" fn create_heap(
+     _: This,
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 2f28cd35..9d7026a9 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -109,6 +109,17 @@ impl Made {
+         self.locks[index as usize % Self::LOCKS].lock().unwrap_or_else(|e| e.into_inner())
+     }
+ 
++    /// The lock slot `index` is made under if nobody holds it, else None:
++    /// for whoever holds another lock a maker of slots waits for (see
++    /// `HostHeap::texture_slot_evicted`).
++    fn try_lock(&self, index: u32) -> Option<std::sync::MutexGuard<'_, ()>> {
++        match self.locks[index as usize % Self::LOCKS].try_lock() {
++            Ok(guard) => Some(guard),
++            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
++            Err(std::sync::TryLockError::WouldBlock) => None,
++        }
++    }
++
+     fn get(&self, index: u32) -> Option<u64> {
+         Some(self.keys.get(index as usize)?.load(std::sync::atomic::Ordering::Acquire))
+     }
+@@ -3587,18 +3598,27 @@ impl HostHeap {
+     /// be let go by `crate::resource::slot_evict` (memory stack by skornuta,
+     /// skornuta/victory-memory-stack 57fb136, GPL-3.0): as
+     /// [`HostHeap::texture_slot_gone`] without its wait, for the copy is
+-    /// there and goes now. True if the slot was made.
+-    pub(crate) fn texture_slot_evicted(&self, index: u32) -> bool {
+-        let _made = self.made.lock(index);
++    /// there and goes now. Some(true) if the slot was made. None if its lock
++    /// is held by another thread: the caller holds the table of textures,
++    /// and the holder (a maker of the slot) may wait for a texture to be
++    /// placed under it, so waiting here would be a cycle. The slot is left
++    /// as it is.
++    pub(crate) fn texture_slot_evicted(&self, index: u32) -> Option<bool> {
++        let _made = self.made.try_lock(index)?;
+         if self.made.get(index).is_none_or(|key| key == 0) {
+-            return false;
++            return Some(false);
+         }
+         // (A wait of `texture_slot_gone` begun for this slot is over.)
+         self.texture_slot_here(index);
+         self.unmake(index);
+-        true
++        Some(true)
+     }
+ 
++    /// Holds the lock of slot `index`, as a thread making it does.
++    #[cfg(test)]
++    pub(crate) fn hold_made(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
++        self.made.lock(index)
++    }
+     /// The memory of the texture title slot `index` views is there (again):
+     /// see [`HostHeap::texture_slot_gone`].
+     pub(crate) fn texture_slot_here(&self, index: u32) {
+@@ -7389,7 +7409,7 @@ mod tests {
+         heap.tabled_in(3, true, 95);
+         assert!(heap.slots_showing(&raws, 100, 90).iter().any(|s| s.0 == 3 && s.3));
+         // Let go: both null again; the one only shaders pick is parked.
+-        assert!(heap.texture_slot_evicted(2) && heap.texture_slot_evicted(3));
++        assert!(heap.texture_slot_evicted(2) == Some(true) && heap.texture_slot_evicted(3) == Some(true));
+         assert_eq!(heap.made.get(2), Some(0));
+         heap.texture_slot_returns(2, 100, crate::host::now_ms() + 60_000);
+         let due = |heap: &HostHeap| heap.texture_slots_due_known(u64::MAX, 100).0.into_iter().map(|d| d.0).collect::<Vec<_>>();
+@@ -7398,7 +7418,40 @@ mod tests {
+         heap.texture_slot_returns(3, 100, 0);
+         assert_eq!(due(&heap), vec![3]);
+         // Not made twice.
+-        assert!(!heap.texture_slot_evicted(2));
++        assert_eq!(heap.texture_slot_evicted(2), Some(false));
++    }
++
++    /// A slot another thread is making is not waited for: the caller holds
++    /// the table of textures, and that thread may be waiting for it. The
++    /// slot stays as it is, and is let go at the next try once the lock is
++    /// free.
++    #[test]
++    fn a_slot_being_made_by_another_thread_is_not_waited_for() {
++        let (Some(_), Some(heap)) = (host(), HostHeap::new(false, 8)) else {
++            return; // no host GPU
++        };
++        heap.made.set(2, 1);
++        let (held, release) = (std::sync::mpsc::channel::<()>(), std::sync::mpsc::channel::<()>());
++        std::thread::scope(|scope| {
++            let heap = &heap;
++            scope.spawn(move || {
++                let _lock = heap.hold_made(2);
++                held.0.send(()).unwrap();
++                let _ = release.1.recv();
++            });
++            held.1.recv().unwrap();
++            let began = std::time::Instant::now();
++            assert_eq!(heap.texture_slot_evicted(2), None, "busy");
++            // Another slot under the same lock is busy too; one under
++            // another is not.
++            assert_eq!(heap.texture_slot_evicted(2 + Made::LOCKS as u32), None);
++            assert_eq!(heap.texture_slot_evicted(3), Some(false));
++            assert!(began.elapsed() < std::time::Duration::from_secs(5), "returned promptly");
++            assert_eq!(heap.made.get(2), Some(1), "left as it is");
++            release.0.send(()).unwrap();
++        });
++        assert_eq!(heap.texture_slot_evicted(2), Some(true));
++        assert_eq!(heap.made.get(2), Some(0));
+     }
+ 
+     /// What the pass tells of several slots under one take of the lock ends
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index 4b9c8dfd..20e3b425 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -3420,48 +3420,14 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
+             if looked >= extra.most || letting_go.elapsed().as_micros() as u64 > extra.budget_us {
+                 break;
+             }
+-            // SAFETY: as above (the table is held).
+-            let r = unsafe { &*(at as *const Resource) };
+             let slots = &found.slots[&at];
+             let indexed = slots.iter().any(|s| s.2);
+             let idle_for = idle_needed_ms(idle_ms, indexed, extra.indexed_idle_ms);
+-            let (reset, back) = crate::descriptor::evict_slots(at, slots, frame, until);
+-            SLOT_EVICT[2].fetch_add(reset, Relaxed);
+-            let gone = {
+-                let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+-                let idle = made.as_ref().is_some_and(|(host, _)| {
+-                    crate::host::long_ago(r.host.used.load(Relaxed), idle_for, frames) && std::sync::Arc::strong_count(host) == 1
+-                });
+-                if idle {
+-                    // As the sweep lets a copy go (`let_go_idle`).
+-                    crate::texture::unstage(at as This);
+-                    r.host.wanted.store(u32::MAX, Relaxed);
+-                    r.host.used.store(0, Relaxed);
+-                    r.host.slot_evicted.store(crate::host::moment().max(1), Relaxed);
+-                    made.take()
+-                } else {
+-                    None
+-                }
+-            };
+-            match gone {
+-                Some((host, _)) => {
+-                    r.host.gone.store(true, Relaxed);
+-                    KINDS[2].fetch_add(1, Relaxed);
+-                    KINDS[3].fetch_add(host.bytes, Relaxed);
+-                    SLOT_EVICT[0].fetch_add(1, Relaxed);
+-                    SLOT_EVICT[1].fetch_add(host.bytes, Relaxed);
+-                    SLOT_EVICT[7].fetch_add(back, Relaxed);
+-                    n += 1;
+-                    bytes += host.bytes;
+-                    returned += back;
+-                    crate::host::retire(host);
+-                }
+-                None => {
+-                    // Used meanwhile: its slots are made again before the
+-                    // next submission.
+-                    SLOT_EVICT[6].fetch_add(1, Relaxed);
+-                    crate::descriptor::texture_made(at);
+-                }
++            if let Some((host, back)) = let_go_with_slots(at, slots, frame, until, idle_for, frames) {
++                n += 1;
++                bytes += host.bytes;
++                returned += back;
++                crate::host::retire(host);
+             }
+         }
+     }
+@@ -3503,6 +3469,65 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
+     }
+ }
+ 
++/// One texture of a [`slot_evict`] pass: its title slots `slots` go back to
++/// waiting (`crate::descriptor::evict_slots`), then its host copy is taken
++/// if it is still idle and no list holds it. Returns the copy, to be
++/// retired, and how many slots were handed back to the queue; `None` if the
++/// texture stays: used meanwhile, or a slot of it is being made by another
++/// thread. That thread may wait for the table of textures, which the pass
++/// holds, so its lock is not waited for (`evict_slots` says so); the slots
++/// already reset are made again before the next submission either way.
++/// Called under the table of textures.
++#[cfg(windows)]
++pub(crate) fn let_go_with_slots(
++    at: usize,
++    slots: &[(usize, u32, bool)],
++    frame: u64,
++    until: u64,
++    idle_for: u64,
++    frames: u64,
++) -> Option<(std::sync::Arc<HostTexture>, u64)> {
++    use std::sync::atomic::Ordering::Relaxed;
++    // SAFETY: the table is held (`Drop for Resource`).
++    let r = unsafe { &*(at as *const Resource) };
++    let (reset, back, busy) = crate::descriptor::evict_slots(at, slots, frame, until);
++    SLOT_EVICT[2].fetch_add(reset, Relaxed);
++    if busy {
++        SLOT_EVICT[6].fetch_add(1, Relaxed);
++        crate::descriptor::texture_made(at);
++        return None;
++    }
++    let gone = {
++        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
++        let idle = made.as_ref().is_some_and(|(host, _)| {
++            crate::host::long_ago(r.host.used.load(Relaxed), idle_for, frames) && std::sync::Arc::strong_count(host) == 1
++        });
++        if idle {
++            // As the sweep lets a copy go (`let_go_idle`).
++            crate::texture::unstage(at as This);
++            r.host.wanted.store(u32::MAX, Relaxed);
++            r.host.used.store(0, Relaxed);
++            r.host.slot_evicted.store(crate::host::moment().max(1), Relaxed);
++            made.take()
++        } else {
++            None
++        }
++    };
++    let Some((host, _)) = gone else {
++        // Used meanwhile: its slots are made again before the next
++        // submission.
++        SLOT_EVICT[6].fetch_add(1, Relaxed);
++        crate::descriptor::texture_made(at);
++        return None;
++    };
++    r.host.gone.store(true, Relaxed);
++    KINDS[2].fetch_add(1, Relaxed);
++    KINDS[3].fetch_add(host.bytes, Relaxed);
++    SLOT_EVICT[0].fetch_add(1, Relaxed);
++    SLOT_EVICT[1].fetch_add(host.bytes, Relaxed);
++    SLOT_EVICT[7].fetch_add(back, Relaxed);
++    Some((host, back))
++}
+ /// Settings of [`slot_evict`] beyond its two lines.
+ #[cfg(windows)]
+ struct EvictExtra {
+@@ -6762,4 +6787,53 @@ float4 lit() : SV_Target { return 1.0; }
+         assert!(!textures().contains(&(source as usize)), "the last reference frees it");
+         resource_release(view);
+     }
+-}
++
++    /// Slot eviction holds the table of textures, and a thread that makes a
++    /// slot of the texture holds the slot's lock and may wait for that table
++    /// (a texture placed under it): the pass does not wait for the lock. It
++    /// leaves the texture and its copy, and lets go once the lock is free.
++    #[cfg(windows)]
++    #[test]
++    fn slot_eviction_does_not_wait_for_a_slot_being_made() {
++        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
++        if crate::host::host().is_none() {
++            return;
++        }
++        // 64x64 BC7, one mip, in memory of our own.
++        let desc = [3u32, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0];
++        let len = placed_bytes(&desc).unwrap();
++        // SAFETY: memory of our own that stays.
++        let at = unsafe { VirtualAlloc(std::ptr::null(), len as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
++        let texture = texture_at(at as u64, &desc).unwrap();
++        drop(host_copy(texture).unwrap());
++        let heap = crate::descriptor::test_heap(64);
++        let Some(host) = crate::descriptor::heap(heap).host() else {
++            return;
++        };
++        let slots = [(heap as usize, 5u32, false)];
++        let (held, release) = (std::sync::mpsc::channel::<()>(), std::sync::mpsc::channel::<()>());
++        let table = textures();
++        std::thread::scope(|scope| {
++            scope.spawn(move || {
++                let _lock = host.hold_made(5);
++                held.0.send(()).unwrap();
++                let _ = release.1.recv();
++            });
++            held.1.recv().unwrap();
++            let busy_before = SLOT_EVICT[6].load(std::sync::atomic::Ordering::Relaxed);
++            let began = std::time::Instant::now();
++            let (_, _, busy) = crate::descriptor::evict_slots(texture as usize, &slots, 0, 0);
++            assert!(busy, "the slot is busy");
++            assert!(let_go_with_slots(texture as usize, &slots, 0, 0, 0, 0).is_none(), "the texture stays");
++            assert!(began.elapsed() < std::time::Duration::from_secs(5), "returned promptly");
++            assert!(SLOT_EVICT[6].load(std::sync::atomic::Ordering::Relaxed) > busy_before);
++            assert!(made_copy(texture).is_some(), "its copy is still there");
++            release.0.send(()).unwrap();
++        });
++        // The lock is free: the same texture goes.
++        assert!(let_go_with_slots(texture as usize, &slots, 0, 0, 0, 0).is_some(), "it goes once nothing holds the slot");
++        assert!(made_copy(texture).is_none());
++        drop(table);
++        resource_release(texture);
++        slot::<Release>(heap, 0x10)(heap);
++    }}

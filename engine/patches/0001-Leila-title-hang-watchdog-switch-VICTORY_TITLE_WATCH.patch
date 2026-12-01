@@ -1,7 +1,7 @@
-From fcfb45c2c5337ce9cb9005e1076653b68270996e Mon Sep 17 00:00:00 2001
+From 387505362f1c8a95d4e3ad4d72b0325bd1a5a719 Mon Sep 17 00:00:00 2001
 From: ALi <159044754+tshadofr@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 21:12:30 +0300
-Subject: [PATCH 01/19] Leila: title hang watchdog switch
+Subject: [PATCH 001/156] Leila: title hang watchdog switch
  (VICTORY_TITLE_WATCHDOG=0)
 
 Missions no longer end when the title runs at a few frames a second.
@@ -13,7 +13,7 @@ Missions no longer end when the title runs at a few frames a second.
  create mode 100644 crates/victory-loader/src/watchdog.rs
 
 diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
-index b27a695..b801f05 100644
+index b27a6953..b801f055 100644
 --- a/apps/victory/src/run.rs
 +++ b/apps/victory/src/run.rs
 @@ -330,6 +330,15 @@ pub fn run(
@@ -33,7 +33,7 @@ index b27a695..b801f05 100644
      // clock ticks at that interval (victory-gpu), and the title is given
      // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS
 diff --git a/crates/victory-loader/src/lib.rs b/crates/victory-loader/src/lib.rs
-index 5366e17..5c80aa0 100644
+index 5366e17f..5c80aa0a 100644
 --- a/crates/victory-loader/src/lib.rs
 +++ b/crates/victory-loader/src/lib.rs
 @@ -38,6 +38,7 @@ mod threads;
@@ -46,7 +46,7 @@ index 5366e17..5c80aa0 100644
  #[cfg(windows)]
 diff --git a/crates/victory-loader/src/watchdog.rs b/crates/victory-loader/src/watchdog.rs
 new file mode 100644
-index 0000000..852e01f
+index 00000000..852e01f7
 --- /dev/null
 +++ b/crates/victory-loader/src/watchdog.rs
 @@ -0,0 +1,106 @@

@@ -1,8 +1,8 @@
-From fcfde407daf52ca227324d4432542e236c83c0ee Mon Sep 17 00:00:00 2001
+From 4c4b2ba63c783a3e8942eeb8e240152b73c0fc4e Mon Sep 17 00:00:00 2001
 From: ALi <159044754+tshadofr@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 21:46:18 +0300
-Subject: [PATCH 09/19] Leila: the project's name in the window title, and its
- icon
+Subject: [PATCH 009/156] Leila: the project's name in the window title, and
+ its icon
 
 The title bar reads "Leila | <fps> fps | <ms> ms/frame | <draws> draws/frame";
 the window takes leila.ico from beside the exe when it is there.
@@ -11,7 +11,7 @@ the window takes leila.ico from beside the exe when it is there.
  1 file changed, 20 insertions(+), 5 deletions(-)
 
 diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
-index 59b3693..434333d 100644
+index 59b3693b..434333d2 100644
 --- a/crates/victory-gpu/src/host.rs
 +++ b/crates/victory-gpu/src/host.rs
 @@ -10622,13 +10622,15 @@ impl Meter {

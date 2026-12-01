@@ -1,0 +1,261 @@
+From 3927801bfed855aa948fdfbd0764f80adce6605a Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 00:27:09 +0000
+Subject: [PATCH 137/156] Leila: hwrt uses the capped index cache, spare leases
+ follow the allotment (VICTORY_RT_LEVEL=1; unset: as before)
+
+decoded_ibs and its unbounded UPLOAD buffers are gone: cached_meshlet_ib and
+the title's freeing of memory go through rt_index. INDEX_CAP_LANDED is true,
+so rt::enabled() follows the level. The spare scratch/instance pieces kept
+for the next builds are a quarter of the BLAS budget (at most 256 MB), the
+readback spares an eighth of the host ceiling.
+---
+ crates/victory-gpu/src/hwrt.rs | 125 +++++++++------------------------
+ crates/victory-gpu/src/rt.rs   |   4 +-
+ 2 files changed, 34 insertions(+), 95 deletions(-)
+
+diff --git a/crates/victory-gpu/src/hwrt.rs b/crates/victory-gpu/src/hwrt.rs
+index b8e1dd39..1393a1ac 100644
+--- a/crates/victory-gpu/src/hwrt.rs
++++ b/crates/victory-gpu/src/hwrt.rs
+@@ -733,6 +733,13 @@ const LEASE_MIN: u64 = 64 << 10;
+ /// piece given back is let go.
+ const LEASE_SPARE: u64 = 256 << 20;
+ 
++/// What the spare pieces may hold under the BLAS budget of the allotment
++/// (`rtbudget`): a quarter of it, never past [`LEASE_SPARE`] (level 1 on a 12 GB
++/// card: some 100 MB, not 256).
++fn lease_spare_for(budget: u64) -> u64 {
++    (budget / 4).min(LEASE_SPARE)
++}
++
+ /// Pieces of card memory for the structure builds' scratch, instances and
+ /// sanitised copies, by size (powers of two from [`LEASE_MIN`]). A piece
+ /// taken is the taker's alone until it is given back, which happens when the
+@@ -764,9 +771,9 @@ impl<T> LeasePool<T> {
+     }
+ 
+     /// `piece` (of size `bucket`) given back; returned when the spare
+-    /// pieces are at their most, to be let go.
+-    fn give(&mut self, bucket: u64, piece: T) -> Option<T> {
+-        if self.free_bytes + bucket > LEASE_SPARE {
++    /// pieces are at their most (`spare`, [`lease_spare_for`]), to be let go.
++    fn give(&mut self, bucket: u64, piece: T, spare: u64) -> Option<T> {
++        if self.free_bytes + bucket > spare {
+             return Some(piece);
+         }
+         self.free_bytes += bucket;
+@@ -788,7 +795,10 @@ impl Drop for Lease {
+     fn drop(&mut self) {
+         let Some(buffer) = self.buffer.take() else { return };
+         let over = match manager() {
+-            Some(mgr) => mgr.leases.lock().unwrap_or_else(|e| e.into_inner()).give(self.bucket, buffer),
++            Some(mgr) => {
++                let spare = lease_spare_for(mgr.blas_budget.lock().unwrap_or_else(|e| e.into_inner()).0);
++                mgr.leases.lock().unwrap_or_else(|e| e.into_inner()).give(self.bucket, buffer, spare)
++            }
+             None => Some(buffer),
+         };
+         if let Some(buffer) = over {
+@@ -1120,7 +1130,7 @@ impl Drop for Feedback {
+         mgr.lru.lock().unwrap_or_else(|e| e.into_inner()).complete(self.stamp, used);
+         drop(table);
+         if let Some(rb) = self.readback.take()
+-            && let Some(over) = mgr.readbacks.lock().unwrap_or_else(|e| e.into_inner()).give(self.bucket, rb)
++            && let Some(over) = mgr.readbacks.lock().unwrap_or_else(|e| e.into_inner()).give(self.bucket, rb, crate::rtbudget::ram_ceiling_for(crate::rtbudget::level(), 0, None) / 8)
+         {
+             retire_resource(over);
+         }
+@@ -1727,23 +1737,6 @@ struct CachedBlasTable {
+     refs: Option<Arc<BlasRefs>>,
+ }
+ 
+-struct DecodedIb {
+-    buffer: ID3D12Resource,
+-    gpu_va: u64,
+-    icount: u32,
+-}
+-
+-// SAFETY: D3D12 resources are free-threaded.
+-unsafe impl Send for DecodedIb {}
+-// SAFETY: as above.
+-unsafe impl Sync for DecodedIb {}
+-
+-impl Drop for DecodedIb {
+-    fn drop(&mut self) {
+-        retire_resource(self.buffer.clone());
+-    }
+-}
+-
+ struct HwRtManager {
+     device: ID3D12Device,
+     device5: ID3D12Device5,
+@@ -1763,9 +1756,6 @@ struct HwRtManager {
+     /// mapping is inserted, replaced with a new GPU VA, copied, or evicted.
+     as_map_version: AtomicU64,
+     blas_table: Mutex<CachedBlasTable>,
+-    /// Cache of decoded title meshlet index buffers (`(ib_va, icount, vcount, flip)` -> UPLOAD buffer).
+-    /// Skinned dynamic BLAS updates reuse the same immutable meshlet IB every frame.
+-    decoded_ibs: RwLock<HashMap<(u64, u32, u32, bool), Arc<DecodedIb>>>,
+     /// Cache of scanned `max_idx` for standard (non-meshlet) index buffers so
+     /// per-frame dynamic BLAS updates skip `VirtualQuery` + linear CPU scans.
+     /// Only a hint for widening `VertexCount`: every build's indices are
+@@ -2111,7 +2101,6 @@ impl HwRtManager {
+             as_map: RwLock::new(HashMap::new()),
+             as_map_version: AtomicU64::new(1),
+             blas_table: Mutex::new(CachedBlasTable::default()),
+-            decoded_ibs: RwLock::new(HashMap::new()),
+             validated_ibs: RwLock::new(HashMap::new()),
+             pool: Mutex::new(ScratchPool {
+                 postbuild,
+@@ -2556,8 +2545,10 @@ impl HwRtManager {
+     }
+ 
+     /// Looks up or decodes a title meshlet index buffer (`IndexFormat == 53`)
+-    /// into a cached host `UPLOAD` buffer (in system RAM under `no_upload_hvv`),
+-    /// avoiding repeated CPU decodes on per-frame skinned BLAS updates.
++    /// into the byte-capped, fence-safe cache of `rt_index` (upload buffers in
++    /// system RAM; `VICTORY_RT_INDEX_CACHE_MB`), avoiding repeated CPU decodes
++    /// on per-frame skinned BLAS updates. The cache is the layer's own, not
++    /// upstream's unbounded map of the same name; the list keeps what it names.
+     fn cached_meshlet_ib(
+         &self,
+         list: &HostList,
+@@ -2566,64 +2557,10 @@ impl HwRtManager {
+         vertex_count: u32,
+         flip_winding: bool,
+     ) -> Option<(u64, u32)> {
+-        let key = (ib_va & !3, icount, vertex_count, flip_winding);
+-        {
+-            let cache = self.decoded_ibs.read().unwrap_or_else(|e| e.into_inner());
+-            if let Some(entry) = cache.get(&key) {
+-                list.keep(&entry.buffer);
+-                return Some((entry.gpu_va, entry.icount));
+-            }
+-        }
+-        let mut bytes = Vec::new();
+-        let (_, decoded_icount) =
+-            decode_title_meshlet_ib(ib_va, icount, vertex_count, flip_winding, &mut bytes)?;
+-        STATS[15].fetch_add(bytes.len() as u64, Ordering::Relaxed);
+-        let width = (bytes.len() as u64).max(256).next_multiple_of(256);
+-        let mut res: Option<ID3D12Resource> = None;
+-        // SAFETY: plain committed UPLOAD buffer creation + one-shot fill + Unmap.
+-        let entry = unsafe {
+-            self.device
+-                .CreateCommittedResource(
+-                    &D3D12_HEAP_PROPERTIES {
+-                        Type: D3D12_HEAP_TYPE_UPLOAD,
+-                        ..Default::default()
+-                    },
+-                    D3D12_HEAP_FLAG_NONE,
+-                    &D3D12_RESOURCE_DESC {
+-                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+-                        Width: width,
+-                        Height: 1,
+-                        DepthOrArraySize: 1,
+-                        MipLevels: 1,
+-                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+-                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+-                        ..Default::default()
+-                    },
+-                    D3D12_RESOURCE_STATE_GENERIC_READ,
+-                    None,
+-                    &mut res,
+-                )
+-                .ok()?;
+-            let buffer = res?;
+-            let mut ptr = std::ptr::null_mut();
+-            buffer.Map(0, None, Some(&mut ptr)).ok()?;
+-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+-            buffer.Unmap(0, None);
+-            let gpu_va = buffer.GetGPUVirtualAddress();
+-            Arc::new(DecodedIb {
+-                buffer,
+-                gpu_va,
+-                icount: decoded_icount,
+-            })
+-        };
+-        list.keep(&entry.buffer);
+-        let ret = (entry.gpu_va, entry.icount);
+-        let mut cache = self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
+-        cache.insert(key, entry);
++        let got = crate::rt_index::meshlet_indices(list, ib_va, icount, vertex_count, flip_winding)?;
+         STATS[9].fetch_add(1, Ordering::Relaxed);
+-        Some(ret)
++        Some(got)
+     }
+-
+     fn emit_blas_wave(
+         &self,
+         list: &HostList,
+@@ -4411,10 +4348,8 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
+     removed += mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.retain(|va| !(lo <= va && va < hi));
+     // Nor are those evicted built again.
+     mgr.lru.lock().unwrap_or_else(|e| e.into_inner()).forget(|va| lo <= va && va < hi);
+-    {
+-        let mut ibs = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
+-        ibs.retain(|&(ib_va, ..), _| !(lo <= ib_va && ib_va < hi));
+-    }
++    // What was decoded from there is not what will be (rt_index's cache).
++    crate::rt_index::title_memory_freed(at, len);
+     {
+         let mut vibs = mgr.validated_ibs.write().unwrap_or_else(|e| e.into_inner());
+         vibs.retain(|&(ib_va, ..), _| !(lo <= ib_va && ib_va < hi));
+@@ -4428,7 +4363,7 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{FAR_BITS, LEASE_MIN, LEASE_SPARE, LeasePool, NAN_BITS, SANITIZE_HLSL, sane_position, sane_triangle};
++    use super::{FAR_BITS, LEASE_MIN, LEASE_SPARE, LeasePool, lease_spare_for, NAN_BITS, SANITIZE_HLSL, sane_position, sane_triangle};
+     use super::{Backlog, BlasJob, Budget, Caps, Remap, chunks, remap_lookup, table_entries};
+     use std::collections::HashSet;
+ 
+@@ -4606,18 +4541,22 @@ mod tests {
+         assert_eq!(pool.take(b), None);
+         assert_eq!(pool.take(b), None);
+         // The first list is reset: its piece is the next build's.
+-        assert_eq!(pool.give(b, 1), None);
++        assert_eq!(pool.give(b, 1, LEASE_SPARE), None);
+         assert_eq!(pool.take(LeasePool::<u32>::bucket(2 << 20)), None, "another size: not that piece");
+         assert_eq!(pool.take(b), Some(1));
+         assert_eq!(pool.take(b), None, "taken: not handed out again");
+         // Past the spare bound a piece given back is let go.
+         let big = LEASE_SPARE / 2;
+-        assert_eq!(pool.give(big, 2), None);
+-        assert_eq!(pool.give(big, 3), None);
+-        assert_eq!(pool.give(b, 4), Some(4), "over the spare bound: let go");
++        assert_eq!(pool.give(big, 2, LEASE_SPARE), None);
++        assert_eq!(pool.give(big, 3, LEASE_SPARE), None);
++        assert_eq!(pool.give(b, 4, LEASE_SPARE), Some(4), "over the spare bound: let go");
+         assert_eq!(pool.free_bytes, LEASE_SPARE);
+         assert!(pool.take(big).is_some());
+         assert_eq!(pool.free_bytes, big);
++        // The bound follows the allotment: a quarter of the BLAS budget.
++        assert_eq!(lease_spare_for(400 << 20), 100 << 20);
++        assert_eq!(lease_spare_for(3072 << 20), LEASE_SPARE);
++        assert_eq!(pool.give(big, 5, lease_spare_for(400 << 20)), Some(5), "over a quarter of 400 MB");
+     }
+ 
+ 
+diff --git a/crates/victory-gpu/src/rt.rs b/crates/victory-gpu/src/rt.rs
+index dbbffea6..59542ef1 100644
+--- a/crates/victory-gpu/src/rt.rs
++++ b/crates/victory-gpu/src/rt.rs
+@@ -18,7 +18,7 @@
+ //!   in the TLAS until built.
+ //!
+ //! Piece boundaries: the shader side reads [`tlas_for_frame`] and binds it at
+-//! [`RT_TLAS_ROOT_SLOT`]; the geometry decoders and their index cache are
++//! [`RT_TLAS_ROOT_SLOT`]; the geometry decoders' index cache is
+ //! `hwrt.rs`'s own until `rt_index` takes them over ([`INDEX_CAP_LANDED`]).
+ 
+ #![cfg(windows)]
+@@ -39,7 +39,7 @@ pub(crate) const RT_TLAS_ROOT_SLOT: u8 = 230;
+ /// decoded meshlet indices lives in host upload heaps and has no bound (an
+ /// unbounded RT switch crashed this PC). `VICTORY_RT_ALLOW_UNCAPPED=1`
+ /// overrides, for a run that does not leave the machine alone.
+-pub(crate) const INDEX_CAP_LANDED: bool = false;
++pub(crate) const INDEX_CAP_LANDED: bool = true;
+ 
+ /// How many frames old the structure last built may be and still be handed
+ /// out: the title builds its top level every frame it draws the world, so

@@ -1,0 +1,60 @@
+From 0662be2caebed7b5b3fa6c609972646d00d9ae7b Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 19:23:51 +0000
+Subject: [PATCH 108/156] Leila: plane reads try without the runtime's mapping
+ lock first (VICTORY_PLANE_PIN=1: always with the lock)
+
+`fill_plane` (the upload of a CPU-written linear R8 plane, run when a list is submitted) held the runtime's lock on its mappings (`title_memory_reading`) for the whole read, and the submitting thread waited for that lock behind the title's XMemMapPhysicalPages (85 to 375 calls a frame while a scene streams in): 19 waits and 4.9 ms a frame in foxhound's timeline.
+
+Now the read is tried without the lock first. Why that is correct: the read is the kernel's (`host::read_plain`), which fails on a page that is not there instead of faulting, so no remap can crash it; a read that returns true has every page, and then holds the plane's bytes whether a mapping changed meanwhile or not (a page that stays shows the same memory after the change; one the title is remapping at that instant is a plane the title is itself changing, and the next asking of VICTORY_PLANE_SAME finds the change). Fallback: a read that misses a page, or a detile that fails, returns false, and the plane is read again exactly as before, holding the lock, with zeros for missing pages. `VICTORY_PLANE_PIN=1` always takes the lock first. No lock is added: the lock was taken before and now sometimes is not.
+
+No test: the read needs the runtime's mappings.
+
+Ported from foxhound (readmet3xt-lab) 4349ab5, adapted to this base: the unlocked path covers the detiled (non-straight) layout as well, with the same fallback.
+---
+ crates/victory-gpu/src/texture.rs | 29 +++++++++++++++++++++++------
+ 1 file changed, 23 insertions(+), 6 deletions(-)
+
+diff --git a/crates/victory-gpu/src/texture.rs b/crates/victory-gpu/src/texture.rs
+index b4643755..2619180f 100644
+--- a/crates/victory-gpu/src/texture.rs
++++ b/crates/victory-gpu/src/texture.rs
+@@ -1248,15 +1248,32 @@ fn fill_plane(
+     bytes: usize,
+     pitch: usize,
+ ) {
+-    let _pin = crate::watch::title_memory_reading();
+     // SAFETY: the list owns this full upload allocation until its GPU work completes.
+     let out = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, bytes) };
+     let mip = &layout.mips[0];
+-    if mip.offset == 0
+-        && mip.pitch as usize * layout.desc.element_bytes as usize == pitch
+-        && bytes <= len
+-        && crate::host::read_into(at as *const _, out)
+-    {
++    let straight = mip.offset == 0 && mip.pitch as usize * layout.desc.element_bytes as usize == pitch && bytes <= len;
++    // First without the runtime's lock on its mappings: a read that has
++    // every page is the plane's bytes whether a mapping changes meanwhile
++    // or not (the read is the kernel's, which fails on a page that is not
++    // there instead of faulting, and a page that stays shows the same memory
++    // after the change), and one that misses a page fails and is made again
++    // below, with the lock. The submitting thread waited for that lock here
++    // behind the title's XMemMapPhysicalPages while a scene streams in
++    // (85 to 375 calls a frame, 4.9 ms a frame of waits in foxhound's
++    // timeline). `VICTORY_PLANE_PIN=1`: always with the lock, as before.
++    static PIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    if !*PIN.get_or_init(|| std::env::var_os("VICTORY_PLANE_PIN").is_some_and(|v| v == "1")) {
++        let read = if straight {
++            crate::host::read_into(at as *const _, out)
++        } else {
++            with_read(len, |read| crate::host::read_into(at as *const _, read) && layout.detile(read, 0, 0, out, pitch, bytes).is_ok())
++        };
++        if read {
++            return;
++        }
++    }
++    let _pin = crate::watch::title_memory_reading();
++    if straight && crate::host::read_into(at as *const _, out) {
+         return;
+     }
+     with_read(len, |read| {

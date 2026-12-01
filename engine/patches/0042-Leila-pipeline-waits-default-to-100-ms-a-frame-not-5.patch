@@ -1,0 +1,182 @@
+From 2473ed99536083ccf6297df51ad59d01e142d35d Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 17:45:35 +0000
+Subject: [PATCH 042/156] Leila: pipeline waits default to 100 ms a frame, not
+ 500 (VICTORY_PIPELINE_WAIT_MS=500 restores)
+
+About 20 frames of 300-990 ms in 30 s while the driver compiled pipelines. The budget is shared by all threads of a frame; a draw dropped for a frame or two is drawn again, a half-second freeze is seen. The default is now 100 ms (VICTORY_PIPELINE_WAIT_MS says another). The claim and give-back of the shared budget are factored out and tested: a frame's waits add up to the budget, an early end gives the rest back, threads waiting together take disjoint parts. Compute dispatches and screen passes keep their own rules.
+
+Tests: new unit tests in pipeline::make (the default and the switch, a frame's waits adding up to its budget, the rest given back).
+---
+ crates/victory-gpu/src/pipeline/make.rs | 114 ++++++++++++++++++------
+ docs/README-fxceless.md                 |   2 +-
+ 2 files changed, 89 insertions(+), 27 deletions(-)
+
+diff --git a/crates/victory-gpu/src/pipeline/make.rs b/crates/victory-gpu/src/pipeline/make.rs
+index 01a99529..f7e71d4a 100644
+--- a/crates/victory-gpu/src/pipeline/make.rs
++++ b/crates/victory-gpu/src/pipeline/make.rs
+@@ -343,19 +343,53 @@ pub(crate) fn hashes(p: &Pending) -> String {
+ /// Signalled whenever a worker has made a pipeline.
+ static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+ 
++/// What a frame waits for pipelines by default, in all (`VICTORY_PIPELINE_WAIT_MS`).
++/// It was 500 ms: with about 36 pipelines compiling in 30 s of the
++/// 2026-11-29 logs, some 20 frames took 300-990 ms. A draw dropped for a
++/// frame or two is drawn again; a half-second freeze is seen.
++const DEFAULT_WAIT_MS: u64 = 100;
++
++fn parse_wait_ms(value: Option<&str>) -> u64 {
++    value.and_then(|value| value.trim().parse::<u64>().ok()).unwrap_or(DEFAULT_WAIT_MS)
++}
++
+ /// Waiting allowed per title frame, over all threads.
+ fn wait_budget() -> Duration {
+     static BUDGET: OnceLock<Duration> = OnceLock::new();
+     *BUDGET.get_or_init(|| {
+-        let millis = std::env::var("VICTORY_PIPELINE_WAIT_MS")
+-            .ok()
+-            .and_then(|value| value.trim().parse::<u64>().ok())
+-            .unwrap_or(500);
++        let millis = parse_wait_ms(std::env::var("VICTORY_PIPELINE_WAIT_MS").ok().as_deref());
+         tracing::info!(millis, "host pipeline wait budget per frame");
+         Duration::from_millis(millis)
+     })
+ }
+ 
++/// What `frame` may still wait of `budget`, taking it (when the budget is
++/// shared by all threads) so that the threads waiting together in one frame
++/// wait `budget` in all, not each. A frame that has not been seen yet starts
++/// a new account.
++fn claim(spent: &mut (u64, Duration), frame: u64, budget: Duration, shared: bool) -> Duration {
++    if spent.0 != frame {
++        *spent = (frame, Duration::ZERO);
++    }
++    let left = budget.saturating_sub(spent.1);
++    if shared {
++        spent.1 += left;
++    }
++    left
++}
++
++/// Settles a [`claim`] of `left` of which `waited` was used: the rest goes back
++/// to the frame (a frame that began meanwhile has its own account).
++fn give_back(spent: &mut (u64, Duration), frame: u64, left: Duration, waited: Duration, shared: bool) {
++    if spent.0 == frame {
++        if shared {
++            spent.1 = spent.1.saturating_sub(left - waited);
++        } else {
++            spent.1 += waited;
++        }
++    }
++}
++
+ /// As [`wait_budget`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`,
+ /// 10 s; 0: like the others). Below the title's 30 s watchdog.
+ fn screen_budget() -> Duration {
+@@ -472,17 +506,7 @@ fn wait(p: &Pending, frame: u64) {
+     static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
+     let spent_of = &SPENT[usize::from(screen)];
+     let shared = shared_budget();
+-    let left = {
+-        let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
+-        if spent.0 != frame {
+-            *spent = (frame, Duration::ZERO);
+-        }
+-        let left = budget.saturating_sub(spent.1);
+-        if shared {
+-            spent.1 += left;
+-        }
+-        left
+-    };
++    let left = claim(&mut spent_of.lock().unwrap_or_else(|e| e.into_inner()), frame, budget, shared);
+     if left.is_zero() {
+         return;
+     }
+@@ -529,17 +553,7 @@ fn wait(p: &Pending, frame: u64) {
+             "a pass over the screen was waited for (VICTORY_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
+         );
+     }
+-    {
+-        let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
+-        // A frame that began meanwhile has its own budget.
+-        if spent.0 == frame {
+-            if shared {
+-                spent.1 = spent.1.saturating_sub(left - waited);
+-            } else {
+-                spent.1 += waited;
+-            }
+-        }
+-    }
++    give_back(&mut spent_of.lock().unwrap_or_else(|e| e.into_inner()), frame, left, waited, shared);
+     #[cfg(feature = "diagnostics")]
+     crate::copystat::add(
+         crate::copystat::C::PipelineWaitUs,
+@@ -807,6 +821,54 @@ fn drained() {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn the_wait_defaults_to_100_ms_and_follows_the_switch() {
++        assert_eq!(parse_wait_ms(None), 100);
++        assert_eq!(parse_wait_ms(Some("junk")), 100);
++        assert_eq!(parse_wait_ms(Some(" 24 ")), 24);
++        assert_eq!(parse_wait_ms(Some("0")), 0);
++        assert_eq!(parse_wait_ms(Some("500")), 500);
++    }
++
++    /// Ten draws on five threads each waiting for their pipeline in one frame
++    /// wait the frame's budget together, not each: the 2026-11-29 hitches.
++    #[test]
++    fn a_frames_waits_add_up_to_its_budget_not_one_budget_a_draw() {
++        let budget = Duration::from_millis(100);
++        let mut spent = (u64::MAX, Duration::ZERO);
++        let mut total = Duration::ZERO;
++        for _ in 0..10 {
++            // Each draw takes what is left and uses all of it.
++            let left = claim(&mut spent, 7, budget, true);
++            total += left;
++            give_back(&mut spent, 7, left, left, true);
++        }
++        assert_eq!(total, budget);
++        // The next frame has its own.
++        assert_eq!(claim(&mut spent, 8, budget, true), budget);
++    }
++
++    /// A wait that ends early (the pipeline arrived) gives the rest back.
++    #[test]
++    fn an_early_end_gives_the_rest_of_the_wait_back() {
++        let budget = Duration::from_millis(100);
++        let mut spent = (u64::MAX, Duration::ZERO);
++        let left = claim(&mut spent, 1, budget, true);
++        assert_eq!(left, budget);
++        give_back(&mut spent, 1, left, Duration::from_millis(30), true);
++        assert_eq!(claim(&mut spent, 1, budget, true), Duration::from_millis(70));
++    }
++
++    /// Threads waiting at once take disjoint parts of the budget.
++    #[test]
++    fn threads_waiting_together_share_one_budget() {
++        let budget = Duration::from_millis(100);
++        let mut spent = (u64::MAX, Duration::ZERO);
++        let first = claim(&mut spent, 1, budget, true);
++        let second = claim(&mut spent, 1, budget, true);
++        assert_eq!((first, second), (budget, Duration::ZERO));
++    }
++
+     #[test]
+     fn worker_count_follows_the_processors_and_the_switch() {
+         assert_eq!(worker_count(None, 1), 2);
+diff --git a/docs/README-fxceless.md b/docs/README-fxceless.md
+index 44885da0..49a0a903 100644
+--- a/docs/README-fxceless.md
++++ b/docs/README-fxceless.md
+@@ -319,7 +319,7 @@ The on/off switches below (`...=1`) are off when unset or set to `0`.
+ | `VICTORY_D3D12_DEBUG=1` | host debug layer |
+ | `VICTORY_D3D12_GBV=1` | with the above, GPU-based validation (bad descriptor use reported, not faulted; slow) |
+ | `VICTORY_D3D12_DRED=1` | on a GPU failure, the allocation hit and the commands in flight |
+-| `VICTORY_PIPELINE_WAIT_MS=24` | reduce the per-frame wait for background pipeline creation from the default of 500 ms. A draw can be omitted until its pipeline is ready |
++| `VICTORY_PIPELINE_WAIT_MS=24` | reduce the per-frame wait for background pipeline creation from the default of 100 ms (it was 500 ms; the budget is shared by all threads of a frame). A draw can be omitted until its pipeline is ready |
+ | `VICTORY_SKIP_PIPELINES=<hash>,...` | omit draws and dispatches, including indirect ones, whose pipeline contains a listed 16-digit shader hash |
+ | `VICTORY_GPU_TIMING=1` | with the above, each list of a submission run and timed on its own; slow lists logged with their slowest commands |
+ | `VICTORY_D3D12_WARP=1` | host device on the software adapter (slow; cannot reset the driver) |

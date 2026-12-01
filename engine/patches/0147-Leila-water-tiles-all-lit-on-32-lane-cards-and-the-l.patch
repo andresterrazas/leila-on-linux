@@ -1,0 +1,109 @@
+From c0ce120c2bf80f7a0b6a8cea0916d7e4f238e9a0 Mon Sep 17 00:00:00 2001
+From: ALi <159044754+tshadofr@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 16:47:10 +0300
+Subject: [PATCH 147/156] Leila: water tiles all lit on 32-lane cards, and the
+ local-light tiles lit as plain ones
+
+---
+ crates/victory-shader/src/emit/mod.rs         | 21 ++++++--
+ .../src/emit/water_light_writers.rs           | 52 +++++++++++++++++++
+ 2 files changed, 69 insertions(+), 4 deletions(-)
+ create mode 100644 crates/victory-shader/src/emit/water_light_writers.rs
+
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index 6d073fbf..c42b37a4 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -118,6 +118,7 @@ mod waterfall_tests;
+ #[cfg(all(test, windows))]
+ mod wave64_tests;
+ mod wave;
++mod water_light_writers;
+ mod water_tile_slots;
+ 
+ use crate::dxbc::{Container, FourCC};
+@@ -739,10 +740,22 @@ pub fn with_program_loop_limit<R>(container: &[u8], f: impl FnOnce() -> R) -> R
+ /// a slot a lane ([`water_tile_slots`]). [`translate`] does this itself; a caller that parses
+ /// the container and calls [`emit`] calls this first. Returns whether the program changed.
+ pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
+-    lower::host_max_wave() == 32
+-        && c.digest == water_tile_slots::CONTAINER
+-        && water_tile_slots::on()
+-        && water_tile_slots::rewrite(native)
++    if lower::host_max_wave() != 32 {
++        return false;
++    }
++    let mut changed = false;
++    if c.digest == water_tile_slots::CONTAINER {
++        if water_tile_slots::on() {
++            changed |= water_tile_slots::rewrite(native);
++        }
++        if water_light_writers::local_plain() {
++            changed |= water_light_writers::local_to_plain(native);
++        }
++    }
++    if water_light_writers::on() {
++        changed |= water_light_writers::rewrite(&c.digest, native);
++    }
++    changed
+ }
+ 
+ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
+diff --git a/crates/victory-shader/src/emit/water_light_writers.rs b/crates/victory-shader/src/emit/water_light_writers.rs
+new file mode 100644
+index 00000000..dc0d938c
+--- /dev/null
++++ b/crates/victory-shader/src/emit/water_light_writers.rs
+@@ -0,0 +1,52 @@
++use crate::native::{HwStage, NativeProgram};
++
++const TILED: [u8; 16] = [0x24, 0x12, 0x6c, 0x14, 0xdc, 0x76, 0x19, 0xb0, 0x82, 0xef, 0x57, 0x12, 0x96, 0x03, 0x88, 0x90];
++const LOCAL_LIGHTS: [u8; 16] = [0x70, 0x99, 0xa5, 0x7f, 0xde, 0xd1, 0x42, 0x61, 0x3b, 0x44, 0xf4, 0x10, 0x46, 0x3d, 0x6b, 0xe6];
++
++const TILED_SITES: [(usize, u32, u32); 3] =
++    [(0x2da4, 0xBE86_2406, 0xBE86_047E), (0x31c0, 0xBE98_2400, 0xBE98_047E), (0x3644, 0xBE98_2400, 0xBE98_047E)];
++const LOCAL_SITES: [(usize, u32, u32); 3] =
++    [(0x4d20, 0xBE86_244A, 0xBE86_047E), (0x5128, 0xBE98_244A, 0xBE98_047E), (0x55a8, 0xBE98_244A, 0xBE98_047E)];
++
++const TILES_BYTES: usize = 2112;
++const CLASS_TEST: usize = 0x6a0;
++const CLASS_WAS: u32 = 0x7DA4_1480;
++const CLASS_NOW: u32 = 0x7DA4_150A;
++
++fn word(code: &[u8], at: usize) -> u32 {
++    u32::from_le_bytes(code[at..at + 4].try_into().unwrap())
++}
++
++pub(super) fn on() -> bool {
++    std::env::var_os("VICTORY_WATER_ALL_WRITE").is_none_or(|v| v != "0")
++}
++
++pub(super) fn local_plain() -> bool {
++    std::env::var_os("VICTORY_WATER_LOCAL_PLAIN").is_none_or(|v| v != "0")
++}
++
++pub(super) fn rewrite(digest: &[u8; 16], native: &mut NativeProgram) -> bool {
++    let (sites, len) = match *digest {
++        TILED => (&TILED_SITES, 14528),
++        LOCAL_LIGHTS => (&LOCAL_SITES, 22592),
++        _ => return false,
++    };
++    if native.stage != HwStage::Cs || !native.wave64 || native.code.len() != len {
++        return false;
++    }
++    if sites.iter().any(|&(at, was, _)| word(&native.code, at) != was) {
++        return false;
++    }
++    for &(at, _, now) in sites {
++        native.code[at..at + 4].copy_from_slice(&now.to_le_bytes());
++    }
++    true
++}
++
++pub(super) fn local_to_plain(native: &mut NativeProgram) -> bool {
++    if native.stage != HwStage::Cs || native.code.len() != TILES_BYTES || word(&native.code, CLASS_TEST) != CLASS_WAS {
++        return false;
++    }
++    native.code[CLASS_TEST..CLASS_TEST + 4].copy_from_slice(&CLASS_NOW.to_le_bytes());
++    true
++}

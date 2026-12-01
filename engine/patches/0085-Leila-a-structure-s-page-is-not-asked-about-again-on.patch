@@ -1,0 +1,646 @@
+From 0504ec706dd81fa9f429e590ae7e5cf75d6ad997 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 01:25:37 +0000
+Subject: [PATCH 085/156] Leila: a structure's page is not asked about again
+ once found to be the title's (VICTORY_RT_PAGE_CACHE=0 asks every time)
+
+At the first use of every structure by every list, the builder's recording
+asked the system whether the page was committed and reset its write watch
+(30 to 70 microseconds), even for a page that already had a copy: 44
+microseconds a dispatch, 15 to 22 ms a frame on the title's thread. A page that
+has a copy and was found to be the title's by that full check is now taken as
+known, and a page found not to be is not asked about again for 16 frames
+instead of one. Both are forgotten where the title's memory is remapped,
+unmapped or freed (a lock-free bit for each page and a count of changes, so a
+check that began before a remap and ended after it is not believed), and the
+first also every 120 frames for memory that goes without a call we hear of.
+
+The `rt frame` line says where the title thread's time went inside the
+recording (waiting for the memory's lock, the page checks, map, bring, another
+arena, bring up, the log's own work, the named pages) and how many page checks
+were known by a copy, made in full, or turned down from the cache.
+---
+ crates/victory-gpu/src/memory.rs | 314 +++++++++++++++++++++++++++++--
+ crates/victory-gpu/src/rtlog.rs  |  83 +++++++-
+ crates/victory-gpu/src/watch.rs  |   5 +
+ 3 files changed, 389 insertions(+), 13 deletions(-)
+
+diff --git a/crates/victory-gpu/src/memory.rs b/crates/victory-gpu/src/memory.rs
+index 0d505998..540eaaf1 100644
+--- a/crates/victory-gpu/src/memory.rs
++++ b/crates/victory-gpu/src/memory.rs
+@@ -79,7 +79,8 @@
+ //! [`SWEEP`] frames.
+ 
+ use std::collections::{HashMap, VecDeque};
+-use std::sync::{Arc, Mutex};
++use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
++use std::sync::{Arc, Mutex, OnceLock};
+ 
+ use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
+ use windows::Win32::Graphics::Direct3D12::*;
+@@ -237,8 +238,11 @@ struct Memory {
+     heaps: HashMap<usize, (u32, u32)>,
+     /// The frame the faults were last read in.
+     frame: u64,
+-    /// Pages asked for this frame that are not the title's memory.
+-    refused: std::collections::HashSet<u64>,
++    /// Pages asked for that are not the title's memory, and the frame each
++    /// was turned down in ([`refused_frames`]).
++    refused: HashMap<u64, u64>,
++    /// What the count of changes of title memory (`CHECKS`) was when `refused` was last looked at.
++    remaps: u64,
+     stats: Stats,
+     #[cfg(feature = "diagnostics")]
+     dump: dump::Dump,
+@@ -284,6 +288,122 @@ unsafe impl Send for Memory {}
+ 
+ static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
+ 
++/// `VICTORY_RT_PAGE_CACHE` (on; `=0`: as before): the checks that a page is
++/// the title's memory are not asked again for a page that has a copy and
++/// was found to be the title's (each cost the system two queries and a
++/// write-watch reset, 30 to 70 microseconds, at the first use of every
++/// structure by every list: 44 microseconds a builder dispatch in run
++/// 2026-11-30, 15 to 22 ms of the title's thread a frame), and a page found
++/// not to be is not asked again for [`refused_frames`] frames. Both are
++/// forgotten where the title's memory is remapped, unmapped or freed
++/// ([`title_memory_changed`]), and the first every [`RECHECK_FRAMES`] frames
++/// in any case.
++fn page_cache() -> bool {
++    crate::toggled!("VICTORY_RT_PAGE_CACHE")
++}
++
++/// For how many frames a page found not to be the title's is not asked
++/// about again (one: the frame it was found in, as before the cache).
++fn refused_frames() -> u64 {
++    if page_cache() { 16 } else { 1 }
++}
++
++/// Whether a page turned down in frame `turned` is still turned down in
++/// frame `now`, when they are kept `keep` frames.
++fn refusal_holds(turned: u64, now: u64, keep: u64) -> bool {
++    now.wrapping_sub(turned) < keep
++}
++
++/// Whether a page is taken for the title's without asking the system: the
++/// cache is on, the page has a copy, and the full check found it so with no
++/// change of title memory since. A copy alone is not enough: it outlives the
++/// memory it was taken from until it is let go.
++fn trusted(cache: bool, has_copy: bool, checked: bool) -> bool {
++    cache && has_copy && checked
++}
++
++/// Pages found to be the title's are asked again in full this often, for
++/// memory that goes without a call we hear of.
++const RECHECK_FRAMES: u64 = 120;
++
++/// A bit for each page of the directory found to be the title's memory
++/// ([`Memory::possible`]) since title memory last changed there, and a count
++/// of the changes. (Not under the memory's lock: the calls that change title
++/// memory come with other locks held, and must not wait for this one.)
++struct PageChecks {
++    bits: OnceLock<Box<[AtomicU64]>>,
++    /// Counts the calls that remap, unmap or free title memory.
++    changes: AtomicU64,
++    pages: u64,
++}
++
++impl PageChecks {
++    const fn new(pages: u64) -> PageChecks {
++        PageChecks { bits: OnceLock::new(), changes: AtomicU64::new(0), pages }
++    }
++
++    fn bits(&self) -> &[AtomicU64] {
++        self.bits.get_or_init(|| (0..self.pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect())
++    }
++
++    fn checked(&self, page: u64) -> bool {
++        page < self.pages && self.bits.get().is_some_and(|bits| bits[(page / 64) as usize].load(SeqCst) >> (page % 64) & 1 == 1)
++    }
++
++    /// `page` was found to be the title's memory by the check that began when
++    /// the count of changes was `changes`: noted, unless title memory changed
++    /// meanwhile.
++    fn note(&self, page: u64, changes: u64) {
++        if page >= self.pages || self.changes.load(SeqCst) != changes {
++            return;
++        }
++        let word = &self.bits()[(page / 64) as usize];
++        word.fetch_or(1 << (page % 64), SeqCst);
++        // A change that came between the two (its clearing may have been done
++        // before the bit was set): taken back.
++        if self.changes.load(SeqCst) != changes {
++            word.fetch_and(!(1 << (page % 64)), SeqCst);
++        }
++    }
++
++    fn forget_all(&self) {
++        for word in self.bits.get().into_iter().flat_map(|bits| bits.iter()) {
++            word.store(0, SeqCst);
++        }
++    }
++
++    /// Title memory `[at, at + len)` changed: what was found of those pages
++    /// is forgotten.
++    fn changed(&self, at: u64, len: u64) {
++        // (Before the clearing, so that a check that finds the page now and
++        // notes it after is not believed: [`PageChecks::note`].)
++        self.changes.fetch_add(1, SeqCst);
++        let Some(bits) = self.bits.get() else { return };
++        let first = at / PAGE;
++        let end = at.saturating_add(len).div_ceil(PAGE).max(first + 1).min(self.pages);
++        let mut page = first;
++        while page < end {
++            let (lo, hi) = (page % 64, (end - page + page % 64).min(64));
++            let mask = if hi - lo == 64 { u64::MAX } else { ((1u64 << (hi - lo)) - 1) << lo };
++            bits[(page / 64) as usize].fetch_and(!mask, SeqCst);
++            page += hi - lo;
++        }
++    }
++}
++
++static CHECKS: PageChecks = PageChecks::new(MEMORY_PAGES as u64);
++
++fn checked(page: u64) -> bool {
++    CHECKS.checked(page)
++}
++
++/// Title memory `[at, at + len)` was mapped, unmapped, remapped or freed
++/// (`crate::watch`): what was found of its pages is forgotten, the pages
++/// that were found to be the title's and those that were not.
++pub(crate) fn title_memory_changed(at: usize, len: usize) {
++    CHECKS.changed(at as u64, len as u64);
++}
++
+ /// What a draw binds.
+ pub(crate) struct Ready {
+     pub(crate) directory: u64,
+@@ -337,7 +457,8 @@ impl Memory {
+             turned: false,
+             heaps: HashMap::new(),
+             frame: u64::MAX,
+-            refused: Default::default(),
++            refused: HashMap::new(),
++            remaps: 0,
+             stats: Stats::default(),
+             #[cfg(feature = "diagnostics")]
+             dump: Default::default(),
+@@ -362,20 +483,54 @@ impl Memory {
+         ((unsafe { self.entry(page).read() } & !MEMORY_READ_ONLY) as usize).checked_sub(1)
+     }
+ 
++    /// Whether `page` was turned down ([`Memory::possible`]) within
++    /// [`refused_frames`] frames and the title's memory has not been remapped
++    /// since (a remap forgets every such page).
++    fn is_refused(&mut self, page: u64) -> bool {
++        let remaps = CHECKS.changes.load(SeqCst);
++        if remaps != self.remaps {
++            self.remaps = remaps;
++            self.refused.clear();
++        }
++        self.refused.get(&page).is_some_and(|&turned| refusal_holds(turned, self.frame, refused_frames()))
++    }
++
++    /// Whether `page` is known to be the title's memory without asking the
++    /// system: it has a copy, and was found to be the title's by the full
++    /// check ([`Memory::possible`]) with no remap, unmap or free of that
++    /// memory since ([`title_memory_changed`]), `VICTORY_RT_PAGE_CACHE`.
++    fn known(&self, page: u64) -> bool {
++        let known = trusted(page_cache(), self.copy_of(page).is_some(), checked(page));
++        if known {
++            crate::rtlog::page_check(crate::rtlog::Check::Known);
++        }
++        known
++    }
++
+     /// Whether `page` can be given a place: in the directory, not turned down
+-    /// this frame, and the title's GPU memory. (A shader's pointer, or a
++    /// recently, and the title's GPU memory. (A shader's pointer, or a
+     /// constant taken for an address, may be anything.)
+     fn possible(&mut self, page: u64) -> bool {
+         // Not the last entry: addresses past the directory read it, and it
+         // stays empty.
+-        if page < 0x1_0000 || page >= u64::from(MEMORY_PAGES) - 1 || self.refused.contains(&page) {
++        if page < 0x1_0000 || page >= u64::from(MEMORY_PAGES) - 1 {
++            return false;
++        }
++        if self.is_refused(page) {
++            crate::rtlog::page_check(crate::rtlog::Check::Refused);
+             return false;
+         }
++        crate::rtlog::page_check(crate::rtlog::Check::Full);
++        let remaps = CHECKS.changes.load(SeqCst);
+         let at = (page * PAGE) as usize;
+         let ours = crate::texture::committed(at as *const u8, PAGE as usize)
+             && crate::watch::writes(at, at + PAGE as usize, true).is_some();
+-        if !ours {
+-            self.refused.insert(page);
++        if ours {
++            if page_cache() {
++                CHECKS.note(page, remaps);
++            }
++        } else {
++            self.refused.insert(page, self.frame);
+             self.stats.unknown += 1;
+         }
+         ours
+@@ -969,7 +1124,7 @@ impl Memory {
+             if self.copy_of(page).is_some() {
+                 continue;
+             }
+-            if page < 0x1_0000 || page >= u64::from(MEMORY_PAGES) - 1 || self.refused.contains(&page) {
++            if page < 0x1_0000 || page >= u64::from(MEMORY_PAGES) - 1 || self.is_refused(page) {
+                 left[2] += 1;
+             } else if made >= FAULTS {
+                 left[0] += 1;
+@@ -978,7 +1133,7 @@ impl Memory {
+                 self.faulted += 1;
+                 self.given.remove(&page);
+                 self.bring(page, page + 1);
+-            } else if self.refused.contains(&page) {
++            } else if self.is_refused(page) {
+                 left[2] += 1;
+             } else if std::mem::take(&mut self.turned) {
+                 left[1] += 1;
+@@ -1361,7 +1516,14 @@ fn ready_inside(
+     use_: Use,
+     threads: Option<[u32; 3]>,
+ ) -> Option<Ready> {
++    use crate::rtlog::Part;
++    // Laps of the title thread's time, for the log: of the builder's
++    // dispatches only, as the time they are part of is.
++    let timed = use_ != Use::Reads && crate::rtlog::log_on();
++    let clock = || timed.then(std::time::Instant::now);
++    let waiting = clock();
+     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
++    crate::rtlog::lap(Part::Wait, waiting);
+     if guard.is_none() {
+         *guard = Memory::new();
+     }
+@@ -1369,7 +1531,14 @@ fn ready_inside(
+     let frame = crate::frame::current();
+     if m.frame != frame {
+         m.frame = frame;
+-        m.refused.clear();
++        // (Pages turned down stay so for [`refused_frames`] frames, unless
++        // the title's memory is remapped; those found to be the title's
++        // are asked again in full now and then.)
++        let keep = refused_frames();
++        m.refused.retain(|_, &mut turned| refusal_holds(turned, frame, keep));
++        if frame.is_multiple_of(RECHECK_FRAMES) {
++            CHECKS.forget_all();
++        }
+         (m.room, m.full) = (None, false);
+         m.take_faults();
+         m.look_again();
+@@ -1382,6 +1551,7 @@ fn ready_inside(
+         m.trace.dispatch(frame, list, addresses, written, constants, threads);
+     }
+     let builds = use_ != Use::Reads;
++    let logging = clock();
+     if builds && (sizes_wait() || crate::rtlog::watching()) {
+         if asks_size(written, constants, threads) {
+             if sizes_wait() {
+@@ -1407,7 +1577,10 @@ fn ready_inside(
+     {
+         crate::rtlog::copied(from, to, constants);
+     }
++    crate::rtlog::lap(Part::Log, logging);
++    let making = clock();
+     while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
++    crate::rtlog::lap(Part::Another, making);
+     m.stats.uses[usize::from(builds)] += 1;
+     // Once per list and page named: the builder dispatches hundreds of times
+     // a frame with the same arguments.
+@@ -1426,13 +1599,17 @@ fn ready_inside(
+         {
+             let at = u64::from(c) | u64::from(high) << 32;
+             if named(1, at) {
++                let lap = clock();
+                 m.ready(at, 1);
++                crate::rtlog::lap(Part::Ready, lap);
+             }
+         }
+         if builds && (0x0100_0000..0x2000_0000).contains(&c) {
+             let at = u64::from(c) << 8;
+             if named(1, at) {
++                let lap = clock();
+                 m.ready(at, 1);
++                crate::rtlog::lap(Part::Ready, lap);
+             }
+         }
+     }
+@@ -1443,12 +1620,20 @@ fn ready_inside(
+         if builds
+             && list.first_use(usize::MAX - (3 << 33) - (at >> 8) as usize)
+             && crate::shadow::in_buffer(at, 1).is_none()
+-            && m.possible(at / PAGE)
++            && {
++                // (A page that has a copy and was found to be the title's
++                // is not asked about again: [`Memory::known`].)
++                let lap = clock();
++                let ok = m.known(at / PAGE) || m.possible(at / PAGE);
++                crate::rtlog::lap(Part::Possible, lap);
++                ok
++            }
+         {
+             // What it needs, as far as it is known now; the rest when the
+             // list is submitted ([`Memory::land`]).
+             if let Some((len, _)) = m.packed_at(at) {
+                 packed = true;
++                let lap = clock();
+                 for page in at / PAGE..=(at + len - 1) / PAGE {
+                     let new = m.copy_of(page).is_none();
+                     if m.map(page)
+@@ -1458,7 +1643,10 @@ fn ready_inside(
+                         held.theirs = true;
+                     }
+                 }
++                crate::rtlog::lap(Part::Map, lap);
++                let lap = clock();
+                 m.bring(at / PAGE, (at + len - 1) / PAGE + 1);
++                crate::rtlog::lap(Part::Bring, lap);
+             }
+             list.defer_host(move || {
+                 let started = std::time::Instant::now();
+@@ -1467,7 +1655,9 @@ fn ready_inside(
+                 }
+                 crate::rtlog::land_time(started);
+             });
++            let lap = clock();
+             m.bring_up(list);
++            crate::rtlog::lap(Part::BringUp, lap);
+         }
+         if builds && written.contains(&at) && list.first_use(usize::MAX - (4 << 33) - (at >> 2 & 0x7FFF_FFFF) as usize) {
+             if let Some((start, len)) = crate::shadow::in_buffer(at, 1)
+@@ -1485,7 +1675,9 @@ fn ready_inside(
+                     (built.1, built.2) = (frame, built.2 + 1);
+                 }
+                 let before = held(m);
++                let lap = clock();
+                 m.ready(at, BUILT);
++                crate::rtlog::lap(Part::Ready, lap);
+                 came[1] += held(m).saturating_sub(before);
+             }
+         }
+@@ -1495,12 +1687,16 @@ fn ready_inside(
+         let before = held(m);
+         match crate::shadow::in_buffer(at, 1) {
+             Some(_) => {
++                let lap = clock();
+                 m.ready(at, 1);
+                 m.named_in_upload(at);
++                crate::rtlog::lap(Part::Ready, lap);
+                 came[3] += held(m).saturating_sub(before);
+             }
+             None => {
++                let lap = clock();
+                 m.ready(at, if builds { VIEW } else { PAGE });
++                crate::rtlog::lap(Part::Ready, lap);
+                 came[2] += held(m).saturating_sub(before);
+             }
+         }
+@@ -1534,7 +1730,9 @@ fn ready_inside(
+     // half of them, run light-8).
+     let first_read = list.first_use(READ);
+     if list.first_use(usize::MAX - (6 << 33) - m.copies.len()) {
++        let lap = clock();
+         m.bring_up(list);
++        crate::rtlog::lap(Part::BringUp, lap);
+     }
+     if first_read {
+         list.keep(&m.faults.0);
+@@ -1761,6 +1959,98 @@ mod dump {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn a_page_is_taken_for_the_titles_only_with_a_copy_and_a_check_since_the_last_change() {
++        for cache in [false, true] {
++            for copy in [false, true] {
++                for checked in [false, true] {
++                    assert_eq!(trusted(cache, copy, checked), cache && copy && checked, "{cache} {copy} {checked}");
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn a_page_turned_down_stays_so_for_the_frames_it_is_kept() {
++        // The cache off keeps it for the frame it was found in, as before.
++        assert!(refusal_holds(100, 100, 1));
++        assert!(!refusal_holds(100, 101, 1));
++        // On: sixteen frames.
++        assert!(refusal_holds(100, 115, 16));
++        assert!(!refusal_holds(100, 116, 16));
++        // The first frame is u64::MAX before any is seen: no wrap into a hold.
++        assert!(!refusal_holds(5, u64::MAX, 16));
++    }
++
++    #[test]
++    fn a_change_of_title_memory_forgets_the_pages_found_to_be_the_titles_there_and_no_others() {
++        // (Its own bits: the process's are changed by every other test that
++        // remaps memory.)
++        let checks = PageChecks::new(4096);
++        let note = |n: u64| checks.note(n, checks.changes.load(SeqCst));
++        for n in [0, 1, 2, 70, 200, 4095] {
++            note(n);
++            assert!(checks.checked(n), "{n}");
++        }
++        // Pages 1 and 2 (a range that starts and ends inside pages), and 70
++        // in another word of the bits.
++        checks.changed(PAGE + 5, PAGE + 10);
++        checks.changed(70 * PAGE, 1);
++        assert!(checks.checked(0) && checks.checked(200));
++        assert!(!checks.checked(1) && !checks.checked(2) && !checks.checked(70));
++        // No length: the page at the address.
++        checks.changed(0, 0);
++        assert!(!checks.checked(0));
++        // A range that has no end takes the rest, and not long.
++        checks.changed(100 * PAGE, u64::MAX);
++        assert!(!checks.checked(200) && !checks.checked(4095));
++        // Past the directory: nothing, and nothing is read from it.
++        checks.changed(u64::MAX - 10, 100);
++        note(4096);
++        assert!(!checks.checked(4096));
++    }
++
++    #[test]
++    fn a_check_that_a_remap_overtook_is_not_believed() {
++        let checks = PageChecks::new(4096);
++        // The check began, the memory was remapped, and then its answer came.
++        let began = checks.changes.load(SeqCst);
++        checks.changed(5 * PAGE, PAGE);
++        checks.note(5, began);
++        assert!(!checks.checked(5));
++        // One that began after is believed, until the next change.
++        checks.note(5, checks.changes.load(SeqCst));
++        assert!(checks.checked(5));
++        checks.changed(5 * PAGE, PAGE);
++        assert!(!checks.checked(5));
++        // And the whole of them can be forgotten at once.
++        checks.note(7, checks.changes.load(SeqCst));
++        checks.forget_all();
++        assert!(!checks.checked(7));
++    }
++
++    #[test]
++    fn the_calls_that_remap_unmap_or_free_title_memory_reach_the_pages_found() {
++        // The process's own bits: other tests' remaps may clear them between
++        // the noting and the looking, so each is tried again if it was.
++        let page = 0x1_7800u64;
++        let at = (page * PAGE) as usize;
++        let found = || {
++            (0..100).any(|_| {
++                CHECKS.note(page, CHECKS.changes.load(SeqCst));
++                checked(page)
++            })
++        };
++        assert!(found());
++        crate::watch::title_memory_remapped(at, PAGE as usize);
++        assert!(!checked(page), "remapped");
++        assert!(found());
++        crate::watch::title_memory_unmapping(at, PAGE as usize);
++        assert!(!checked(page), "unmapped");
++        assert!(found());
++        crate::watch::title_memory_freed(at, PAGE as usize);
++        assert!(!checked(page), "freed");
++    }
+     #[test]
+     fn a_piece_takes_what_changed() {
+         let mut title = [7u8; PIECE];
+diff --git a/crates/victory-gpu/src/rtlog.rs b/crates/victory-gpu/src/rtlog.rs
+index 29e437c5..3b48aaf1 100644
+--- a/crates/victory-gpu/src/rtlog.rs
++++ b/crates/victory-gpu/src/rtlog.rs
+@@ -600,6 +600,77 @@ pub(crate) fn record_time(started: Instant) {
+     }
+ }
+ 
++/// A part of what the title's thread does in [`crate::memory::ready`] of a
++/// builder dispatch, timed apart ([`lap`]) to show where its time goes.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Part {
++    /// Waiting for the memory's lock.
++    Wait,
++    /// The check that a page is the title's ([`crate::memory`] `possible`).
++    Possible,
++    /// Giving the pages of a packed structure places.
++    Map,
++    /// Taking their bytes from title memory.
++    Bring,
++    /// Making another arena.
++    Another,
++    /// Bringing the copies up to date at the list's submission (the asking).
++    BringUp,
++    /// This log's own work in there.
++    Log,
++    /// The pages the dispatch's constants and views name (`Memory::ready`).
++    Ready,
++}
++
++impl Part {
++    const COUNT: usize = 8;
++    const ALL: [Part; Part::COUNT] =
++        [Part::Wait, Part::Possible, Part::Map, Part::Bring, Part::Another, Part::BringUp, Part::Log, Part::Ready];
++
++    fn label(self) -> &'static str {
++        match self {
++            Part::Wait => "waiting for the lock",
++            Part::Possible => "page checks",
++            Part::Map => "map",
++            Part::Bring => "bring",
++            Part::Another => "another arena",
++            Part::BringUp => "bring up",
++            Part::Log => "this log",
++            Part::Ready => "named pages",
++        }
++    }
++}
++
++static SPLIT_US: [AtomicU64; Part::COUNT] = [const { AtomicU64::new(0) }; Part::COUNT];
++
++/// The time since `started` (the clock of the lap: `Instant::now` when laps are timed) is `part`'s, for the frame line.
++pub(crate) fn lap(part: Part, started: Option<Instant>) {
++    if let Some(started) = started {
++        SPLIT_US[part as usize].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
++    }
++}
++
++/// How a page check went ([`crate::memory`] `possible`, `known`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Check {
++    /// Not asked: the page has a copy and nothing remapped it since it was
++    /// found to be the title's.
++    Known,
++    /// Asked in full: the system was asked whether it is committed and
++    /// watched.
++    Full,
++    /// Turned down from the cache of pages found not to be the title's.
++    Refused,
++}
++
++static CHECKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
++
++pub(crate) fn page_check(how: Check) {
++    if log_on() {
++        CHECKS[how as usize].fetch_add(1, Relaxed);
++    }
++}
++
+ /// The time the submitting thread took landing a structure
+ /// ([`crate::memory`]'s step at the submission).
+ pub(crate) fn land_time(started: Instant) {
+@@ -666,6 +737,13 @@ fn tick(frame: u64) {
+     let untracked = take(&MATCH_UNTRACKED);
+     let sizes: [u64; 4] = std::array::from_fn(|i| take(&MATCH_SIZE[i]));
+     let (record, land, header) = (take(&RECORD_US), take(&LAND_US), take(&HEADER_US));
++    let split: [u64; Part::COUNT] = std::array::from_fn(|i| take(&SPLIT_US[i]));
++    let checks: [u64; 3] = std::array::from_fn(|i| take(&CHECKS[i]));
++    let split_text = Part::ALL
++        .iter()
++        .map(|p| format!("{} {:.2}", p.label(), split[*p as usize] as f64 / 1e3))
++        .collect::<Vec<_>>()
++        .join(", ");
+     let mut methods = String::new();
+     for (which, row) in METHODS.iter().enumerate() {
+         for (slot, counter) in row.iter().enumerate() {
+@@ -706,10 +784,13 @@ fn tick(frame: u64) {
+     tracing::info!(
+         "rt frame {}: dispatches (direct+indirect): {kinds}; resolves asked {groups} groups direct and up to {records} records indirect; size asks {asks} (and {off} whose slot is not in a small title buffer), landed {landed} (raised {raised}, header not usable {no_header}); \
+          structure copies {copies} (read before landed {before}, needing more than they took {short}); overlaps {overlaps}; \
+-         structure memory: title thread {:.2} ms recording, submit thread {:.2} ms landing (headers {:.2} ms of it); \
++         structure memory: title thread {:.2} ms recording (ms of it: {split_text}; page checks: {} known by a copy, {} in full, {} turned down from the cache), submit thread {:.2} ms landing (headers {:.2} ms of it); \
+          ray-tracing methods called that we do not have:{}",
+         frame.saturating_sub(1),
+         record as f64 / 1e3,
++        checks[Check::Known as usize],
++        checks[Check::Full as usize],
++        checks[Check::Refused as usize],
+         land as f64 / 1e3,
+         header as f64 / 1e3,
+         if methods.is_empty() { " none".to_owned() } else { methods }
+diff --git a/crates/victory-gpu/src/watch.rs b/crates/victory-gpu/src/watch.rs
+index f4e0a666..70a4be44 100644
+--- a/crates/victory-gpu/src/watch.rs
++++ b/crates/victory-gpu/src/watch.rs
+@@ -3133,6 +3133,8 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
+ /// of the next memory at the address.
+ pub fn title_memory_freed(at: usize, len: usize) {
+     crate::shadow::write_combined_freed(at, len);
++    // (With no length, the whole allocation at `at`.)
++    crate::memory::title_memory_changed(at, if len == 0 { allocation_end(at, at).saturating_sub(at).max(1) } else { len });
+     let mut g = guards();
+     let first = at / BLOCK;
+     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
+@@ -3186,6 +3188,9 @@ fn allocation_end(at: usize, inside: usize) -> usize {
+ /// Tells what keeps track of what title memory shows; the guards, with no
+ /// block of the range known unmapped.
+ fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static, Guards> {
++    // What the address-by-address memory found of these pages (that they are
++    // the title's, or are not) is not known any more.
++    crate::memory::title_memory_changed(at, len);
+     // A placed texture there arrives, goes or changes with no descriptor
+     // written.
+     crate::descriptor::host::remapped(at, len);

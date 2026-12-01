@@ -1,0 +1,58 @@
+From 8bb1efbcc30e39fa403add145d4c62cba8b7fd00 Mon Sep 17 00:00:00 2001
+From: ALi <159044754+tshadofr@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 17:16:54 +0300
+Subject: [PATCH 150/156] Leila: on AMD cards without the structure builder,
+ the ray-tracing skinning programs are left out (driver compiler crash)
+
+---
+ crates/victory-gpu/src/pipeline/make.rs | 9 +++++++++
+ crates/victory-shader/src/emit/lower.rs | 2 +-
+ crates/victory-shader/src/emit/mod.rs   | 2 +-
+ 3 files changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/crates/victory-gpu/src/pipeline/make.rs b/crates/victory-gpu/src/pipeline/make.rs
+index ccec2adb..412d3119 100644
+--- a/crates/victory-gpu/src/pipeline/make.rs
++++ b/crates/victory-gpu/src/pipeline/make.rs
+@@ -169,6 +169,15 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+     if skip_rt && named(shaders, b"CS_RaytracingResolve") {
+         return Some("shades ray-tracing hits without BVH, left out");
+     }
++    static AMD_SKIP_RT_SKIN: OnceLock<bool> = OnceLock::new();
++    let amd_skip_rt_skin = *AMD_SKIP_RT_SKIN.get_or_init(|| {
++        victory_shader::emit::host_amd()
++            && std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1")
++            && std::env::var_os("VICTORY_AMD_RT_SKIN").is_none_or(|v| v != "1")
++    });
++    if amd_skip_rt_skin && named(shaders, b"bvh_skinning") {
++        return Some("ray-tracing skinning without the structure builder on AMD, left out");
++    }
+     // The screen probes' ray activation runs without the structure builder
+     // too: left out, the probes kept stale values and surfaces lit mostly by
+     // them took a magenta or violet cast (papers on a wall, irises), at no
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 10e2bbf3..4e62572f 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -1802,7 +1802,7 @@ pub fn host_settings() -> [u32; 4] {
+ 
+ static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+ 
+-pub(crate) fn host_amd() -> bool {
++pub fn host_amd() -> bool {
+     HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed)
+ }
+ 
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index c42b37a4..9e59c18a 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -127,7 +127,7 @@ use crate::{ShaderError, io, ir, resource, structure};
+ 
+ pub use bitcode::census;
+ pub use sampler::StaticSampler;
+-pub use lower::{host_settings, set_host_max_wave, set_host_nvidia, set_host_rdna};
++pub use lower::{host_amd, host_settings, set_host_max_wave, set_host_nvidia, set_host_rdna};
+ pub use rect::rect_list_gs;
+ pub use shader::{
+     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,

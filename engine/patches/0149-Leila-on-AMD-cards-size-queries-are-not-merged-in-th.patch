@@ -1,0 +1,38 @@
+From c6d18f037b7458bacf7be392252b162e9a465410 Mon Sep 17 00:00:00 2001
+From: ALi <159044754+tshadofr@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 16:54:53 +0300
+Subject: [PATCH 149/156] Leila: on AMD cards, size queries are not merged in
+ the translator (RDNA4 compiler crash)
+
+---
+ crates/victory-shader/src/emit/bitcode/opt.rs | 1 +
+ crates/victory-shader/src/emit/lower.rs       | 4 ++++
+ 2 files changed, 5 insertions(+)
+
+diff --git a/crates/victory-shader/src/emit/bitcode/opt.rs b/crates/victory-shader/src/emit/bitcode/opt.rs
+index 55b98d9a..6e534cc9 100644
+--- a/crates/victory-shader/src/emit/bitcode/opt.rs
++++ b/crates/victory-shader/src/emit/bitcode/opt.rs
+@@ -745,6 +745,7 @@ impl Module {
+             Op::Cmp(p, a, b) => Key::Cmp(*p, *a, *b),
+             Op::Select(c, t, f) => Key::Select(*c, *t, *f),
+             Op::Extract(a, n) => Key::Extract(*a, *n),
++            Op::Call(f, _) if crate::emit::lower::host_amd() && self.funcs[*f as usize].name == "dx.op.getDimensions" => return None,
+             Op::Call(f, args) => Key::Call(*f, args.clone()),
+             Op::Gep(ty, p, idx) => Key::Gep(*ty, *p, idx.clone()),
+             Op::Load(p) => Key::Load(*p),
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index c4b7feb9..10e2bbf3 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -1802,6 +1802,10 @@ pub fn host_settings() -> [u32; 4] {
+ 
+ static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+ 
++pub(crate) fn host_amd() -> bool {
++    HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed)
++}
++
+ /// Tells the translator that the host's shaders run on AMD RDNA hardware
+ /// ([`super::rdna_float`]).
+ pub fn set_host_rdna(on: bool) {

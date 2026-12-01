@@ -1,0 +1,1658 @@
+From a5857d4eca85ed2938c4fcbc68d925b43e78fd5a Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 20:29:24 +0000
+Subject: [PATCH 053/156] Leila: submit stage 0 and 1, the submitting thread's
+ time attributed, refreshes check only the ranges a write touches, a lock-free
+ no-op check, the sift switch
+
+Stage 0 (counting only, nothing that reaches the card changes). The frame lines say where the submitting thread's unattributed time goes: queue::behind counts the busy time per job kind (run, joined, present, signal) with their counts, the host's execute inside them, and the time a step spends outside go; the host counts nanoseconds in execute_parts before submit (cut_for, split, cuts tried), Batch::title_written calls by step kind (copy, run, placed) with the refreshed ranges each made the batch forget, and refresh steps against distinct ones per submission. The frame line of the stood-with-nothing-to-run counts stays as it was.
+
+Stage 1. VICTORY_REFRESH_RANGES (on, =0 as before): for a copy or placed step (Batch::title_written_range) the pending refreshes whose span lies over the write, or over another view of the same pages, are done in front of it, the rest stay pending for the next flush; the ranges refreshed ahead of the steps are forgotten only where the write is. A run stays a barrier for the whole batch, as does a write whose views are not tracked. In patch 0010's placed copy taken for the title's own (VICTORY_PLACED_TITLE) the write is the copy's range too.
+
+VICTORY_NOTHING_NEW_ATOMIC (on, =0 the locked check): Shadow::nothing_new takes no lock, the pages' notes of a copy are mirrored in atomics stored (Release) once the bytes are in the copy, the two ranged notes in a sequence lock, and the journal's page epochs in a lock-free table that Journal::note stores to (watch::nothing_new_atomic). The journal is read only for the ranges asked ahead, and not if the range is known by its bits. Where a caller holds the batch's journal read guard (the refresh flushes) the guard is used for it, and not taken twice.
+
+VICTORY_FLUSH_SIFT (on, =0 off): patches 0007 and 0030 already tell the refreshes known to copy nothing on all threads before the write watch is asked ahead, in refresh_front and, for the very many, in the flush the same way; the switch now turns that sift off (the very many are then asked for all and told beside the others' copies, as before it), and the flush's chunked check beside the copies is not repeated for what was sifted.
+
+Not ported: nothing of the four commits was left out. The fix's own sift of the flush (sift_unchanged) is written with Leila's shared journal guard per chunk of copies and its chunked threads, since the upstream's wide_each_from and wide_chunk_many are not in Leila; the flush of refresh_front keeps the sift Leila has, behind the switch.
+
+Tests: refresh steps and title writes counted for the frame line; a flush of many copies, nearly all clean, still copies what changed; a write overlapping what was refreshed ahead checks that range again, a write elsewhere leaves the batch as it was, a write does only the pending refreshes over it, a run clears everything, a write through one view is a write to the others, range-targeted writes leave the copies as whole barriers do; the lock-free check is never told nothing new after a write and agrees with the locked one; the page epochs table; every entry done tells the time outside its go.
+---
+ crates/victory-gpu/src/host.rs         | 767 ++++++++++++++++++++++++-
+ crates/victory-gpu/src/queue/behind.rs |  90 ++-
+ crates/victory-gpu/src/shadow.rs       | 100 +++-
+ crates/victory-gpu/src/watch.rs        | 241 ++++++++
+ 4 files changed, 1181 insertions(+), 17 deletions(-)
+
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 14e82055..1b4b3d2f 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -6083,12 +6083,22 @@ impl Host {
+             crate::list::recycle(lists, &order);
+             return;
+         }
++        let pre = std::time::Instant::now();
+         late_threads();
+-        if let Some(cut) = {
++        let cut = {
+             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
+-            card_steps::cut_for(&runs)
+-        } {
+-            match split(lists, order, cut) {
++            let looked = std::time::Instant::now();
++            let cut = card_steps::cut_for(&runs);
++            EXEC_PRE[0].fetch_add(looked.elapsed().as_nanos() as u64, Ordering::Relaxed);
++            cut
++        };
++        if let Some(cut) = cut {
++            let cutting = std::time::Instant::now();
++            let halves = split(lists, order, cut);
++            EXEC_PRE[1].fetch_add(cutting.elapsed().as_nanos() as u64, Ordering::Relaxed);
++            EXEC_PRE[2].fetch_add(1, Ordering::Relaxed);
++            EXEC_PRE[3].fetch_add(pre.elapsed().as_nanos() as u64, Ordering::Relaxed);
++            match halves {
+                 Ok([(lists, order), (more, behind)]) => {
+                     let first: Vec<usize> = parts.iter().copied().filter(|&p| p < cut).collect();
+                     let second: Vec<usize> = parts.iter().filter(|&&p| p > cut).map(|p| p - cut).collect();
+@@ -6099,6 +6109,7 @@ impl Host {
+             }
+             return;
+         }
++        EXEC_PRE[3].fetch_add(pre.elapsed().as_nanos() as u64, Ordering::Relaxed);
+         self.send_late(lists, order, parts);
+     }
+ 
+@@ -8617,7 +8628,7 @@ impl HostList {
+                         copies += 1;
+                     }
+                     batch.fill();
+-                    batch.title_written();
++                    batch.written(TITLE_COPY, dst, len);
+                     // Into a heap's records: the rounds asked for earlier
+                     // did not see it (`crate::heap_marks`).
+                     if crate::heap_marks::on() && crate::descriptor::in_shader_heap(dst, len) {
+@@ -8660,7 +8671,7 @@ impl HostList {
+                     let titles = !free && p.titles(air);
+                     batch.fill();
+                     if free || titles {
+-                        batch.title_written();
++                        batch.written(TITLE_PLACED, p.dst, p.len);
+                     }
+                     if titles {
+                         static TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+@@ -8686,6 +8697,7 @@ impl HostList {
+                         refreshes += 1;
+                         refreshed += *len as u64;
+                     }
++                    batch.note_refresh(shadow, *address, *len);
+                     batch.add(shadow, *address, *len);
+                     continue;
+                 }
+@@ -8694,7 +8706,7 @@ impl HostList {
+                     #[cfg(feature = "diagnostics")]
+                     let started = std::time::Instant::now();
+                     if matches!(step, Step::Run(_)) {
+-                        batch.title_written();
++                        batch.title_written_by(TITLE_RUN);
+                         // (It may write anywhere, a heap's records too.)
+                         if crate::heap_marks::on() {
+                             crate::heap_marks::prep_wrote();
+@@ -8815,6 +8827,27 @@ impl std::hash::Hasher for AddressHash {
+ /// ([`submit_split_line`]).
+ static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+ 
++/// Since the last frame-rate line, in `execute_parts` before the submission
++/// is sent: nanoseconds in `card_steps::cut_for` (with the list of the runs it
++/// is given), nanoseconds in [`split`], the cuts made, and the nanoseconds of
++/// the whole of what comes before `submit` there.
++static EXEC_PRE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
++
++/// Since the last frame-rate line: the calls of [`Batch::title_written`] (and
++/// of its caller's kind: a copy, a run, a placed step), then the ranges the
++/// batch had refreshed ahead that each kind made it forget, and the refresh
++/// steps run by the batch, and how many of those were of a copy and range not
++/// seen before in the submission (a direct-mapped table: a collision makes
++/// one count as new).
++static TITLE_WRITES: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
++const TITLE_COPY: usize = 0;
++const TITLE_RUN: usize = 1;
++const TITLE_PLACED: usize = 2;
++/// Offset of the count of ranges forgotten, by kind.
++const TITLE_FORGOT: usize = 3;
++/// Refresh steps, and those of a range not seen before in the submission.
++const REFRESH_STEPS: usize = 6;
++
+ /// Since the last frame-rate line: flushes of refreshes, their refreshes,
+ /// those known to copy nothing, and those done on several threads.
+ static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+@@ -8878,6 +8911,8 @@ fn submit_split_line(frames: f64) {
+     let ms: [f64; 16] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+     let f: [f64; 4] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+     let after = AFTER_SEND.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
++    let pre: [f64; 4] = std::array::from_fn(|i| EXEC_PRE[i].swap(0, Ordering::Relaxed) as f64 / frames);
++    let title: [f64; 8] = std::array::from_fn(|i| TITLE_WRITES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+     let all: f64 = [0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15].iter().map(|&i| ms[i]).sum();
+     if all + after <= 0.0 {
+         return;
+@@ -8890,7 +8925,10 @@ fn submit_split_line(frames: f64) {
+          in the card's memory, {:.1} sending the lists (VICTORY_LIGHT_REFRESH is {}); ahead of these {:.1} waiting for the \
+          submission lock, {:.1} planning steps done on the card, {:.1} waiting for flights, {:.1} the heaps' records and what is \
+          swept; at the end {:.1} waiting for the heaps' records; after the sending {after:.1} (the flight noted, landed lists \
+-         reset and given back)",
++         reset and given back); before the sending, outside all these, {:.1} ms in `execute_parts` ({:.2} of them finding where \
++         to cut the submission for the card, {:.2} cutting it, {:.1} cuts tried); the title's memory written by steps of ours \
++         made the batch forget what it had refreshed: by {:.0} copies (forgetting {:.0} ranges), {:.0} runs ({:.0}), {:.0} placed \
++         ({:.0}); of {:.0} refresh steps {:.0} were of a copy and range not met before in their submission",
+         ms[0],
+         ms[8],
+         ms[1],
+@@ -8912,6 +8950,18 @@ fn submit_split_line(frames: f64) {
+         ms[13],
+         ms[14],
+         ms[15],
++        pre[3] / 1e6,
++        pre[0] / 1e6,
++        pre[1] / 1e6,
++        pre[2],
++        title[TITLE_COPY],
++        title[TITLE_FORGOT + TITLE_COPY],
++        title[TITLE_RUN],
++        title[TITLE_FORGOT + TITLE_RUN],
++        title[TITLE_PLACED],
++        title[TITLE_FORGOT + TITLE_PLACED],
++        title[REFRESH_STEPS],
++        title[REFRESH_STEPS + 1],
+     );
+     let hits = LAST_ADDED_HITS.swap(0, Ordering::Relaxed) as f64;
+     if hits > 0.0 {
+@@ -9070,6 +9120,18 @@ struct Batch {
+     /// Refreshes added that found it so, counted into [`LAST_ADDED_HITS`] when
+     /// the batch is given back.
+     last_hits: u64,
++    /// Counted here and added to [`TITLE_WRITES`] when the batch is given
++    /// back (a copy's write comes thousands of times a frame): the writes of
++    /// title memory by kind, the refreshed ranges each made it forget, the
++    /// refresh steps and those of a range not seen in the submission before.
++    tally: [u64; 8],
++    /// Direct-mapped hashes of the refresh steps seen in this submission
++    /// (`tally[REFRESH_STEPS + 1]`), and a number of the submission mixed into
++    /// each, so that it needs no clearing.
++    seen: Vec<u64>,
++    salt: u64,
++    /// Room for the ranges one title write changes ([`Batch::title_written_range`]).
++    affected: Vec<(usize, usize)>,
+ }
+ 
+ /// What [`Batch::ahead`] and [`Batch::index`] held of the copy (by address)
+@@ -9104,6 +9166,19 @@ fn ahead_of_writes() -> bool {
+     *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_AHEAD").is_none_or(|v| v != "0") && wide_refresh() && crate::watch::light())
+ }
+ 
++/// Whether a write of title memory by a copy or a placed step of a submission
++/// makes its batch check again only what it overlaps
++/// (`VICTORY_REFRESH_RANGES=0`: all of it, as a run of ours does).
++///
++/// Every such step was a barrier for the whole batch: the refreshes pending
++/// were all done in front of it and everything brought up to date ahead was
++/// forgotten, so the same copies were checked again after each of the ~40 a
++/// frame, 7,600 refreshes of which 5,100 were known clean. The title's bytes
++/// outside the range a step writes are the same before and after it.
++fn refresh_ranges() -> bool {
++    crate::toggled!("VICTORY_REFRESH_RANGES")
++}
++
+ /// Whether everything a submission refreshes is brought up to date in one go,
+ /// on several threads, ahead of its steps (`VICTORY_REFRESH_FRONT=1`, and with
+ /// `VICTORY_JOIN_PARTS`, which needs it; else in groups where the steps ask
+@@ -9331,6 +9406,12 @@ impl Batch {
+         self.ahead.clear();
+         self.front = false;
+         LAST_ADDED_HITS.fetch_add(std::mem::take(&mut self.last_hits), Ordering::Relaxed);
++        for (total, mine) in TITLE_WRITES.iter().zip(self.tally.iter_mut()) {
++            if *mine != 0 {
++                total.fetch_add(std::mem::take(mine), Ordering::Relaxed);
++            }
++        }
++        self.salt = self.salt.wrapping_add(1);
+         self.last = LastAdded::default();
+         self.spans.clear();
+         self.spans_at.clear();
+@@ -9455,6 +9536,121 @@ impl Batch {
+         self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
+     }
+ 
++    /// [`Batch::title_written`] of a step of the kind `kind` ([`TITLE_COPY`]..),
++    /// counted for the frame line.
++    fn title_written_by(&mut self, kind: usize) {
++        self.tally[kind] += 1;
++        self.tally[TITLE_FORGOT + kind] += self.ahead.len() as u64;
++        self.title_written();
++    }
++
++    /// [`Batch::title_written_range`] of a copy or placed step's destination,
++    /// or, with `VICTORY_REFRESH_RANGES=0`, [`Batch::title_written_by`].
++    fn written(&mut self, kind: usize, dst: usize, len: usize) {
++        if refresh_ranges() {
++            self.title_written_range(kind, dst, len);
++        } else {
++            self.title_written_by(kind);
++        }
++    }
++
++    /// Before a step that writes title memory `[dst, dst + len)` and nothing
++    /// else (a copy or a placed step; a run of ours may write anywhere and
++    /// is [`Batch::title_written`]): what the write changes is brought up to
++    /// date first and checked again after it, and what it does not change
++    /// stays as it was.
++    ///
++    /// Of the batch's pending refreshes (one span per copy) those whose span
++    /// lies over the write, or over another view of the same pages
++    /// ([`crate::watch::written_ranges_into`]), are done now, in front of it;
++    /// the others stay pending, and are done at the next flush, as the title's
++    /// bytes in them are the same then. Of what was brought up to date ahead
++    /// of the steps the same ranges are forgotten (a span the write cuts keeps
++    /// its larger part), so the refreshes that follow it ask again; the rest
++    /// stays known, and its refresh steps add nothing. The textures are
++    /// checked again after any write, as for [`Batch::title_written`]: they
++    /// have no range here.
++    fn title_written_range(&mut self, kind: usize, dst: usize, len: usize) {
++        let mut affected = std::mem::take(&mut self.affected);
++        if len == 0 || !crate::watch::written_ranges_into(dst, len, &mut affected) {
++            // (Its views are not known, or it writes nothing we can place.)
++            self.affected = affected;
++            return self.title_written_by(kind);
++        }
++        self.tally[kind] += 1;
++        let overlaps = |from: usize, to: usize| affected.iter().any(|&(a, b)| a < to && from < b);
++        self.refresh_textures();
++        self.textures.clear();
++        self.last = LastAdded::default();
++        let mut forgot = 0u64;
++        self.ahead.retain(|_, span| {
++            for &(a, b) in &affected {
++                let (from, to) = *span;
++                if from >= b || a >= to {
++                    continue;
++                }
++                forgot += 1;
++                *span = match (from < a, b < to) {
++                    (false, false) => return false,
++                    (true, false) => (from, a),
++                    (false, true) => (b, to),
++                    (true, true) if a - from >= to - b => (from, a),
++                    (true, true) => (b, to),
++                };
++            }
++            true
++        });
++        self.tally[TITLE_FORGOT + kind] += forgot;
++        let mut hit = Vec::new();
++        let mut at = 0;
++        while at < self.refreshes.len() {
++            let (_, from, to) = self.refreshes[at];
++            if !overlaps(from, to) {
++                at += 1;
++                continue;
++            }
++            let entry = self.refreshes.swap_remove(at);
++            self.index.remove(&(std::sync::Arc::as_ptr(&entry.0) as usize));
++            // The last entry took its place.
++            if let Some(moved) = self.refreshes.get(at) {
++                self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
++            }
++            hit.push(entry);
++        }
++        self.affected = affected;
++        if hit.is_empty() {
++            return;
++        }
++        let (began, all) = (std::time::Instant::now(), hit.len());
++        let _flush = crate::timeline::span("refreshes of copies");
++        // The others wait where they are while these are done.
++        let kept = std::mem::replace(&mut self.refreshes, hit);
++        let kept_index = std::mem::take(&mut self.index);
++        self.flush_all();
++        self.refreshes = kept;
++        self.index = kept_index;
++        SPLIT[6].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
++        FLUSHES[0].fetch_add(1, Ordering::Relaxed);
++        FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
++    }
++
++    /// Notes a refresh step of the submission, and whether its copy and range
++    /// came before in it, for the frame line.
++    fn note_refresh(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
++        const SLOTS: usize = 1 << 12;
++        if self.seen.is_empty() {
++            self.seen = vec![0; SLOTS];
++        }
++        let mix = |h: u64, n: usize| (h ^ n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23);
++        let h = mix(mix(mix(mix(1, std::sync::Arc::as_ptr(shadow) as usize), address), len), self.salt as usize) | 1;
++        let slot = (h >> 24) as usize & (SLOTS - 1);
++        self.tally[REFRESH_STEPS] += 1;
++        if self.seen[slot] != h {
++            self.seen[slot] = h;
++            self.tally[REFRESH_STEPS + 1] += 1;
++        }
++    }
++
+     /// Before a step that writes title memory: pending refreshes are done
+     /// first, and textures are checked again after it.
+     fn title_written(&mut self) {
+@@ -9520,7 +9716,7 @@ impl Batch {
+         if all <= FEW {
+             let journal = crate::watch::read_journal();
+             spans.retain(|(shadow, from, to)| !shadow.nothing_new_with(&journal, *from, *to - *from));
+-        } else {
++        } else if crate::watch::light() && flush_sift() {
+             use std::sync::atomic::AtomicBool;
+             let shared = std::sync::Arc::new(std::mem::take(&mut spans));
+             let nothing: std::sync::Arc<Vec<AtomicBool>> = std::sync::Arc::new((0..all).map(|_| AtomicBool::new(false)).collect());
+@@ -9690,6 +9886,14 @@ impl Batch {
+             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
+         }
++        // Of very many, the threads tell those that copy nothing before the
++        // write watch is asked for them (`VICTORY_FLUSH_SIFT`).
++        let sifted = light && self.refreshes.len() > FEW && flush_sift();
++        if sifted {
++            let started = std::time::Instant::now();
++            self.refreshes = sift_unchanged(std::mem::take(&mut self.refreshes));
++            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
++        }
+         // One write-watch asking for the copies that lie close together,
+         // not one per copy.
+         let ahead = self.refreshes.len() > 1;
+@@ -9718,7 +9922,7 @@ impl Batch {
+                 // journal), and flush the skipped count once per chunk.
+                 const CHUNK: usize = 32;
+                 let refreshes = std::mem::take(&mut self.refreshes);
+-                let check_noop = refreshes.len() > FEW;
++                let check_noop = refreshes.len() > FEW && !sifted;
+                 crate::shadow::wide_chunks(refreshes.len(), CHUNK, move |range| {
+                     if !check_noop {
+                         for i in range {
+@@ -9771,6 +9975,47 @@ impl Batch {
+     }
+ }
+ 
++/// Whether a flush of very many refreshes (the heap's buffer views once a
++/// frame) tells those known to copy nothing on all threads before the write
++/// watch is asked ahead, and asks it for the rest only
++/// (`VICTORY_FLUSH_SIFT=0`: it is asked for all, and each is told beside the
++/// others' copies). Upstream's `VICTORY_FLUSH_SIFT` (#1133, #1761), which is off there by default.
++///
++/// With few the batch tells them itself before anything is asked; with very
++/// many the asking ahead took every range, 4,100 of them in a flush, though
++/// 85% of them copy nothing. What is dropped is what [`Shadow::nothing_new`]
++/// says copies nothing, which the refresh would have found out itself, so
++/// what reaches the copies is the same.
++fn flush_sift() -> bool {
++    crate::toggled!("VICTORY_FLUSH_SIFT")
++}
++
++/// [`flush_sift`]: of `refreshes` those that may copy something, in their
++/// order; those that do not are counted into [`FLUSHES`]` [2]`.
++fn sift_unchanged(
++    refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
++) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
++    use std::sync::atomic::AtomicBool;
++    let all = refreshes.len();
++    let refreshes = std::sync::Arc::new(refreshes);
++    let keep: std::sync::Arc<Vec<AtomicBool>> = std::sync::Arc::new((0..all).map(|_| AtomicBool::new(false)).collect());
++    let (theirs, marks) = (refreshes.clone(), keep.clone());
++    crate::shadow::wide_chunks(all, 64, move |range| {
++        let journal = crate::watch::read_journal();
++        for i in range {
++            let (shadow, from, to) = &theirs[i];
++            if !shadow.nothing_new_with(&journal, *from, *to - *from) {
++                marks[i].store(true, Ordering::Relaxed);
++            }
++        }
++    });
++    // (The threads are done and let go of theirs.)
++    let refreshes = std::sync::Arc::try_unwrap(refreshes).unwrap_or_else(|held| (*held).clone());
++    let left: Vec<_> = refreshes.into_iter().zip(keep.iter()).filter(|(_, k)| k.load(Ordering::Relaxed)).map(|(r, _)| r).collect();
++    FLUSHES[2].fetch_add((all - left.len()) as u64, Ordering::Relaxed);
++    left
++}
++
+ /// Copies title memory at submission. The ranges were checked against their
+ /// resources when recorded, but the title may since have unmapped pages of
+ /// them (tiled memory, page mappings), which read as zeros here; a title
+@@ -12088,7 +12333,7 @@ mod spare {
+ 
+ #[cfg(test)]
+ mod refresh_tests {
+-    use super::Batch;
++    use super::{Batch, REFRESH_STEPS, TITLE_COPY, TITLE_FORGOT, TITLE_PLACED, TITLE_RUN};
+     use crate::shadow::Shadow;
+     use std::sync::Arc;
+     use windows_sys::Win32::System::Memory::{
+@@ -12316,6 +12561,416 @@ mod refresh_tests {
+         batch.flush();
+     }
+ 
++    /// Two copies of title memory (write-watched, one page ahead of the
++    /// other) with their bytes, the first filled with `1` and refreshed.
++    fn two_copies() -> (usize, [(Arc<Shadow>, *mut u8); 2]) {
++        const LEN: usize = 8 * PAGE;
++        let region = title(LEN, false);
++        // SAFETY: the test's own memory.
++        unsafe { std::ptr::write_bytes(region as *mut u8, 1, LEN) };
++        let copy = |i: usize| {
++            let data = memory(4 * PAGE);
++            (Shadow::unbacked((region + i * 4 * PAGE) as u64, data, (4 * PAGE) as u64, false), data)
++        };
++        let copies = [copy(0), copy(1)];
++        for (shadow, _) in &copies {
++            let (start, len) = shadow.span();
++            shadow.update(start as usize, len as usize);
++        }
++        (region, copies)
++    }
++
++    /// What a copy holds, and what title memory holds, of `[at, at + n)`.
++    fn held(copy: &(Arc<Shadow>, *mut u8), at: usize, _bytes: usize) -> (u8, u8) {
++        let start = copy.0.span().0 as usize;
++        // SAFETY: inside the copy and the title memory of the test.
++        unsafe { (copy.1.add(at - start).read_volatile(), (at as *const u8).read_volatile()) }
++    }
++
++    fn put(at: usize, n: usize, value: u8) {
++        // SAFETY: the test's own title memory.
++        unsafe { std::ptr::write_bytes(at as *mut u8, value, n) };
++    }
++
++    /// A copy or placed step that writes title memory a copy's refresh
++    /// covered ahead of the steps makes the next refresh of that range
++    /// ask again: the copy is brought up to date from what the step wrote.
++    /// A range of the span it does not cut stays known, and the larger part
++    /// of a span it cuts.
++    #[test]
++    fn a_write_overlapping_what_was_refreshed_ahead_checks_that_range_again() {
++        let _one = one_submission();
++        let (region, copies) = two_copies();
++        let [a, b] = &copies;
++        let key = |s: &Arc<Shadow>| Arc::as_ptr(s) as usize;
++        let mut batch = Batch { front: true, ..Default::default() };
++        batch.ahead.insert(key(&a.0), (region, region + 4 * PAGE));
++        batch.ahead.insert(key(&b.0), (region + 4 * PAGE, region + 8 * PAGE));
++        // Before the write: inside what was done ahead, nothing is added.
++        batch.add(&a.0, region + PAGE, 50);
++        assert!(batch.refreshes.is_empty());
++        // A step writes 100 bytes of the first copy's span, one page in; the
++        // title's source of them changed with it.
++        put(region + PAGE, 100, 2);
++        batch.title_written_range(TITLE_COPY, region + PAGE, 100);
++        // The larger part of the span stays known (after the write)...
++        assert_eq!(batch.ahead.get(&key(&a.0)), Some(&(region + PAGE + 100, region + 4 * PAGE)));
++        batch.add(&a.0, region + 2 * PAGE, 50);
++        assert!(batch.refreshes.is_empty(), "inside the part that stays");
++        // ...and the other copy's is not touched at all.
++        assert_eq!(batch.ahead.get(&key(&b.0)), Some(&(region + 4 * PAGE, region + 8 * PAGE)));
++        // The cut part is asked again, and the copy then holds the new bytes.
++        batch.add(&a.0, region + 10, 20);
++        batch.add(&a.0, region + PAGE, 50);
++        assert_eq!(batch.refreshes.len(), 1);
++        assert_eq!(held(a, region + PAGE, 1), (1, 2), "not yet");
++        batch.flush();
++        assert_eq!(held(a, region + PAGE, 1), (2, 2));
++        assert_eq!(held(a, region + 10, 1), (1, 1));
++        assert!(batch.refreshes.is_empty());
++        assert_eq!(batch.tally[TITLE_FORGOT + TITLE_COPY], 1);
++        // A write across all of a span forgets it.
++        batch.title_written_range(TITLE_PLACED, region, 8 * PAGE);
++        assert!(batch.ahead.is_empty());
++        assert_eq!(batch.tally[TITLE_PLACED], 1);
++    }
++
++    /// A write in memory no copy's span lies over leaves what the batch
++    /// knows, and its pending refreshes, as they are.
++    #[test]
++    fn a_write_elsewhere_leaves_the_batch_as_it_was() {
++        let _one = one_submission();
++        let (region, copies) = two_copies();
++        let [a, b] = &copies;
++        let key = |s: &Arc<Shadow>| Arc::as_ptr(s) as usize;
++        let mut batch = Batch { front: true, ..Default::default() };
++        batch.ahead.insert(key(&a.0), (region, region + 4 * PAGE));
++        // A refresh of the other copy is pending.
++        put(region + 4 * PAGE + 10, 20, 3);
++        batch.add(&b.0, region + 4 * PAGE + 10, 20);
++        // A step writes inside the first copy's span, nowhere near the
++        // pending one: that one is not done, nor looked at.
++        batch.title_written_range(TITLE_COPY, region + 2 * PAGE, 64);
++        assert_eq!(batch.refreshes.len(), 1);
++        assert_eq!(batch.index.get(&key(&b.0)), Some(&0));
++        assert_eq!(held(b, region + 4 * PAGE + 10, 1), (1, 3), "left for the next flush");
++        // A write far from both: neither the known span nor the pending
++        // refresh changes.
++        let known = batch.ahead.get(&key(&a.0)).copied();
++        batch.title_written_range(TITLE_COPY, region + 7 * PAGE + 100, 64);
++        assert_eq!(batch.ahead.get(&key(&a.0)).copied(), known);
++        assert_eq!(batch.refreshes.len(), 1);
++        batch.add(&a.0, region + PAGE + 5, 5);
++        assert_eq!(batch.refreshes.len(), 1, "a refresh of what is known adds nothing");
++        // The step that does write over the pending refresh's span has it
++        // done first: the copy holds what the title held before the write.
++        batch.title_written_range(TITLE_COPY, region + 4 * PAGE + 15, 4);
++        assert!(batch.refreshes.is_empty());
++        assert!(batch.index.is_empty());
++        assert_eq!(held(b, region + 4 * PAGE + 10, 1), (3, 3));
++        put(region + 4 * PAGE + 15, 4, 9);
++        assert_eq!(held(b, region + 4 * PAGE + 15, 1), (3, 9), "the write came after the refresh");
++    }
++
++    /// Pending refreshes of several copies, some over a write: only those
++    /// are done in front of it, and the batch's tables for the rest stay in
++    /// step with its list.
++    #[test]
++    fn a_write_does_only_the_pending_refreshes_over_it() {
++        let _one = one_submission();
++        let (region, copies) = two_copies();
++        let [a, b] = &copies;
++        let key = |s: &Arc<Shadow>| Arc::as_ptr(s) as usize;
++        let mut batch = Batch::default();
++        put(region + 100, 8, 5);
++        put(region + 4 * PAGE + 100, 8, 6);
++        batch.add(&a.0, region + 100, 8);
++        batch.add(&b.0, region + 4 * PAGE + 100, 8);
++        // The write is over the first: that one goes, the second takes its
++        // place in the list and the table.
++        batch.title_written_range(TITLE_COPY, region + 104, 2);
++        assert_eq!(held(a, region + 100, 1), (5, 5));
++        assert_eq!(held(b, region + 4 * PAGE + 100, 1), (1, 6));
++        assert_eq!(batch.refreshes.len(), 1);
++        assert_eq!(batch.index.get(&key(&b.0)), Some(&0));
++        // Added to again, it merges into the one entry.
++        batch.add(&b.0, region + 4 * PAGE + 200, 8);
++        assert_eq!(batch.refreshes.len(), 1);
++        assert_eq!(batch.refreshes[0].1, region + 4 * PAGE + 100);
++        assert_eq!(batch.refreshes[0].2, region + 4 * PAGE + 208);
++        batch.flush();
++        assert_eq!(held(b, region + 4 * PAGE + 100, 1), (6, 6));
++    }
++
++    /// A run of ours, which may write anywhere, still makes the batch do and
++    /// forget everything; so does a write whose views are not known, and
++    /// `VICTORY_REFRESH_RANGES=0` (the same call, [`Batch::title_written_by`]).
++    #[test]
++    fn a_run_still_clears_everything() {
++        let _one = one_submission();
++        let (region, copies) = two_copies();
++        let [a, b] = &copies;
++        let key = |s: &Arc<Shadow>| Arc::as_ptr(s) as usize;
++        let setup = |batch: &mut Batch| {
++            batch.front = true;
++            batch.ahead.insert(key(&a.0), (region, region + 4 * PAGE));
++            put(region + 4 * PAGE + 10, 4, 7);
++            batch.add(&b.0, region + 4 * PAGE + 10, 4);
++            assert_eq!(batch.refreshes.len(), 1);
++        };
++        let mut batch = Batch::default();
++        setup(&mut batch);
++        batch.title_written_by(TITLE_RUN);
++        assert!(batch.ahead.is_empty());
++        assert!(batch.refreshes.is_empty());
++        assert_eq!(held(b, region + 4 * PAGE + 10, 1), (7, 7), "done before it");
++        assert_eq!(batch.tally[TITLE_RUN], 1);
++        assert_eq!(batch.tally[TITLE_FORGOT + TITLE_RUN], 1);
++        // As the switch off does for a copy.
++        let mut batch = Batch::default();
++        put(region + 4 * PAGE + 10, 4, 1);
++        b.0.update(region + 4 * PAGE + 10, 4);
++        setup(&mut batch);
++        batch.title_written_by(TITLE_COPY);
++        assert!(batch.ahead.is_empty() && batch.refreshes.is_empty());
++        assert_eq!(held(b, region + 4 * PAGE + 10, 1), (7, 7));
++        // Nothing written is nothing placed: the whole batch is the barrier.
++        let mut batch = Batch::default();
++        setup(&mut batch);
++        batch.title_written_range(TITLE_COPY, region, 0);
++        assert!(batch.ahead.is_empty() && batch.refreshes.is_empty());
++    }
++
++    /// A write through one view of title memory changes what the others
++    /// show of the same pages: a copy over another view is checked again.
++    #[test]
++    fn a_write_through_one_view_is_a_write_to_the_others() {
++        let _one = one_submission();
++        const LEN: usize = 2 * PAGE;
++        // SAFETY: plain allocations, the title's views as the runtime tells.
++        let (first, second) = unsafe {
++            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, LEN as u32, std::ptr::null());
++            crate::title_memory_section(section as usize, LEN as u64, true);
++            let views = [0, 1].map(|_| {
++                let at = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, LEN).Value as usize;
++                crate::title_memory_remapped(at, LEN);
++                crate::title_memory_view(at, LEN, section as usize, 0);
++                at
++            });
++            (views[0], views[1])
++        };
++        put(first, LEN, 1);
++        let data = memory(LEN);
++        let other = Shadow::unbacked(second as u64, data, LEN as u64, false);
++        other.update(second, LEN);
++        let key = Arc::as_ptr(&other) as usize;
++        let mut batch = Batch { front: true, ..Default::default() };
++        batch.ahead.insert(key, (second, second + LEN));
++        // Written through the first view, 16 bytes into its second page.
++        put(first + PAGE + 16, 4, 4);
++        batch.title_written_range(TITLE_COPY, first + PAGE + 16, 4);
++        assert_ne!(
++            batch.ahead.get(&key),
++            Some(&(second, second + LEN)),
++            "the second view shows the page that was written"
++        );
++        // (Not both halves of it: the page is cut out.)
++        batch.add(&other, second + PAGE + 16, 4);
++        assert_eq!(batch.refreshes.len(), 1);
++        batch.flush();
++        // SAFETY: inside the copy.
++        assert_eq!(unsafe { data.add(PAGE + 16).read_volatile() }, 4);
++    }
++
++    /// Whatever the steps are, in whatever order, a submission whose copy and
++    /// placed steps check only what they overlap leaves its copies holding
++    /// what title memory holds, of every byte a refresh step asked for after
++    /// the last write over it, as one whose steps check everything does.
++    /// (Of the others, those written over after a refresh step asked for them
++    /// and not asked for again, the batch has always left it to chance
++    /// whether they hold the old bytes or the new: a copy's pending refreshes
++    /// are one span from the first to the last, whatever lies between.)
++    #[test]
++    fn range_targeted_writes_leave_the_copies_as_whole_barriers_do() {
++        let _one = one_submission();
++        const COPIES: usize = 3;
++        const SPAN: usize = 4 * PAGE;
++        let mut random = Random(0xD1CE_5EED_0BAD_F00D);
++        for round in 0..60 {
++            // Two worlds, the same bytes: [ranged, whole].
++            let worlds: Vec<(usize, Vec<(Arc<Shadow>, *mut u8)>)> = (0..2)
++                .map(|_| {
++                    let region = title(COPIES * SPAN, false);
++                    let mut bytes = Random(round + 1);
++                    // SAFETY: the test's own title memory.
++                    unsafe { (0..COPIES * SPAN).for_each(|i| ((region + i) as *mut u8).write(bytes.below(200) as u8)) };
++                    let copies = (0..COPIES)
++                        .map(|i| {
++                            let data = memory(SPAN);
++                            (Shadow::unbacked((region + i * SPAN) as u64, data, SPAN as u64, false), data)
++                        })
++                        .collect::<Vec<_>>();
++                    (region, copies)
++                })
++                .collect();
++            let mut batches = [Batch::default(), Batch::default()];
++            // What each byte of a copy held in title memory when a refresh
++            // step last asked for it.
++            let mut expected: Vec<Vec<Option<u8>>> = vec![vec![None; SPAN]; COPIES];
++            // What the front refresh did: some copies' spans, brought up to date.
++            for c in 0..COPIES {
++                if random.below(2) == 0 {
++                    continue;
++                }
++                for (w, (region, copies)) in worlds.iter().enumerate() {
++                    let start = region + c * SPAN;
++                    copies[c].0.update(start, SPAN);
++                    batches[w].front = true;
++                    batches[w].ahead.insert(Arc::as_ptr(&copies[c].0) as usize, (start, start + SPAN));
++                }
++            }
++            for _ in 0..40 {
++                let (c, from) = (random.below(COPIES), random.below(SPAN - 1));
++                let n = 1 + random.below((SPAN - from).min(3 * PAGE));
++                let value = 200 + random.below(50) as u8;
++                let kind = random.below(10);
++                for (w, (region, copies)) in worlds.iter().enumerate() {
++                    let at = region + c * SPAN + from;
++                    match kind {
++                        // A refresh step.
++                        0..=5 => {
++                            batches[w].add(&copies[c].0, at, n);
++                            if w == 0 {
++                                for i in 0..n {
++                                    // SAFETY: the test's own title memory.
++                                    expected[c][from + i] = Some(unsafe { ((at + i) as *const u8).read() });
++                                }
++                            }
++                        }
++                        // A copy or placed step: the barrier, then its bytes.
++                        6..=8 => {
++                            if w == 0 {
++                                batches[w].title_written_range(TITLE_COPY, at, n);
++                                expected[c][from..from + n].fill(None);
++                            } else {
++                                batches[w].title_written_by(TITLE_COPY);
++                            }
++                            put(at, n, value);
++                        }
++                        // A run: the barrier whatever it writes.
++                        _ => {
++                            batches[w].title_written_by(TITLE_RUN);
++                            if w == 0 {
++                                expected[c][from..from + n.min(100)].fill(None);
++                            }
++                            put(at, n.min(100), value);
++                        }
++                    }
++                }
++            }
++            for batch in &mut batches {
++                batch.flush();
++            }
++            for c in 0..COPIES {
++                for (w, (_, copies)) in worlds.iter().enumerate() {
++                    // SAFETY: the copies' own memory.
++                    let held = unsafe { std::slice::from_raw_parts(copies[c].1.cast_const(), SPAN) };
++                    for (i, want) in expected[c].iter().enumerate() {
++                        assert!(
++                            want.is_none_or(|v| held[i] == v),
++                            "round {round}, copy {c}, byte {i}: {} holds {}, title memory held {:?} when it was asked for after its last write",
++                            ["the ranged world", "the whole-barrier world"][w],
++                            held[i],
++                            want
++                        );
++                    }
++                }
++            }
++        }
++    }
++
++    /// The frame line's counts: refresh steps and those of a range not met
++    /// before in the submission, and the writes of title memory by kind with
++    /// the refreshed ranges each made the batch forget.
++    #[test]
++    fn the_batch_counts_refresh_steps_and_title_writes_for_the_frame_line() {
++        let _one = one_submission();
++        let region = title(4 * PAGE, false);
++        let copy = |i: usize| Shadow::unbacked((region + i * PAGE) as u64, memory(PAGE), PAGE as u64, false);
++        let (a, b) = (copy(0), copy(1));
++        let at = |i: usize| region + i * PAGE;
++        let mut batch = Batch::default();
++        batch.note_refresh(&a, at(0), 10);
++        batch.note_refresh(&a, at(0), 10);
++        batch.note_refresh(&a, at(0), 20);
++        batch.note_refresh(&b, at(0), 10);
++        batch.note_refresh(&b, at(0), 10);
++        assert_eq!(batch.tally[REFRESH_STEPS], 5);
++        assert_eq!(batch.tally[REFRESH_STEPS + 1], 3);
++        batch.ahead.insert(1, (at(0), at(0) + 100));
++        batch.ahead.insert(2, (at(1), at(1) + 100));
++        batch.title_written_by(TITLE_COPY);
++        batch.ahead.insert(1, (at(0), at(0) + 100));
++        batch.title_written_by(TITLE_RUN);
++        batch.title_written_by(TITLE_COPY);
++        assert_eq!(batch.tally[TITLE_COPY], 2);
++        assert_eq!(batch.tally[TITLE_RUN], 1);
++        assert_eq!(batch.tally[TITLE_PLACED], 0);
++        assert_eq!(batch.tally[TITLE_FORGOT + TITLE_COPY], 2);
++        assert_eq!(batch.tally[TITLE_FORGOT + TITLE_RUN], 1);
++        // The next submission on the thread starts the distinct count anew.
++        batch.give_back();
++        let mut next = Batch::reused();
++        next.note_refresh(&a, at(0), 10);
++        assert_eq!(next.tally[REFRESH_STEPS + 1], 1);
++        next.give_back();
++    }
++
++    /// A flush of many copies (more than the few the submitting thread tells
++    /// apart itself), nearly all of them as they were: the few the title
++    /// wrote in a round are copied, in memory that is write-watched and in
++    /// a view, whatever the number of copies taken at a time.
++    #[test]
++    fn many_refreshes_most_of_them_clean_still_copy_what_changed() {
++        const COPIES: usize = 300;
++        const LEN: usize = COPIES * PAGE;
++        let mut random = Random(0x0BAD_5EED_1234_4321);
++        let byte = |at: usize| unsafe { (at as *const u8).read_volatile() };
++        for view in [false, true] {
++            let region = title(LEN, view);
++            // SAFETY: the test's own memory.
++            unsafe { std::ptr::write_bytes(region as *mut u8, 7, LEN) };
++            let copies: Vec<(Arc<Shadow>, *mut u8)> = (0..COPIES)
++                .map(|i| {
++                    let data = memory(PAGE);
++                    (Shadow::unbacked((region + i * PAGE) as u64, data, PAGE as u64, false), data)
++                })
++                .collect();
++            let ranges: Vec<(Arc<Shadow>, usize, usize)> =
++                copies.iter().enumerate().map(|(i, c)| (c.0.clone(), region + i * PAGE, PAGE)).collect();
++            for round in 0..24 {
++                // The first round the title wrote everywhere; then, in
++                // a few copies, a byte or two (the last of a copy too).
++                let written = if round == 0 { COPIES } else { 1 + random.below(6) };
++                for k in 0..written {
++                    let i = if round == 0 { k } else { random.below(COPIES) };
++                    let at = region + i * PAGE + if random.below(4) == 0 { PAGE - 1 } else { random.below(PAGE) };
++                    // SAFETY: the test's own memory.
++                    unsafe { (at as *mut u8).write_volatile(byte(at).wrapping_add(1 + random.below(200) as u8)) };
++                }
++                // (One flush of all: more than 256, which are told on the threads.)
++                submission(&ranges, 1);
++                for (i, (_, data)) in copies.iter().enumerate() {
++                    // SAFETY: the test's own memory, and the copies'.
++                    let same = unsafe {
++                        std::slice::from_raw_parts((region + i * PAGE) as *const u8, PAGE) == std::slice::from_raw_parts(*data, PAGE)
++                    };
++                    assert!(same, "view {view}, round {round}: copy {i} of {COPIES} was not brought up to date");
++                }
++            }
++        }
++    }
++
+     /// A copy in the card's memory, with the card's side and the sends to it
+     /// played by the test.
+     struct Carded {
+@@ -12648,6 +13303,96 @@ mod refresh_tests {
+         }
+     }
+ 
++    /// A thread that asks whether a range holds nothing new, without a lock
++    /// ([`crate::watch::nothing_new_atomic`]), is never told so after the
++    /// title wrote it, its asking noted the write, and before the copy took
++    /// it, whichever of the many askings it runs between.
++    #[test]
++    fn the_lock_free_check_never_says_nothing_new_after_a_write() {
++        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++        for view in [false, true] {
++            let _one = one_submission();
++            let region = title(8 * PAGE, view);
++            // SAFETY: the test's own memory.
++            unsafe { std::ptr::write_bytes(region as *mut u8, 1, 8 * PAGE) };
++            let data = memory(8 * PAGE);
++            let copy = Shadow::unbacked(region as u64, data, (8 * PAGE) as u64, false);
++            let (at, len) = (region, 8 * PAGE);
++            // The generation written and noted by an asking, and the one
++            // whose copy has begun.
++            let (written, begun) = (AtomicU64::new(0), AtomicU64::new(0));
++            let (stop, clean, told) = (AtomicBool::new(false), AtomicU64::new(0), AtomicU64::new(0));
++            crate::watch::ask_once(&[(at, at + len)]);
++            copy.update(at, len);
++            std::thread::scope(|s| {
++                for _ in 0..3 {
++                    s.spawn(|| {
++                        while !stop.load(Ordering::Relaxed) {
++                            let before = written.load(Ordering::Acquire);
++                            let nothing = copy.nothing_new(at, len);
++                            let began = begun.load(Ordering::Acquire);
++                            if nothing {
++                                clean.fetch_add(1, Ordering::Relaxed);
++                                assert!(
++                                    began >= before,
++                                    "view {view}: nothing new, after write {before} was noted and before its copy began ({began})"
++                                );
++                            } else {
++                                told.fetch_add(1, Ordering::Relaxed);
++                            }
++                        }
++                    });
++                }
++                for generation in 1..=300u64 {
++                    // The title writes somewhere in it; an asking notes that.
++                    // SAFETY: the test's own memory.
++                    unsafe { ((at + (generation as usize * 4099) % len) as *mut u8).write_volatile(generation as u8) };
++                    crate::watch::ask_once(&[(at, at + len)]);
++                    written.store(generation, Ordering::Release);
++                    begun.store(generation, Ordering::Release);
++                    copy.update(at, len);
++                    // A moment for them to find it clean.
++                    for _ in 0..50 {
++                        std::hint::spin_loop();
++                    }
++                }
++                stop.store(true, Ordering::Relaxed);
++            });
++            crate::watch::ask_once_end();
++            // SAFETY: the test's own memory and the copy's.
++            let same = unsafe { std::slice::from_raw_parts(region as *const u8, len) == std::slice::from_raw_parts(data.cast_const(), len) };
++            assert!(same, "view {view}: the copy differs from title memory");
++            assert!(clean.load(Ordering::Relaxed) > 0 && told.load(Ordering::Relaxed) > 0, "view {view}: both answers were seen");
++        }
++    }
++
++    /// The lock-free table of pages' last writes holds what the journal does,
++    /// and a check against it says what the one under the journal's lock says
++    /// ([`crate::watch::nothing_new`]).
++    #[test]
++    fn the_lock_free_check_agrees_with_the_locked_one() {
++        use std::sync::atomic::AtomicU64;
++        let _one = one_submission();
++        let region = title(6 * PAGE, false);
++        // SAFETY: the test's own memory.
++        unsafe { std::ptr::write_bytes(region as *mut u8, 1, 6 * PAGE) };
++        let mut random = Random(0xFEED_FACE_CAFE_BEEF);
++        let base = region / PAGE;
++        for round in 0..200 {
++            // SAFETY: as above.
++            unsafe { ((region + random.below(6 * PAGE)) as *mut u8).write_volatile(round as u8) };
++            crate::watch::ask_once(&[(region, region + 6 * PAGE)]);
++            let notes: Vec<u64> = (0..6).map(|_| random.below(2 * round + 2) as u64).collect();
++            let taken: Vec<AtomicU64> = notes.iter().map(|&n| AtomicU64::new(n)).collect();
++            let ranged = if random.below(3) == 0 { random.below(2 * round + 2) as u64 } else { 0 };
++            let (from, to) = (region + random.below(3 * PAGE), region + 3 * PAGE + random.below(3 * PAGE));
++            let locked = crate::watch::nothing_new(from, to, base, &notes, ranged);
++            let free = crate::watch::nothing_new_atomic(from, to, base, &taken, ranged);
++            assert_eq!(locked, free, "round {round}: taken at {notes:?}, ranged {ranged}, range {from:#x}..{to:#x}");
++            crate::watch::ask_once_end();
++        }
++    }
++
+     /// Of a copy in the card's memory only the dwords title memory changed go
+     /// up, and none beside them, not even between two in 64 bytes; a page
+     /// never taken goes up whole.
+diff --git a/crates/victory-gpu/src/queue/behind.rs b/crates/victory-gpu/src/queue/behind.rs
+index df7e8fc9..09b4046d 100644
+--- a/crates/victory-gpu/src/queue/behind.rs
++++ b/crates/victory-gpu/src/queue/behind.rs
+@@ -84,6 +84,9 @@ pub(super) trait Work: Send {
+     }
+     /// Does it. `forced`: its wait was not met.
+     fn go(self, forced: bool);
++    /// Time `step` spent on an entry outside [`Work::go`] (choosing it, taking
++    /// what follows it along, unfolding), in nanoseconds: for the frame line.
++    fn outside(_nanos: u64) {}
+     /// A mark taken when an entry that runs is put in the line (by the thread
+     /// that puts it, before the line's lock): the round of the heaps' records
+     /// begun after that (`crate::heap_marks`). 0: none.
+@@ -326,6 +329,7 @@ impl<W: Work> Lane<W> {
+     /// Does one entry: the oldest that is the first of its queue and free to
+     /// run. Whether there was one. Only one thread calls this.
+     fn step(&self, limit: u64) -> bool {
++        let step_began = Instant::now();
+         // Each queue's first entry, oldest first.
+         let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
+         // Whether one of them stands for others not known yet.
+@@ -394,6 +398,7 @@ impl<W: Work> Lane<W> {
+             Self::unfold(&mut state, at, entry);
+             drop(state);
+             self.moved.notify_all();
++            W::outside(step_began.elapsed().as_nanos() as u64);
+             return true;
+         }
+         // What follows it in its queue, if that can go with it. (Nobody else
+@@ -439,7 +444,9 @@ impl<W: Work> Lane<W> {
+             let floor = self.lock().floor(entry.queue);
+             entry.what.marked(mark.max(floor));
+         }
++        let go_began = Instant::now();
+         entry.what.go(forced);
++        let in_go = go_began.elapsed();
+         {
+             let mut state = self.lock();
+             state.running = None;
+@@ -447,6 +454,7 @@ impl<W: Work> Lane<W> {
+             state.runs -= runs;
+         }
+         self.moved.notify_all();
++        W::outside(step_began.elapsed().saturating_sub(in_go).as_nanos() as u64);
+         true
+     }
+ }
+@@ -635,8 +643,19 @@ impl Work for Job {
+         Ok(run)
+     }
+ 
++    fn outside(nanos: u64) {
++        STATS[OUTSIDE].fetch_add(nanos, Relaxed);
++    }
++
+     fn go(self, forced: bool) {
+         let began = Instant::now();
++        let kind = match self {
++            Job::Run(..) => Some(KIND_RUN),
++            Job::Joined(..) => Some(KIND_JOINED),
++            Job::Present(..) => Some(KIND_PRESENT),
++            Job::Signal(..) => Some(KIND_SIGNAL),
++            _ => None,
++        };
+         let _doing = crate::timeline::span(match self {
+             Job::Run(..) => "the line: a submission",
+             Job::Joined(..) => "the line: submissions joined",
+@@ -663,10 +682,12 @@ impl Work for Job {
+                 #[cfg(feature = "diagnostics")]
+                 crate::capture::op(queue, || format!("RUN submission of {} lists (its thread's)", order.len()));
+                 let after = crate::host::two_queues::take_after(queue);
++                let in_host = Instant::now();
+                 crate::host::two_queues::for_title(super::kind_of(queue), after, || match crate::host::host() {
+                     Some(host) => host.execute_late(lists, order),
+                     None => drop(lists),
+                 });
++                STATS[IN_HOST].fetch_add(in_host.elapsed().as_nanos() as u64, Relaxed);
+                 QUEUED.fetch_sub(1, Relaxed);
+             }
+             Job::Joined(queue, lists, order, parts, signals) => {
+@@ -675,10 +696,12 @@ impl Work for Job {
+                     format!("RUN {} parts of submissions in one, {} lists (its thread's)", 1 + parts.len(), order.len())
+                 });
+                 let after = crate::host::two_queues::take_after(queue);
++                let in_host = Instant::now();
+                 crate::host::two_queues::for_title(super::kind_of(queue), after, || match crate::host::host() {
+                     Some(host) => host.execute_parts(lists, order, &parts),
+                     None => drop(lists),
+                 });
++                STATS[IN_HOST].fetch_add(in_host.elapsed().as_nanos() as u64, Relaxed);
+                 // (A part that had no list is one all the same.)
+                 QUEUED.fetch_sub(1 + parts.len() as u64, Relaxed);
+                 for (fence, value) in signals {
+@@ -712,7 +735,12 @@ impl Work for Job {
+         }
+         // (The mark was this submission's alone.)
+         crate::heap_marks::set_mark(0);
+-        STATS[BUSY].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
++        let took = began.elapsed();
++        STATS[BUSY].fetch_add(took.as_micros() as u64, Relaxed);
++        if let Some(kind) = kind {
++            STATS[BUSY_NS + kind].fetch_add(took.as_nanos() as u64, Relaxed);
++            STATS[KINDS_N + kind].fetch_add(1, Relaxed);
++        }
+     }
+ }
+ 
+@@ -738,7 +766,7 @@ static QUEUED: AtomicU64 = AtomicU64::new(0);
+ /// present, and for a drain, and the drains; what our thread worked; waits
+ /// not met at a present; parts joined; what our thread spent taking the
+ /// lists of submissions whose translation was done out of the line.
+-static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
++static STATS: [AtomicU64; 22] = [const { AtomicU64::new(0) }; 22];
+ /// Since the last frame-rate line, microseconds our thread stood with
+ /// nothing free to run: with nothing in the line (the title had not
+ /// submitted), with a submission in it whose lists were not all translated
+@@ -760,6 +788,22 @@ const JOINED: usize = 10;
+ /// Microseconds of [`Lane::unfold`] (the lists detached, new host lists
+ /// given to the title's lists), under the line's lock and not in [`BUSY`].
+ const UNFOLDING: usize = 11;
++/// Nanoseconds [`Job::go`] was busy, by the kind of job (from here, in the
++/// order of [`KIND_RUN`]..): the four kinds add up to [`BUSY`] but for the
++/// waits, which are not counted.
++const BUSY_NS: usize = 12;
++/// How many jobs of each kind [`Job::go`] did.
++const KINDS_N: usize = 16;
++/// Nanoseconds our thread spent in [`Lane::step`] outside `go`: choosing
++/// the entry, taking what follows it along, unfolding.
++const OUTSIDE: usize = 20;
++/// Nanoseconds of the host's `execute_late` / `execute_parts` inside the
++/// jobs that run (the rest of their `go` is what stands around the call).
++const IN_HOST: usize = 21;
++const KIND_RUN: usize = 0;
++const KIND_JOINED: usize = 1;
++const KIND_PRESENT: usize = 2;
++const KIND_SIGNAL: usize = 3;
+ 
+ /// How many submissions may be in the line when a submit call returns
+ /// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's).
+@@ -983,12 +1027,16 @@ pub(super) fn present(
+ pub(super) fn line(frames: f64) {
+     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
+     let ms = |i: usize| s[i] / 1000.0 / frames;
++    let ns = |i: usize| s[i] / 1e6 / frames;
+     tracing::info!(
+         "submissions prepared by a thread of ours, per frame (VICTORY_ASYNC_SUBMIT): {:.1} in {:.1} presents, {:.1} in the line \
+          when one was added (at most {:.0}); that thread worked {:.1} ms, and {:.2} ms more taking translated lists out of the \
+          line (under its lock); threads of the title waited {:.1} ms for room in the \
+          line, {:.1} ms at presents, {:.1} ms in {:.1} drains; waits not met at a present {:.2}; {:.1} of the \
+-         submissions were prepared together with the one before them (VICTORY_JOIN_PARTS)",
++         submissions were prepared together with the one before them (VICTORY_JOIN_PARTS); of that: \
++         {:.1} ms in {:.1} submissions, {:.1} in {:.1} joined ones, {:.1} in {:.1} presents, {:.1} in {:.1} signals, of which {:.1} \
++         ms in the host's execute (the rest, {:.1} ms, around it: the title's turn, what it was told to take); outside the jobs, \
++         choosing and taking along, {:.1} ms",
+         s[RUNS] / frames,
+         s[PRESENTS] / frames,
+         s[DEPTH] / s[RUNS].max(1.0),
+@@ -1000,7 +1048,18 @@ pub(super) fn line(frames: f64) {
+         ms(DRAINING),
+         s[DRAINS] / frames,
+         s[FORCED] / frames,
+-        s[JOINED] / frames
++        s[JOINED] / frames,
++        ns(BUSY_NS + KIND_RUN),
++        s[KINDS_N + KIND_RUN] / frames,
++        ns(BUSY_NS + KIND_JOINED),
++        s[KINDS_N + KIND_JOINED] / frames,
++        ns(BUSY_NS + KIND_PRESENT),
++        s[KINDS_N + KIND_PRESENT] / frames,
++        ns(BUSY_NS + KIND_SIGNAL),
++        s[KINDS_N + KIND_SIGNAL] / frames,
++        ns(IN_HOST),
++        ms(BUSY) - ns(IN_HOST) - ns(BUSY_NS + KIND_PRESENT) - ns(BUSY_NS + KIND_SIGNAL),
++        ns(OUTSIDE)
+     );
+     let stood = STOOD.each_ref().map(|s| s.swap(0, Relaxed) as f64 / 1000.0 / frames);
+     tracing::info!(
+@@ -1094,6 +1153,9 @@ mod tests {
+                 }
+             }
+         }
++        fn outside(_nanos: u64) {
++            OUTSIDE_HERE.with(|n| n.set(n.get() + 1));
++        }
+         fn mark_now() -> u64 {
+             NOW.get()
+         }
+@@ -1112,6 +1174,8 @@ mod tests {
+ 
+     thread_local! {
+         static FORCED_HERE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
++        /// How many times [`Work::outside`] was told the time outside `go`.
++        static OUTSIDE_HERE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+         /// What [`Work::mark_now`] and [`Work::mark_later`] give in a test.
+         static NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+         static LATER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+@@ -1163,6 +1227,24 @@ mod tests {
+         assert_eq!(*log.lock().unwrap(), ["a", "b", "c", "d", "x+y", "present"]);
+     }
+ 
++    /// The time a step spends outside `go` is told once for each entry it
++    /// does, those unfolded and those run; a step that finds nothing tells
++    /// none.
++    #[test]
++    fn every_entry_done_tells_the_time_outside_its_go() {
++        let lane = Lane::new();
++        let log: Log = Default::default();
++        OUTSIDE_HERE.set(0);
++        look(&lane);
++        assert_eq!(OUTSIDE_HERE.get(), 0, "nothing was in the line");
++        lane.push(1, [T::Run("a", log.clone())]);
++        let f = fence();
++        lane.push(2, [T::Run("b", log.clone()), T::Signal(f, 1, log.clone())]);
++        look(&lane);
++        assert_eq!(*log.lock().unwrap(), ["a", "b", "signal 1"]);
++        assert_eq!(OUTSIDE_HERE.get(), 3);
++    }
++
+     fn fence() -> usize {
+         let mut f = std::ptr::null();
+         assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut f), super::super::S_OK);
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index 90202b64..f57964e2 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -54,6 +54,18 @@ pub(crate) struct Shadow {
+     /// Fast-path flag: `true` once `ranged` holds any non-zero range, avoiding
+     /// the `ranged` mutex lock on buffers that never recorded a partial-page range.
+     ranged_any: AtomicBool,
++    /// What `copied` says, for [`Shadow::nothing_new`] to read without its
++    /// lock: per page the asking after which it was last copied, stored (with
++    /// Release) once the bytes are in the copy, never before, and never higher
++    /// than `copied` says. A reader that finds a page taken at an asking finds
++    /// its bytes.
++    taken: Box<[AtomicU64]>,
++    /// `ranged` for the same, as a sequence lock: `ranged_seq` is odd while
++    /// the six numbers (from, to, asking of each of the two ranges) are being
++    /// stored, and a reader that sees the same even number before and after
++    /// reading them has a pair that was.
++    ranged_seq: AtomicU64,
++    ranged_free: [AtomicU64; 6],
+     /// Whether the memory is write-watched: unknown, yes, no.
+     watched: AtomicU8,
+     /// Ranges shaders of a submission not yet copied back may be writing:
+@@ -3685,6 +3697,9 @@ impl Shadow {
+             copied: Mutex::new(vec![0; pages as usize]),
+             ranged: Mutex::default(),
+             ranged_any: AtomicBool::new(false),
++            taken: (0..pages).map(|_| AtomicU64::new(0)).collect(),
++            ranged_seq: AtomicU64::new(0),
++            ranged_free: Default::default(),
+             watched: AtomicU8::new(0),
+             pending: Mutex::default(),
+             pending_any: AtomicBool::new(false),
+@@ -4408,6 +4423,8 @@ impl Shadow {
+                         && let Some(at) = copied.get_mut(stale[i] - base)
+                     {
+                         *at = now;
++                        // (Its bytes were merged into the copy above.)
++                        self.taken[stale[i] - base].store(now, Ordering::Release);
+                     }
+                 }
+             }
+@@ -4539,6 +4556,10 @@ impl Shadow {
+     /// nothing, and knows it without asking anything
+     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
+     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
++        // (Lock-free, the journal is read only if it must be: no guard held.)
++        if crate::watch::nothing_new_atomic_on() {
++            return self.nothing_new_in(None, address, len);
++        }
+         let journal = crate::watch::read_journal();
+         self.nothing_new_with(&journal, address, len)
+     }
+@@ -4546,6 +4567,11 @@ impl Shadow {
+     /// As [`Shadow::nothing_new`], reusing a caller-held [`crate::watch::JournalRead`]
+     /// to avoid per-buffer `RwLock::read` traffic across large refresh batches.
+     pub(crate) fn nothing_new_with(&self, journal: &crate::watch::JournalRead, address: usize, len: usize) -> bool {
++        self.nothing_new_in(Some(journal), address, len)
++    }
++
++    /// [`Shadow::nothing_new`] with the journal's guard if the caller holds one.
++    fn nothing_new_in(&self, journal: Option<&crate::watch::JournalRead>, address: usize, len: usize) -> bool {
+         if self.place.is_some() {
+             return true;
+         }
+@@ -4563,8 +4589,25 @@ impl Shadow {
+         {
+             return false;
+         }
+-        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+-        let same = journal.nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
++        // Without a lock (`VICTORY_NOTHING_NEW_ATOMIC=0`: under the copy's, as it
++        // was): what is found is what was noted when the bytes were in, so a
++        // page written since is told by the journal's epoch of it.
++        let same = if crate::watch::nothing_new_atomic_on() {
++            match self.ranged_free(from, to) {
++                Some(ranged) => match journal {
++                    Some(journal) => journal.nothing_new_atomic(from, to, start / PAGE, &self.taken, ranged),
++                    None => crate::watch::nothing_new_atomic(from, to, start / PAGE, &self.taken, ranged),
++                },
++                None => false,
++            }
++        } else {
++            let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
++            let ranged = self.ranged(from, to);
++            match journal {
++                Some(journal) => journal.nothing_new(from, to, start / PAGE, &copied, ranged),
++                None => crate::watch::read_journal().nothing_new(from, to, start / PAGE, &copied, ranged),
++            }
++        };
+         #[cfg(feature = "diagnostics")]
+         if same {
+             use crate::copystat::{C, add};
+@@ -4574,6 +4617,48 @@ impl Shadow {
+         same
+     }
+ 
++    /// Stores `ranged` for [`Shadow::ranged_free`]. The caller holds its lock,
++    /// so there is one writer at a time.
++    fn publish_ranged(&self, ranged: &[(usize, usize, u64); 2]) {
++        let seq = self.ranged_seq.load(Ordering::Relaxed);
++        // Odd: being stored. (The fence keeps the stores below behind it.)
++        self.ranged_seq.store(seq + 1, Ordering::Relaxed);
++        std::sync::atomic::fence(Ordering::Release);
++        for (i, r) in ranged.iter().enumerate() {
++            self.ranged_free[3 * i].store(r.0 as u64, Ordering::Relaxed);
++            self.ranged_free[3 * i + 1].store(r.1 as u64, Ordering::Relaxed);
++            self.ranged_free[3 * i + 2].store(r.2, Ordering::Relaxed);
++        }
++        self.ranged_seq.store(seq + 2, Ordering::Release);
++    }
++
++    /// [`Shadow::ranged`] without the lock: the latest asking after which a
++    /// range that holds `[from, to)` was taken whole, 0 if none is known; or
++    /// `None` if the numbers were being stored (a caller that wants an answer
++    /// says it does not know).
++    fn ranged_free(&self, from: usize, to: usize) -> Option<u64> {
++        for _ in 0..3 {
++            let before = self.ranged_seq.load(Ordering::Acquire);
++            if before & 1 != 0 {
++                std::hint::spin_loop();
++                continue;
++            }
++            let cells: [u64; 6] = std::array::from_fn(|i| self.ranged_free[i].load(Ordering::Relaxed));
++            std::sync::atomic::fence(Ordering::Acquire);
++            if self.ranged_seq.load(Ordering::Relaxed) != before {
++                continue;
++            }
++            let best = cells
++                .chunks_exact(3)
++                .filter(|r| r[0] as usize <= from && to <= r[1] as usize)
++                .map(|r| r[2])
++                .max()
++                .unwrap_or(0);
++            return Some(best);
++        }
++        None
++    }
++
+     /// The latest asking after which a range that holds `[from, to)` was
+     /// taken whole (0: none is known). The caller holds `copied`'s lock.
+     fn ranged(&self, from: usize, to: usize) -> u64 {
+@@ -4685,6 +4770,9 @@ impl Shadow {
+         // since, is as it was.
+         let ranged = if crate::watch::light() { self.ranged(from, to) } else { 0 };
+         let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
++        // The pages noted taken, whose notes are published when their bytes
++        // are in the copy.
++        let mut noted: Vec<usize> = Vec::new();
+         // Pages taken before and written since: in the order of their runs.
+         let mut again_at: Vec<(usize, u64)> = Vec::new();
+         let last = (to - 1) / PAGE;
+@@ -4704,6 +4792,7 @@ impl Shadow {
+                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+                 if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                     *at = now;
++                    noted.push(page - base);
+                 }
+                 // Cut where pages taken before meet pages never taken.
+                 let again = taken != 0;
+@@ -4727,6 +4816,10 @@ impl Shadow {
+         }
+         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+         let bytes = self.take_all(runs);
++        // The bytes are in: what a reader that finds the notes finds with them.
++        for &page in &noted {
++            self.taken[page].store(now, Ordering::Release);
++        }
+         if crate::watch::light() {
+             // All of the range is in the copy as of this asking.
+             let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
+@@ -4735,6 +4828,7 @@ impl Shadow {
+                 ranged[1] = (from, to, now);
+             }
+             self.ranged_any.store(true, Ordering::Release);
++            self.publish_ranged(&ranged);
+         }
+         bytes
+     }
+@@ -5397,6 +5491,8 @@ impl Shadow {
+         let held = *at != 0 && *at >= before && crate::watch::block_published(block);
+         if held {
+             *at = (*at).max(now);
++            // (The copy holds the block's bytes already.)
++            self.taken[page].store(*at, Ordering::Release);
+         }
+         held
+     }
+diff --git a/crates/victory-gpu/src/watch.rs b/crates/victory-gpu/src/watch.rs
+index 0a4f3643..f4e0a666 100644
+--- a/crates/victory-gpu/src/watch.rs
++++ b/crates/victory-gpu/src/watch.rs
+@@ -59,6 +59,9 @@ impl Journal {
+     /// (a bit each). The asking that found it written before (0: none).
+     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+         let before = self.written.insert(page, now).unwrap_or(0);
++        if self.mirrored {
++            WRITTEN_EPOCHS.set(page, now);
++        }
+         if parts == WHOLE || !parts_on() {
+             self.parts.remove(&page);
+             return before;
+@@ -134,8 +137,131 @@ struct Journal {
+     /// other ahead asking is made, and `ahead` stays, until
+     /// [`ask_once_end`].
+     kept: bool,
++    /// Whether `written` is mirrored into [`WRITTEN_EPOCHS`] (the journal
++    /// of the process is; the ones the tests make are not).
++    mirrored: bool,
+ }
+ 
++/// A lock-free copy of [`Journal::written`], for [`nothing_new_atomic`]: per
++/// page of 64 KiB the asking that last found it written (0: never). Three
++/// levels of tables made when first needed and never let go (a page number
++/// has up to 31 bits: 128 TiB): 32,768 of 4 GiB, 64 of 64 MiB, 1,024 pages.
++/// Written only by [`Journal::note`], so under the journal's write lock, one
++/// at a time; read by anyone.
++struct PageEpochs([std::sync::atomic::AtomicPtr<EpochMid>; PageEpochs::TOP]);
++
++type EpochLeaf = [std::sync::atomic::AtomicU64; PageEpochs::LEAF];
++type EpochMid = [std::sync::atomic::AtomicPtr<EpochLeaf>; PageEpochs::MID];
++
++impl PageEpochs {
++    const LEAF: usize = 1 << 10;
++    const MID: usize = 1 << 6;
++    const TOP: usize = 1 << 15;
++    const PAGES: usize = Self::LEAF * Self::MID * Self::TOP;
++
++    const fn new() -> Self {
++        Self([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Self::TOP])
++    }
++
++    /// The leaf of page `page`, made if `make`; null if it is not there.
++    fn leaf(&self, page: usize, make: bool) -> *const EpochLeaf {
++        use std::sync::atomic::Ordering::{AcqRel, Acquire};
++        let Some(top) = self.0.get(page / (Self::LEAF * Self::MID)) else {
++            return std::ptr::null();
++        };
++        let mut mid = top.load(Acquire);
++        if mid.is_null() {
++            if !make {
++                return std::ptr::null();
++            }
++            let fresh = Box::into_raw(Box::new([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Self::MID]));
++            match top.compare_exchange(std::ptr::null_mut(), fresh, AcqRel, Acquire) {
++                Ok(_) => mid = fresh,
++                Err(there) => {
++                    // SAFETY: made just above and shared with no one.
++                    drop(unsafe { Box::from_raw(fresh) });
++                    mid = there;
++                }
++            }
++        }
++        // SAFETY: made once and never freed.
++        let slot = unsafe { &(*mid)[page / Self::LEAF % Self::MID] };
++        let mut leaf = slot.load(Acquire);
++        if leaf.is_null() {
++            if !make {
++                return std::ptr::null();
++            }
++            let fresh = Box::into_raw(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; Self::LEAF]));
++            match slot.compare_exchange(std::ptr::null_mut(), fresh, AcqRel, Acquire) {
++                Ok(_) => leaf = fresh,
++                Err(there) => {
++                    // SAFETY: made just above and shared with no one.
++                    drop(unsafe { Box::from_raw(fresh) });
++                    leaf = there;
++                }
++            }
++        }
++        leaf
++    }
++
++    /// Page `page` was found written by the asking `now`.
++    fn set(&self, page: usize, now: u64) {
++        let leaf = self.leaf(page, true);
++        if !leaf.is_null() {
++            // SAFETY: made once and never freed. Published for the readers:
++            // what they then read of the title's pages was written before.
++            unsafe { &(*leaf)[page % Self::LEAF] }.store(now, std::sync::atomic::Ordering::Release);
++        }
++    }
++
++    /// The asking that last found page `page` written (0: never).
++    #[cfg_attr(not(test), allow(dead_code))]
++    fn get(&self, page: usize) -> u64 {
++        let leaf = self.leaf(page, false);
++        if leaf.is_null() {
++            return 0;
++        }
++        // SAFETY: made once and never freed.
++        unsafe { &(*leaf)[page % Self::LEAF] }.load(std::sync::atomic::Ordering::Acquire)
++    }
++
++    /// Whether no page of `first..last` was written after the asking its
++    /// entry of `taken` (or `ranged`) says it was taken at; `taken[i]` for
++    /// page `first + i`. A page that was never taken (0) is covered by
++    /// `ranged` or not at all.
++    fn all_within(&self, first: usize, last: usize, taken: &[std::sync::atomic::AtomicU64], ranged: u64) -> bool {
++        use std::sync::atomic::Ordering::Acquire;
++        if last > Self::PAGES || taken.len() < last.saturating_sub(first) {
++            return false;
++        }
++        let mut leaf: *const EpochLeaf = std::ptr::null();
++        let mut leaf_of = usize::MAX;
++        for page in first..last {
++            // What the copy took first: what it holds of the page is there to
++            // be seen by whoever finds this.
++            let took = taken[page - first].load(Acquire).max(ranged);
++            if took == 0 {
++                return false;
++            }
++            let (of, at) = (page / Self::LEAF, page % Self::LEAF);
++            if of != leaf_of {
++                leaf = self.leaf(page, false);
++                leaf_of = of;
++            }
++            if leaf.is_null() {
++                continue;
++            }
++            // SAFETY: made once and never freed.
++            if unsafe { &(*leaf)[at] }.load(Acquire) > took {
++                return false;
++            }
++        }
++        true
++    }
++}
++
++static WRITTEN_EPOCHS: PageEpochs = PageEpochs::new();
++
+ /// Read by many threads at once (a submission's refreshes run on several),
+ /// written only to note an answer: the kernel is asked, and view memory
+ /// guarded, with the range held in [`ASKING`] and not under this lock. Under
+@@ -148,6 +274,7 @@ static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
+     ahead: Vec::new(),
+     ahead_asked: 0,
+     kept: false,
++    mirrored: true,
+ });
+ 
+ fn journal() -> std::sync::RwLockReadGuard<'static, Journal> {
+@@ -632,6 +759,27 @@ fn elsewhere(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
+     crate::inplace::shown_elsewhere(at / BLOCK * BLOCK, at.saturating_add(len))
+ }
+ 
++/// Into `out` (emptied first), the title-memory ranges `[start, end)` that a
++/// write to `[at, at + len)` changes: that range, and every 64 KiB block that
++/// shows the same pages at another address ([`elsewhere`], as [`wrote`] notes
++/// them). `false`, and `out` as it was, if the views are not tracked
++/// (`VICTORY_VIEW_GUARD=0`) and so the write may show anywhere: the caller
++/// treats it as a write to all of title memory.
++pub(crate) fn written_ranges_into(at: usize, len: usize, out: &mut Vec<(usize, usize)>) -> bool {
++    if !view_guard() {
++        return false;
++    }
++    out.clear();
++    if len == 0 {
++        return true;
++    }
++    out.push((at, at.saturating_add(len)));
++    for (_, others) in elsewhere(at, len) {
++        out.extend(others.into_iter().map(|other| (other, other.saturating_add(BLOCK))));
++    }
++    true
++}
++
+ /// One kernel asking for `pieces` (page ranges in order); by halves if it
+ /// fails, as a run across two reservations or into memory that is not
+ /// write-watched does. A piece alone is left to [`writes`]. Adds what was
+@@ -782,6 +930,24 @@ impl JournalRead {
+         (ranged != 0 || taken.iter().all(|&at| at != 0))
+             && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+     }
++
++    /// As [`nothing_new_atomic`], reusing this shared journal guard for the
++    /// ranges asked ahead.
++    pub(crate) fn nothing_new_atomic(&self, start: usize, end: usize, base: usize, taken: &[std::sync::atomic::AtomicU64], ranged: u64) -> bool {
++        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
++        let known = published(start, end);
++        #[cfg(feature = "diagnostics")]
++        if known {
++            crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
++        }
++        if !known && !self.0.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
++            return false;
++        }
++        let Some(taken) = first.checked_sub(base).and_then(|from| taken.get(from..last - base)) else {
++            return false;
++        };
++        WRITTEN_EPOCHS.all_within(first, last, taken, ranged)
++    }
+ }
+ 
+ /// Whether nothing of `[start, end)` was written that a copy with the notes
+@@ -795,6 +961,45 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
+     read_journal().nothing_new(start, end, base, copied, ranged)
+ }
+ 
++/// Whether [`nothing_new`] is answered without any lock, from
++/// [`WRITTEN_EPOCHS`] (`VICTORY_NOTHING_NEW_ATOMIC=0`: from the journal under
++/// its read lock, as it was).
++///
++/// A refresh's check that nothing new was written took the copy's `copied`
++/// and `ranged` locks and the journal's: 7,600 of them a frame, from up to
++/// seven threads, each waiting on the others' locks to learn that a range
++/// was as it was.
++pub(crate) fn nothing_new_atomic_on() -> bool {
++    crate::toggled!("VICTORY_NOTHING_NEW_ATOMIC")
++}
++
++/// [`nothing_new`] with the copy's notes `taken` as atomics (what a thread
++/// that took a page publishes after its bytes are in the copy, with Release;
++/// read here with Acquire) and the pages' last writes from [`WRITTEN_EPOCHS`],
++/// which [`Journal::note`] stores to when a page is found written: the
++/// journal is locked only to read the ranges asked ahead, and not at all if
++/// the range is known by its bits. What is answered is what [`nothing_new`]
++/// would answer at some moment of the call, or `false`: a page written
++/// meanwhile is told of by the epoch (the title's write comes before the
++/// asking that notes it, which comes before the copy that takes it, which
++/// comes before the note of the copy), never by a note of the copy that is
++/// older than the bytes.
++pub(crate) fn nothing_new_atomic(start: usize, end: usize, base: usize, taken: &[std::sync::atomic::AtomicU64], ranged: u64) -> bool {
++    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
++    let known = published(start, end);
++    #[cfg(feature = "diagnostics")]
++    if known {
++        crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
++    }
++    if !known && !journal().ahead.iter().any(|&(a, b)| a <= first && last <= b) {
++        return false;
++    }
++    let Some(taken) = first.checked_sub(base).and_then(|from| taken.get(from..last - base)) else {
++        return false;
++    };
++    WRITTEN_EPOCHS.all_within(first, last, taken, ranged)
++}
++
+ impl Tracked {
+     /// Takes changed pages of `[from, to)`, cut to the tracked range. A
+     /// partial page stays changed so a later take can read its other bytes.
+@@ -3326,6 +3531,7 @@ mod parts_tests {
+             ahead: Vec::new(),
+             ahead_asked: 0,
+             kept: false,
++            mirrored: false,
+         };
+         assert_eq!(j.parts_since(7, 0), WHOLE);
+         assert_eq!(j.note(7, WHOLE, 3), 0);
+@@ -3354,6 +3560,41 @@ mod tests {
+     };
+     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+ 
++    /// The table of pages' last writes: pages never written are 0 and within
++    /// whatever was taken, a write is seen by the ranges that hold its page
++    /// and no others, in a page of any of the three levels, and a range is
++    /// never within what was never taken.
++    #[test]
++    fn page_epochs_say_what_the_pages_were_written_at() {
++        use std::sync::atomic::AtomicU64;
++        let table = PageEpochs::new();
++        let taken = |at: &[u64]| at.iter().map(|&n| AtomicU64::new(n)).collect::<Vec<_>>();
++        assert_eq!(table.get(100), 0);
++        assert!(table.all_within(100, 104, &taken(&[5; 4]), 0));
++        // Never taken: not within, unless a range that holds it was taken.
++        assert!(!table.all_within(100, 101, &taken(&[0]), 0));
++        assert!(table.all_within(100, 101, &taken(&[0]), 5));
++        table.set(102, 6);
++        assert_eq!(table.get(102), 6);
++        assert_eq!(table.get(101), 0);
++        assert!(table.all_within(100, 102, &taken(&[5; 2]), 0));
++        assert!(!table.all_within(102, 103, &taken(&[5]), 0));
++        assert!(!table.all_within(100, 104, &taken(&[5; 4]), 0));
++        assert!(table.all_within(100, 104, &taken(&[5; 4]), 6));
++        assert!(table.all_within(102, 103, &taken(&[6]), 0), "taken at the write");
++        // Across the levels: beyond 64 MiB, beyond 4 GiB, the last page there is.
++        for page in [PageEpochs::LEAF + 1, PageEpochs::LEAF * PageEpochs::MID + 5, PageEpochs::PAGES - 1] {
++            table.set(page, 12);
++            assert_eq!(table.get(page), 12);
++            assert!(!table.all_within(page, page + 1, &taken(&[11]), 0) || page + 1 > PageEpochs::PAGES);
++            assert!(table.all_within(page, page + 1, &taken(&[12]), 0) || page + 1 > PageEpochs::PAGES);
++        }
++        // Past the table: not known.
++        assert!(!table.all_within(PageEpochs::PAGES, PageEpochs::PAGES + 1, &taken(&[9]), 0));
++        // A range longer than the notes of it is not within.
++        assert!(!table.all_within(100, 104, &taken(&[5; 2]), 0));
++    }
++
+     /// A view the guards saw no write to is told so from the bits, with the
+     /// number of the asking `writes` would give; a write, a page written
+     /// after the asking asked about, or memory that is no view, is not.

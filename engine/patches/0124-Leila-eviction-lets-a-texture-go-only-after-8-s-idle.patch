@@ -1,0 +1,70 @@
+From cf29610860c0b24e8b3d0dcbaa17ba33e0ed9af8 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 23:13:33 +0000
+Subject: [PATCH 124/156] Leila: eviction lets a texture go only after 8 s idle
+ while the card is within its budget (VICTORY_EVICT_IDLE_FLOOR_MS=0: as
+ before)
+
+The idle time shrank to 1-1.5 s as the weighed use (with what is kept for render targets and frame generation) came near the line, so a camera turning round let go of what it had just drawn and the textures broke as they came back into view. Past the budget the card itself reports, the shorter times still apply; the response to a PC short of commit is unchanged.
+---
+ crates/victory-gpu/src/resource.rs | 36 ++++++++++++++++++++++++++++++
+ 1 file changed, 36 insertions(+)
+
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index bfac3433..ec5e0ac8 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -3250,6 +3250,10 @@ pub(crate) fn let_go_idle() {
+     // idle first, until the bytes asked for have (a host copy is made again
+     // by its next use). Not below a second: a thread that asked for a copy
+     // and has not recorded its use is protected by that time alone.
++    // Not below [`evict_idle_floor_ms`] while the card is not really past its budget: the
++    // shorter times, from a use weighed with what is kept for targets and frame generation,
++    // let go of what a camera turning round had just drawn, and it broke as it came back.
++    let idle_ms = idle_ms.max(evict_idle_floor_ms(memory));
+     let slot_idle_ms = idle_ms;
+     let (idle_ms, most) = if relief > 0 { (relief_idle_ms(idle_ms, relief_soft), most.min(relief)) } else { (idle_ms, most) };
+     // For the trail (`crate::host::trail`): how many went, their bytes,
+@@ -3498,6 +3502,25 @@ fn frame_at(ring: &std::collections::VecDeque<(u64, u64)>, at_ms: u64) -> Option
+     ring.iter().rev().find(|&&(_, ms)| ms <= at_ms).map(|&(frame, _)| frame)
+ }
+ 
++/// The least idle time a host copy of a texture needs before eviction lets it go, while the
++/// card's own use is within its budget: `VICTORY_EVICT_IDLE_FLOOR_MS` (8,000 ms; 0: none, as
++/// before). Past the budget (a use the card reports above it), none.
++#[cfg(windows)]
++fn evict_idle_floor_ms(memory: Option<[u64; 4]>) -> u64 {
++    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    let floor = *FLOOR.get_or_init(|| {
++        std::env::var("VICTORY_EVICT_IDLE_FLOOR_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8_000).min(120_000)
++    });
++    evict_idle_floor_for(memory, floor)
++}
++
++fn evict_idle_floor_for(memory: Option<[u64; 4]>, floor: u64) -> u64 {
++    match memory {
++        Some([budget, used, ..]) if used > budget => 0,
++        _ => floor,
++    }
++}
++
+ /// The idle time host copies of textures need to go in a response of
+ /// `crate::memguard`: short of commit, a second to a second and a half; for
+ /// a trim ahead of need (`soft`), five to ten seconds, so a texture drawn a
+@@ -7499,3 +7522,16 @@ float4 lit() : SV_Target { return 1.0; }
+         resource_release(texture);
+         slot::<Release>(heap, 0x10)(heap);
+     }}
++
++#[cfg(all(test, windows))]
++mod evict_floor_tests {
++    #[test]
++    fn eviction_waits_for_the_floor_unless_the_card_is_past_its_budget() {
++        let gib = 1u64 << 30;
++        assert_eq!(super::evict_idle_floor_for(Some([10 * gib, 8 * gib, 0, 0]), 8_000), 8_000);
++        assert_eq!(super::evict_idle_floor_for(Some([10 * gib, 10 * gib, 0, 0]), 8_000), 8_000);
++        assert_eq!(super::evict_idle_floor_for(Some([10 * gib, 11 * gib, 0, 0]), 8_000), 0);
++        assert_eq!(super::evict_idle_floor_for(None, 8_000), 8_000);
++        assert_eq!(super::evict_idle_floor_for(Some([10 * gib, 8 * gib, 0, 0]), 0), 0);
++    }
++}

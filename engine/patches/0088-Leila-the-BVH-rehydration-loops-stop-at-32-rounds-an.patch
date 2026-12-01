@@ -1,0 +1,344 @@
+From 70a0534b2bcd145cdffe90b2f92434b9a907ed97 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 01:38:58 +0000
+Subject: [PATCH 088/156] Leila: the BVH rehydration loops stop at 32 rounds
+ and the builder's memory is coherent only where asked
+ (VICTORY_SHADER_LOOP_LIMIT_OF, VICTORY_BVH_COHERENT_GLC)
+
+With ray tracing on, the title's two BVH rehydration programs
+(caa78b8ca62bc3d6, 28918b7150a7aad5) go round a node's children as many times
+as the top byte of a node header says; the lanes past a structure's last node
+read that byte from whatever lies after it and went round up to 255 times,
+each round about 3,000 IR instructions translated. A real node has at most 4
+children, so a limit of 32 cuts only those lanes.
+
+VICTORY_SHADER_LOOP_LIMIT_OF=<hash>:<limit>,... gives named programs a loop
+limit of their own (any build, `victory translate` too; a global
+VICTORY_SHADER_LOOP_LIMIT, available in diagnostics builds, still wins). Each
+named program has its own shader cache entry, every other keeps its entry.
+
+VICTORY_BVH_COHERENT_GLC=1 makes the structure builder's views of title memory
+globally coherent only in programs that load or store with glc or dlc (3 of its
+52); a coherent view is not kept in the card's first-level cache. Both
+switches are in the shader cache key while set, and both are on in the play
+settings. Upstream measured +15 % fps with ray tracing (RTX 5090), the two
+programs 200 -> 25.5 ms on a recorded frame.
+
+Ported from upstream VIctory-NVIDIA PR #3063 (HQasper), adapted to this base:
+this base has one cache key site (host_shader) and its own lower.rs; the test
+for the glc/dlc scan went into lower.rs's own test module.
+---
+ apps/victory/src/play.rs                |  6 ++
+ apps/victory/src/translate.rs           |  3 +-
+ crates/victory-gpu/src/shader_cache.rs  | 25 ++++++-
+ crates/victory-shader/src/emit/lower.rs | 54 +++++++++++++-
+ crates/victory-shader/src/emit/mod.rs   | 97 ++++++++++++++++++++++++-
+ 5 files changed, 179 insertions(+), 6 deletions(-)
+
+diff --git a/apps/victory/src/play.rs b/apps/victory/src/play.rs
+index 64b1ee5b..dd1b8887 100644
+--- a/apps/victory/src/play.rs
++++ b/apps/victory/src/play.rs
+@@ -129,6 +129,12 @@ const SETTINGS: &[(&str, &str)] = &[
+     // title's builder writes them, and walking them cost a quarter of the frame rate with ray
+     // tracing (upstream PR #3067)
+     ("VICTORY_BVH_INVERTED_MISS", "1"),
++    // The structure builder's memory is coherent only in its programs that ask for it (3 of 52),
++    // and its BVH rehydration programs' loops stop at 32 rounds (lanes past a structure's end went
++    // round up to 255 times): with ray tracing, frames over 100 ms while the world loads 9-10 in
++    // place of 28-47 (upstream PR #3063)
++    ("VICTORY_BVH_COHERENT_GLC", "1"),
++    ("VICTORY_SHADER_LOOP_LIMIT_OF", "caa78b8ca62bc3d6:32,28918b7150a7aad5:32"),
+     // Left out: the decal heap's defragmentation and the heat-haze pass
+     ("VICTORY_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
+     // Pipelines the title makes are written down, for `victory warm`
+diff --git a/apps/victory/src/translate.rs b/apps/victory/src/translate.rs
+index 781851c3..f9f36904 100644
+--- a/apps/victory/src/translate.rs
++++ b/apps/victory/src/translate.rs
+@@ -558,7 +558,8 @@ fn translate(
+     // has them (`.cdxil`), to work on a translator gap offline
+     let dump = std::env::var_os("VICTORY_FAIL_DUMP");
+     let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
+-    translate_programs(&container, programs, &example, t, checks);
++    // (with the loop limit `VICTORY_SHADER_LOOP_LIMIT_OF` names for the program, as a run has it)
++    emit::with_program_loop_limit(&bytes, || translate_programs(&container, programs, &example, t, checks));
+     if let (Some(dir), Some(before)) = (dump, before) {
+         for (reason, (n, _)) in &t.failed {
+             let was = before.get(reason).copied().unwrap_or(0);
+diff --git a/crates/victory-gpu/src/shader_cache.rs b/crates/victory-gpu/src/shader_cache.rs
+index f6ff0d59..e20ee23d 100644
+--- a/crates/victory-gpu/src/shader_cache.rs
++++ b/crates/victory-gpu/src/shader_cache.rs
+@@ -117,6 +117,18 @@ fn build() -> [u8; 32] {
+             bytes.extend_from_slice(b"VICTORY_BVH_INVERTED_MISS=1");
+             bytes.push(0);
+         }
++        // (Programs with loop limits of their own are keyed apart, `host_shader`.)
++        let named = victory_shader::emit::program_loop_limits();
++        if !named.is_empty() {
++            tracing::warn!(programs = ?named, "VICTORY_SHADER_LOOP_LIMIT_OF: these programs' loops stop sooner");
++        }
++        // So is whether the structure builder's memory views are coherent only
++        // where it asks (`VICTORY_BVH_COHERENT_GLC`), only when on.
++        if victory_shader::emit::builder_coherent_glc() {
++            tracing::warn!("VICTORY_BVH_COHERENT_GLC: the structure builder's memory views are coherent only where it asks");
++            bytes.extend_from_slice(b"VICTORY_BVH_COHERENT_GLC=1");
++            bytes.push(0);
++        }
+         // And which clean-up passes ran over the translated code.
+         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
+         bytes
+@@ -151,7 +163,18 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
+ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+     let shader = match CACHE.get() {
+-        Some(cache) => cached(cache, &build(), container, translate),
++        // A program with a loop limit of its own (`VICTORY_SHADER_LOOP_LIMIT_OF`) has its own
++        // key, the build's with the limit; every other program keeps the one it had.
++        Some(cache) => match victory_shader::emit::program_loop_limit(container) {
++            Some(limit) => {
++                let mut named = blake3::Hasher::new();
++                named.update(&build());
++                named.update(b"VICTORY_SHADER_LOOP_LIMIT_OF=");
++                named.update(&limit.to_le_bytes());
++                cached(cache, named.finalize().as_bytes(), container, translate)
++            }
++            None => cached(cache, &build(), container, translate),
++        },
+         None => translate(container),
+     }?;
+     // Its static samplers into the list every process makes them from.
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 477280bb..0e95aaa1 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -317,6 +317,8 @@ struct Lower<'a> {
+     /// they are globally coherent; a load in a loop that only waits would
+     /// be made once otherwise.
+     coherent: HashSet<(usize, u32)>,
++    /// Whether the program loads or stores past its wave's cache ([`past_wave_cache`]).
++    past_cache: bool,
+     /// In the instruction being lowered: the host copy its root view's bytes
+     /// are in ([`Lower::root_memory`]).
+     root_copy: Option<V>,
+@@ -653,6 +655,23 @@ fn lane_regions_of(st: &Structured, group: bool, loop_exits: bool) -> Option<Vec
+ mod loop_regions;
+ use loop_regions::natural_loops;
+ 
++/// Whether `p` loads or stores past its wave's cache: `glc` or `dlc` on a buffer or memory
++/// load or store (on an atomic, `glc` asks for the value from before instead). The console's
++/// compiler sets them where other groups of the dispatch write what the program reads, or read
++/// what it writes (`globallycoherent` in the source).
++fn past_wave_cache(p: &Program) -> bool {
++    p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
++        let n = i.name();
++        let access = ["buffer_", "tbuffer_", "global_", "flat_"]
++            .iter()
++            .any(|k| n.strip_prefix(k).is_some_and(|r| r.starts_with("load") || r.starts_with("store")));
++        let cache = match &i.fields {
++            Fields::Buffer { cache, .. } | Fields::Flat { cache, .. } => Some(cache),
++            _ => None,
++        };
++        access && cache.is_some_and(|c| c.glc || c.dlc)
++    })
++}
+ pub(super) fn loop_exits_on() -> bool {
+     std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1")
+ }
+@@ -2316,6 +2335,7 @@ impl<'a> Lower<'a> {
+             read_phis: HashSet::new(),
+             stale: HashSet::new(),
+             coherent: HashSet::new(),
++            past_cache: past_wave_cache(p),
+             root_copy: None,
+             page_there: None,
+             looks: Vec::new(),
+@@ -3973,8 +3993,15 @@ impl<'a> Lower<'a> {
+     fn memory_view(&mut self, slot: V, start: V, lo: V) -> (V, V) {
+         let c = self.cur;
+         // The builder's threads read what others of the dispatch wrote (a
+-        // refit climbs from children to parents): globally coherent.
+-        let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
++        // refit climbs from children to parents): globally coherent (with
++        // `VICTORY_BVH_COHERENT_GLC=1` only in programs that ask for it).
++        let coherent = if crate::spill::is_spilled(self.x.native)
++            && (!super::builder_coherent_glc() || self.past_cache)
++        {
++            0x4000
++        } else {
++            0
++        };
+         let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000 | coherent, 0));
+         let k64k = self.s.m.i32(0xFFFF);
+         let within = self.s.m.bin(c, Bin::And, lo, k64k);
+@@ -14293,6 +14320,12 @@ impl<'a> Lower<'a> {
+             LOOP_LIMIT => 1 << 12,
+             named => named,
+         };
++        // A program named with a limit of its own (`VICTORY_SHADER_LOOP_LIMIT_OF`) has it in
++        // place of its stage's.
++        let limit = match super::loop_limit() {
++            LOOP_LIMIT => super::translating_loop_limit().unwrap_or(limit),
++            _ => limit,
++        };
+         let limit = self.s.m.i32(limit);
+         self.counters
+             .get_mut(&to)
+@@ -14510,6 +14543,23 @@ mod tests {
+ 
+     const S_ENDPGM: u32 = 0xBF81_0000;
+ 
++    #[test]
++    fn a_load_or_store_past_the_wave_cache_is_found_and_an_atomic_return_is_not() {
++        use super::past_wave_cache;
++        // buffer_load_dword, buffer_store_dword or buffer_atomic_add v17, v20, s[8:11], 0 offen
++        // offset:48, with and without glc (bit 14 of the first word) or dlc (bit 15)
++        let past = |w0: u32| {
++            let code: Vec<u8> = [w0, 0x8002_1114, S_ENDPGM].iter().flat_map(|w| w.to_le_bytes()).collect();
++            past_wave_cache(&ir::build(&code, false, 32).expect("ir::build"))
++        };
++        assert!(!past(0xE030_1030), "a plain load");
++        assert!(past(0xE030_5030), "a glc load");
++        assert!(past(0xE030_9030), "a dlc load");
++        assert!(!past(0xE070_1030), "a plain store");
++        assert!(past(0xE070_5030), "a glc store");
++        assert!(!past(0xE0C8_5030), "an atomic's glc asks for the value from before");
++    }
++
+     #[test]
+     fn packed_pixel_inputs_find_their_second_row() {
+         use super::super::container::SigElement;
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index 2568675b..8fb38249 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -303,6 +303,17 @@ pub fn builder_bounds() -> bool {
+     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
+ }
+ 
++/// Whether the structure builder's views of title memory are globally coherent only in
++/// programs that load or store past their wave's cache (`VICTORY_BVH_COHERENT_GLC=1`; unset,
++/// all of them are, as before). Of the builder's 52 programs 3 do (the refits that read what
++/// other groups wrote); a coherent view is not kept in the card's first-level cache, and the
++/// two rehydration programs took a quarter less with plain views (RTX, a recorded loading
++/// frame, 2026-11-28). Part of the translation: the shader cache keys on it when it is on.
++pub fn builder_coherent_glc() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_COHERENT_GLC").is_some_and(|v| v == "1"))
++}
++
+ /// The clean-up passes that run over a translated program before it is
+ /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
+ /// is exact, so the switch is for telling a translator fault from a
+@@ -364,6 +375,60 @@ pub mod rdna {
+     pub const ALL: u32 = 15;
+ }
+ 
++/// Loop limits of single programs (`VICTORY_SHADER_LOOP_LIMIT_OF=<hash>:<limit>,...`, in any
++/// build): the 16 hex digits a run's log names a shader by (the start of the BLAKE3 hash of its
++/// container), and the limit of that program's loops in place of its stage's. For programs whose
++/// loops go round long past what they compute: the title's BVH rehydration programs
++/// (`caa78b8ca62bc3d6`, `28918b7150a7aad5`) go round a node's children as many times as the top
++/// byte of its header says, and the lanes past a structure's last node read that byte from
++/// whatever lies after it, up to 255 times; a real node has at most 4 children, and their other
++/// loops go round at most 24 times. Part of the translation: the shader cache keys the programs
++/// named on it.
++pub fn program_loop_limits() -> &'static [(String, u32)] {
++    static LIMITS: std::sync::OnceLock<Vec<(String, u32)>> = std::sync::OnceLock::new();
++    LIMITS.get_or_init(|| parse_program_loop_limits(std::env::var("VICTORY_SHADER_LOOP_LIMIT_OF").ok().as_deref()))
++}
++
++/// The loop limit of its own `VICTORY_SHADER_LOOP_LIMIT_OF` names for the program in `container`.
++pub fn program_loop_limit(container: &[u8]) -> Option<u32> {
++    program_loop_limit_in(program_loop_limits(), container)
++}
++
++/// `VICTORY_SHADER_LOOP_LIMIT_OF`'s value: entries that are not a hash of 16 hex digits and a
++/// limit of at least 1 are left out. Pure, for testing.
++fn parse_program_loop_limits(value: Option<&str>) -> Vec<(String, u32)> {
++    value
++        .unwrap_or("")
++        .split(',')
++        .filter_map(|entry| {
++            let (hash, limit) = entry.split_once(':')?;
++            let hash = hash.trim().to_ascii_lowercase();
++            let limit = parse_set(Some(limit), 0, u32::MAX);
++            (hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && limit > 0).then_some((hash, limit))
++        })
++        .collect()
++}
++
++/// The limit `limits` names for `container` (hashed only when there are any). Pure, for testing.
++fn program_loop_limit_in(limits: &[(String, u32)], container: &[u8]) -> Option<u32> {
++    if limits.is_empty() {
++        return None;
++    }
++    let hash = blake3::hash(container).to_hex();
++    limits.iter().find(|(h, _)| h.as_str() == &hash[..16]).map(|&(_, limit)| limit)
++}
++
++thread_local! {
++    /// The loop limit of its own [`translate`] found for the program it translates on this
++    /// thread ([`program_loop_limit`]).
++    static PROGRAM_LOOP_LIMIT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
++}
++
++/// The loop limit of its own of the program being translated on this thread, if it has one.
++fn translating_loop_limit() -> Option<u32> {
++    PROGRAM_LOOP_LIMIT.with(std::cell::Cell::get)
++}
++
+ /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
+ /// testing.
+ fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
+@@ -500,12 +565,22 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+     // VICTORY_WAVE_PAIR_NOT keeps the program out of the pair form)
+     lower::pair::PROGRAM_KEY.set(program_key(container));
+     lower::pair::keep_out(container);
+-    match translate_plain(container) {
++    with_program_loop_limit(container, || match translate_plain(container) {
+         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
+             lower::with_first_half_pairs(|| translate_plain(container))
+         }
+         other => other,
+-    }
++    })
++}
++
++/// Runs `f`, which translates the program in `container` (stage by stage, as `victory
++/// translate` does, or with [`translate`]), with the loop limit of its own
++/// `VICTORY_SHADER_LOOP_LIMIT_OF` names for it.
++pub fn with_program_loop_limit<R>(container: &[u8], f: impl FnOnce() -> R) -> R {
++    let was = PROGRAM_LOOP_LIMIT.with(|l| l.replace(program_loop_limit(container)));
++    let r = f();
++    PROGRAM_LOOP_LIMIT.with(|l| l.set(was));
++    r
+ }
+ 
+ /// Brings a console program into the form this host translates, where one differs from the
+@@ -1775,6 +1850,24 @@ mod tests {
+             assert_eq!(parse_loop_limit(Some(bad)), LOOP_LIMIT, "{bad:?}");
+         }
+     }
++
++    #[test]
++    fn programs_named_with_a_loop_limit_are_found_by_the_hash_of_their_container() {
++        use super::{parse_program_loop_limits, program_loop_limit_in};
++        let a = blake3::hash(b"one container").to_hex()[..16].to_owned();
++        let b = blake3::hash(b"another").to_hex()[..16].to_owned();
++        let limits = parse_program_loop_limits(Some(&format!(" {}:32, {b}:0x20,", a.to_uppercase())));
++        assert_eq!(limits, [(a.clone(), 32), (b, 32)]);
++        assert_eq!(program_loop_limit_in(&limits, b"one container"), Some(32));
++        assert_eq!(program_loop_limit_in(&limits, b"another"), Some(32));
++        assert_eq!(program_loop_limit_in(&limits, b"not named"), None);
++        assert_eq!(program_loop_limit_in(&[], b"one container"), None, "unset, nothing is named");
++        // a hash that is not 16 hex digits, a limit of 0 or none, and no colon are left out
++        for bad in [format!("{}:32", &a[..15]), format!("{a}z:32"), format!("{a}:0"), format!("{a}:"), a.clone()] {
++            assert_eq!(parse_program_loop_limits(Some(&bad)), [], "{bad:?}");
++        }
++        assert_eq!(parse_program_loop_limits(None), []);
++    }
+     use super::container::SigElement;
+     use super::shader::Shader;
+     use super::*;

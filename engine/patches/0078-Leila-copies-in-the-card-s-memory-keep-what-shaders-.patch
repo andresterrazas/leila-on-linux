@@ -1,0 +1,426 @@
+From b12647db2c3278fff7dd5674cafbb125ab01fdf3 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 00:29:49 +0000
+Subject: [PATCH 078/156] Leila: copies in the card's memory keep what shaders
+ store through views they pick (VICTORY_CARD_WRITES_KEPT)
+
+Vehicles drawn flat green, more of them over time (upstream
+trustno1-coder/VIctory-NVIDIA issue 218). The paint is a palette lookup
+at coordinates out of a material record; on the green parts the record
+reads colour index 0, and palette row 0 is pure green in the middle.
+
+Why the index is 0: 37 of the title's compute programs store through
+buffer views they pick from the view heap by an index they compute. No
+table or root parameter names those views, so nothing declares the
+writes: they stay on the card and never come back to title memory. When
+the title then wrote anything else in the same pages, the refresh took
+those pages whole and sent them up whole, and title memory's older words
+(zeros) went over the card's newer ones. With VICTORY_UPCOPY_CHECK=1 that
+is "put an older value over N words the card had written ... no shader
+was declared to write the buffer", typically "card 0x1, sent 0x0". Card
+steps' stage 2 (VICTORY_CARD_STEPS=2) does not cause it but shows it more
+often, because more of the title's own copies then read those bytes.
+
+What is done (on; VICTORY_CARD_WRITES_KEPT=0 restores the old behaviour):
+a copy in the card's memory that the view heap shows an unordered view
+of, which is where a picked view comes from, sends up only the dwords
+title memory holds another value of than the copy's CPU side
+(`Shadow::keep_stores`, as the by-address copies and VICTORY_SEND_CHANGED
+already do). Memory that is not write-watched, taken whole at every
+refresh, sends only the changed dwords as well. A copy the relay's
+compare finds written through a picked view (VICTORY_PICKED_WRITES) is
+marked the same way.
+
+Why it is exact: outside ranges shaders are declared to write, the CPU
+side is what the card side was last known to hold. A dword the title
+did not change therefore keeps whatever the card holds there, the
+shader's store included, which is what the console's single memory
+holds. A dword the title changed goes up, as before. What it cannot
+tell is the title writing over such a dword the very value the CPU side
+already holds; the card's value then stays. It is compatible with stage
+2: a card step's refresh goes through the same path, and its copies
+declare their destinations as before.
+
+Cost: none on the lane beyond the dword compare of pages a refresh
+takes from these copies (fewer bytes go up). The heap pass, on its own
+threads, sets a flag once per copy.
+
+The up-copy check now notes only the runs that actually go up, so its
+"older value over N words" counts what is sent, and the line at rest
+says how many differing words are in copies that keep the card's stores.
+GPU tests (processes of their own): a store through an undeclared view
+followed by a refresh of the same pages keeps the shader's words, with
+the check at 0, in write-watched memory and in a view of a section, and
+with stage 2 doing the copy behind the flight. With the switch at 0 the
+words are undone, as before.
+---
+ crates/victory-gpu/src/draw.rs            |   8 +-
+ crates/victory-gpu/src/host/card_steps.rs | 104 ++++++++++++++++++++++
+ crates/victory-gpu/src/host/upcheck.rs    |  67 +++++++++++++-
+ crates/victory-gpu/src/picked.rs          |   1 +
+ crates/victory-gpu/src/shadow.rs          |  84 ++++++++++++++++-
+ 5 files changed, 259 insertions(+), 5 deletions(-)
+
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 82d49b70..081bc720 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -1403,7 +1403,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
+         if host.shows(index, &shadow.buffer) == Some(false) {
+             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+         }
+-        let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
++        let written = (crate::picked::on() || crate::shadow::card_writes_kept()) && view_kind(&view) == Some(ResourceType::Uav);
+         Some(((shadow, address, address + len), written))
+     };
+     // Some slots at a time, on several threads.
+@@ -1436,6 +1436,12 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
+         });
+         ranges.set(index, range);
+     }
++    // Shaders may store through these views by an index they compute, which
++    // nothing declares: what they store stays on the card
++    // (`crate::shadow::card_writes_kept`).
++    for (shadow, _, _) in &unordered {
++        shadow.may_store_unseen();
++    }
+     if crate::picked::on() {
+         crate::picked::shown(unordered, all);
+     }
+diff --git a/crates/victory-gpu/src/host/card_steps.rs b/crates/victory-gpu/src/host/card_steps.rs
+index bbb8c7b6..7c4078bc 100644
+--- a/crates/victory-gpu/src/host/card_steps.rs
++++ b/crates/victory-gpu/src/host/card_steps.rs
+@@ -1508,4 +1508,108 @@ mod tests {
+         eprintln!("settles for title memory under shader writes: {}", LATE_STATS[WHY_STALE].load(Ordering::Relaxed));
+         assert!(done >= 20, "only {done} copies were done on the card");
+     }
++
++    /// Stage 2 with `VICTORY_CARD_WRITES_KEPT` (on by default), in a process
++    /// of its own: `VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_CARD_STEPS=2
++    /// cargo test -p victory-gpu --lib card_steps -- --ignored
++    /// --test-threads=1`. A flight declares writes to the first 64 KiB of a
++    /// copy in the card's memory and, through a view nobody declared,
++    /// stores 64 bytes further on. Behind it the next submission copies out
++    /// of the declared bytes (done on the card, behind the flight) and
++    /// refreshes the copy, the title having written beside the shader's
++    /// bytes. The shader's bytes stay on the card, the title's go up, and the
++    /// copy reads what the flight wrote.
++    #[test]
++    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_CARD_STEPS=2 and a process of its own"]
++    fn stores_through_a_picked_view_stay_with_copies_on_the_card() {
++        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
++        const LEN: usize = 4 << 20;
++        let Some(host) = host() else {
++            return;
++        };
++        assert!(relay_exact() && stage() == 2, "set VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_CARD_STEPS=2");
++        // (With `VICTORY_CARD_WRITES_KEPT=0` the shader's bytes are undone,
++        // as before.)
++        let kept = crate::shadow::card_writes_kept();
++        let (title, start) = {
++            // SAFETY: memory of our own, never freed.
++            let base = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT | 0x20_0000, PAGE_READWRITE) }.cast::<u8>();
++            assert!(!base.is_null());
++            // SAFETY: `LEN` bytes just committed.
++            (unsafe { std::slice::from_raw_parts_mut(base, LEN) }, base as usize)
++        };
++        crate::shadow::register(0x7171, start as u64, LEN as u64);
++        let copy = crate::shadow::find(start as u64, 64).unwrap();
++        assert!(copy.carded(), "the copy is in the card's memory");
++        // The heap pass found an unordered view of it.
++        copy.may_store_unseen();
++        let card = |copy: &Shadow| -> Vec<u8> {
++            let (held, data) = host.shared_buffer(LEN as u64).unwrap();
++            let list = host.new_list().unwrap();
++            // SAFETY: an open list; live buffers.
++            unsafe { list.list.CopyBufferRegion(&held, 0, &copy.buffer, 0, LEN as u64) };
++            list.keep(&held);
++            list.close();
++            host.execute_own(&list);
++            settle_now(WHY_SYNC);
++            // SAFETY: the mapping; the copy has run.
++            unsafe { std::slice::from_raw_parts(data, LEN) }.to_vec()
++        };
++        let (slow_from, slow_to) = (host.uav_buffer(64 << 20).unwrap(), host.uav_buffer(64 << 20).unwrap());
++        let before = DONE[1].load(Ordering::Relaxed);
++        let picked = (5 << 16) + 512;
++        let mut lists = Vec::new();
++        let mut undone = 0;
++        for round in 0..6u8 {
++            let (upload, data) = host.upload_buffer(4096).unwrap();
++            // SAFETY: inside the mapping.
++            unsafe {
++                std::ptr::write_bytes(data, 0x80 | round, 200);
++                std::ptr::write_bytes(data.add(1024), 0x40 + round, 64);
++            }
++            let a = host.new_list().unwrap();
++            copy.refresh(&a, start as u64, LEN as u64);
++            copy.gpu_writes(&a, start as u64, 1 << 16);
++            // SAFETY: an open list; live buffers.
++            unsafe {
++                for _ in 0..24 {
++                    a.list.CopyBufferRegion(&slow_to, 0, &slow_from, 0, 64 << 20);
++                }
++                // Declared: 200 bytes of the first 64 KiB.
++                a.list.CopyBufferRegion(&copy.buffer, 1000, &upload, 0, 200);
++                // Nobody declared: 64 bytes in the sixth 64 KiB.
++                a.list.CopyBufferRegion(&copy.buffer, picked as u64, &upload, 1024, 64);
++                a.list
++                    .ResourceBarrier(&[transition(&copy.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
++            }
++            a.keep(&upload);
++            a.close();
++            host.execute_own(&a);
++            // With the flight in the air: the title writes beside the
++            // shader's bytes, then a submission copies out of what the
++            // flight writes and refreshes the copy.
++            title[(5 << 16) + 9000] = round + 1;
++            title[picked + 4096] = 0x10 + round;
++            let b = host.new_list().unwrap();
++            b.defer_copy((start + (9 << 16)) as *mut u8, (start + 1000) as *const u8, 200);
++            copy.refresh(&b, start as u64, LEN as u64);
++            b.close();
++            let (number, _) = host.execute_own(&b);
++            settle_now(WHY_SYNC);
++            assert!(FINISHED.load(Ordering::Acquire) >= number);
++            assert!(title[(9 << 16)..(9 << 16) + 200].iter().all(|&x| x == 0x80 | round), "the copy read the flight's bytes, round {round}");
++            assert_eq!(title[picked], 0, "the undeclared store never comes back, round {round}");
++            let holds = card(&copy);
++            assert_eq!((holds[(5 << 16) + 9000], holds[picked + 4096]), (round + 1, 0x10 + round), "the title's writes, round {round}");
++            let stayed = holds[picked..picked + 64].iter().all(|&x| x == 0x40 + round);
++            assert!(stayed || !kept, "the shader's bytes stay with the switch, round {round}");
++            undone += usize::from(!stayed);
++            lists.extend([a, b]);
++        }
++        assert_eq!(host.log_messages(), None);
++        let done = DONE[1].load(Ordering::Relaxed) - before;
++        eprintln!("{done} of 6 copies were done on the card; the shader's bytes undone in {undone} of 6 rounds");
++        assert!(kept || undone > 0, "without the switch they are undone");
++        assert!(done >= 3, "only {done} copies were done on the card");
++    }
+ }
+diff --git a/crates/victory-gpu/src/host/upcheck.rs b/crates/victory-gpu/src/host/upcheck.rs
+index 63e8cd42..c50daf11 100644
+--- a/crates/victory-gpu/src/host/upcheck.rs
++++ b/crates/victory-gpu/src/host/upcheck.rs
+@@ -586,9 +586,11 @@ fn look(host: &Host) -> Option<u64> {
+         .collect();
+     let bytes: u64 = pieces.iter().map(|p| p.2 as u64).sum();
+     let words: u64 = differs.iter().map(|d| u64::from(d.words)).sum();
++    let kept: u64 = differs.iter().filter(|d| d.shadow.keeps_stores()).map(|d| u64::from(d.words)).sum();
+     tracing::info!(
+         frame = crate::frame::current(),
+-        "up-copy check at rest: {} copies, {} MB; {words} words in {} pieces of them differ from the CPU's side",
++        "up-copy check at rest: {} copies, {} MB; {words} words in {} pieces of them differ from the CPU's side, {kept} of those in \
++         copies that send up only the words the title changes (VICTORY_CARD_WRITES_KEPT: what shaders stored unseen, no send undoes it)",
+         copies.len(),
+         bytes >> 20,
+         differs.len()
+@@ -868,6 +870,69 @@ mod tests {
+         assert_eq!((undone, found), (true, 16));
+     }
+ 
++    /// The same with `VICTORY_CARD_WRITES_KEPT` (on by default) and the copy
++    /// shown by the view heap as an unordered view (where a picked view
++    /// comes from): the title's write beside the shader's goes up, the
++    /// shader's words stay, and the check finds no older value sent over
++    /// them. In write-watched memory and in a view of a section (guarded).
++    #[test]
++    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_UPCOPY_CHECK=1 and a process of its own"]
++    fn an_undeclared_write_stays_where_the_heap_shows_an_unordered_view() {
++        let Some(host) = host() else {
++            return;
++        };
++        assert!(on(), "set VICTORY_UPCOPY_CHECK=1");
++        // (With `VICTORY_CARD_WRITES_KEPT=0` the shader's words are undone,
++        // as before, and the check finds them.)
++        let kept = crate::shadow::card_writes_kept();
++        for (resource, view) in [(0x4545, false), (0x4646, true)] {
++            let (title, start, shadow) = title(resource, view);
++            // The heap pass found an unordered view of it.
++            shadow.may_store_unseen();
++            let at = (5 << 16) + 512;
++            let mut lists = Vec::new();
++            let mut undone = 0;
++            for round in 0..4u8 {
++                let a = host.new_list().unwrap();
++                shadow.refresh(&a, start as u64, LEN as u64);
++                shadow.gpu_writes(&a, start as u64, 1 << 16);
++                // Undeclared: a store through a picked view.
++                write(host, &a, &shadow, at, &[0x70 + round; 64]);
++                a.close();
++                host.execute_own(&a);
++                settle_now(WHY_SYNC);
++                assert_eq!(title[at], 0, "it never comes back");
++                // The title writes beside it, in the same page and 64 KiB,
++                // and over a word it wrote before (another value).
++                title[(5 << 16) + 9000] = round + 1;
++                title[at + 4096] = 0x10 + round;
++                let b = host.new_list().unwrap();
++                shadow.refresh(&b, start as u64, LEN as u64);
++                b.close();
++                host.execute_own(&b);
++                settle_now(WHY_SYNC);
++                let holds = card(host, &shadow);
++                assert_eq!(
++                    (holds[(5 << 16) + 9000], holds[at + 4096]),
++                    (round + 1, 0x10 + round),
++                    "the title's writes are on the card, round {round}, view {view}"
++                );
++                let stayed = holds[at..at + 64].iter().all(|&x| x == 0x70 + round);
++                assert!(stayed || !kept, "the shader's words stay with the switch, round {round}, view {view}");
++                undone += usize::from(!stayed);
++                lists.extend([a, b]);
++            }
++            let stale = STALE.lock().unwrap_or_else(|e| e.into_inner());
++            let found = stale.get(&shadow.span()).map_or(0, |s| s.words);
++            eprintln!("view {view}: {undone} of 4 rounds undone on the card; the check found {found} words with an older value sent over them");
++            if kept {
++                assert_eq!(found, 0, "no older value went over the card's words, view {view}");
++            } else {
++                assert!(undone > 0 && found > 0, "without the switch they are undone, and the check finds them, view {view}");
++            }
++        }
++    }
++
+     /// A shader that writes through views it picks: its buffer is found when
+     /// it comes to it in turn, and what it writes from then on is landed.
+     #[test]
+diff --git a/crates/victory-gpu/src/picked.rs b/crates/victory-gpu/src/picked.rs
+index 3c9dd208..f9073643 100644
+--- a/crates/victory-gpu/src/picked.rs
++++ b/crates/victory-gpu/src/picked.rs
+@@ -297,6 +297,7 @@ pub(crate) fn declare(runs: &[&HostList]) -> Ranges {
+ /// The compare found a piece changed (it begins at offset `at` of `copy`)
+ /// where it only looked: something wrote it through a view nobody declared.
+ pub(crate) fn found(copy: &Arc<Shadow>, at: usize) {
++    copy.may_store_unseen();
+     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+     if state.get_or_insert_with(State::default).found.insert(copy.id()) {
+         let (start, len) = copy.span();
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index f57964e2..2ba90325 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -2673,6 +2673,40 @@ fn send_changed() -> bool {
+     })
+ }
+ 
++/// Whether a copy in the card's memory that the view heap shows an unordered
++/// view of keeps what shaders stored in it through views nobody declared
++/// (`VICTORY_CARD_WRITES_KEPT`, on; `0`: as before).
++///
++/// Shaders that pick their views from the heap by an index they compute
++/// (`crate::picked`: 37 of the title's compute programs) store through
++/// views no table or root parameter names, so nothing declares those
++/// writes: they stay on the card and never come back to title memory. A
++/// refresh then took the 64 KiB pages the title wrote since, whole, and
++/// sent them up whole: title memory's older words went over the shaders'
++/// newer ones beside what the title wrote (`VICTORY_UPCOPY_CHECK=1`: "put an
++/// older value over N words the card had written ... no shader was declared
++/// to write the buffer"). The vehicles' material records are such words: a
++/// zero sent over a colour index the card had written, and the paint read
++/// palette row 0, pure green.
++///
++/// With the switch such a copy sends up only the dwords title memory holds
++/// another value of than the copy's CPU side ([`Shadow::keep_stores`], as
++/// [`send_changed`] does for every copy): a dword the title did not change
++/// keeps what the card holds, which is what the console's one memory holds
++/// there. Only the view heap's unordered views are taken (where a picked
++/// view comes from), and only copies in the card's memory (for those in the
++/// PC's, what shaders write is written in the copy the CPU sends from).
++///
++/// What it cannot tell, as [`send_changed`]: the title writing over such a
++/// dword the very value the CPU side holds. The card's value then stays.
++pub(crate) fn card_writes_kept() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_WRITES_KEPT").is_none_or(|v| v != "0"))
++}
++
++/// Copies [`card_writes_kept`] took since the start.
++static KEPT: AtomicU64 = AtomicU64::new(0);
++
+ /// Since the last frame-rate line, of pages taken into copies in the
+ /// card's memory ([`send_changed`]): bytes compared, those of pages that
+ /// held the same, bytes to go up, and the runs they are.
+@@ -4492,8 +4526,11 @@ impl Shadow {
+                     held[r..r + m].copy_from_slice(&title[r..r + m]);
+                     bytes += m as u64;
+                 }
++                // (What goes up is the runs: the check looks at those.)
+                 if let Some(was) = was {
+-                    crate::host::upcheck::note(self.id, at, &was, held);
++                    for &(r, m) in &runs {
++                        crate::host::upcheck::note(self.id, at + r, &was[r..r + m], &held[r..r + m]);
++                    }
+                 }
+                 return Ok(Some((runs, bytes)));
+             }
+@@ -4693,7 +4730,14 @@ impl Shadow {
+         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
+         #[cfg(feature = "diagnostics")]
+         let started = std::time::Instant::now();
+-        self.copy(from, to);
++        // Memory not write-watched is taken whole at every refresh; what goes
++        // up of it is still only what the title changed where shaders may
++        // store unseen ([`card_writes_kept`]).
++        if card_writes_kept() && self.changes_only.load(Ordering::Relaxed) && self.card.is_some() {
++            self.take(from, to, true);
++        } else {
++            self.copy(from, to);
++        }
+         #[cfg(feature = "diagnostics")]
+         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
+         to - from
+@@ -4979,8 +5023,12 @@ impl Shadow {
+                     self.changed(at - start + a, at - start + a + len);
+                 }
+                 self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
++                // What goes up is the runs: the check looks at those (a word
++                // between them stays as the card has it).
+                 if let Some(was) = was {
+-                    crate::host::upcheck::note(self.id, at - start, &was, held);
++                    for &(a, len) in &runs {
++                        crate::host::upcheck::note(self.id, at - start + a, &was[a..a + len], &held[a..a + len]);
++                    }
+                 }
+                 SEND[0].fetch_add(n as u64, Ordering::Relaxed);
+                 if runs.is_empty() {
+@@ -5028,6 +5076,36 @@ impl Shadow {
+         self.changes_only.store(true, Ordering::Relaxed);
+     }
+ 
++    /// Whether this copy is in the card's memory and only the dwords the
++    /// title changes go up to it ([`Shadow::keep_stores`], [`send_changed`]):
++    /// what shaders stored there unseen stays.
++    pub(crate) fn keeps_stores(&self) -> bool {
++        self.card.is_some() && (self.changes_only.load(Ordering::Relaxed) || send_changed())
++    }
++
++    /// The view heap shows an unordered view of it: shaders may store in it
++    /// through a view they pick, which nothing declares. With
++    /// [`card_writes_kept`] a copy in the card's memory keeps what they
++    /// store from here on ([`Shadow::keep_stores`]).
++    pub(crate) fn may_store_unseen(&self) {
++        if self.card.is_none() || self.changes_only.load(Ordering::Relaxed) || !card_writes_kept() {
++            return;
++        }
++        if !self.changes_only.swap(true, Ordering::Relaxed) {
++            let n = KEPT.fetch_add(1, Ordering::Relaxed) + 1;
++            if n <= 32 || n.is_power_of_two() {
++                tracing::info!(
++                    start = format_args!("{:#x}", self.start),
++                    len = self.len,
++                    copies = n,
++                    "the heap shows an unordered view of a copy in the card's memory: only the dwords the title changes go up \
++                     to it from here on, what shaders stored there unseen stays (VICTORY_CARD_WRITES_KEPT)"
++                );
++            }
++        }
++    }
++
++
+     /// Offsets `[from, to)` go up again whole, as the CPU's side has them.
+     pub(crate) fn resend(&self, from: usize, to: usize) {
+         self.card_changed(from, to);

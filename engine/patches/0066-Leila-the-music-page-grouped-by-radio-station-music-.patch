@@ -1,0 +1,1359 @@
+From aca9609b29fbcb696fe57c4e140663f1f712d87e Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 22:20:26 +0000
+Subject: [PATCH 066/156] Leila: the music page grouped by radio station, music
+ and sounds, with the game's own song titles
+
+The Music page now opens on groups: each inner archive of audio.rpf with numbered radio songs is a radio station (46), one with other streamed music is "Music, not sorted" (36), and the long sounds of the sound banks are "Sounds, not sorted" (6). What a piece of music or a sound is for (a mission, a cutscene, a menu) is written nowhere the player can read, so it is not guessed. Enter opens a group; its songs play, stop and are named as before.
+
+Inner archives are found as the songs are: their headers (RPF9) are plain and at 2 KB boundaries, so a container belongs to the last one read. The paged containers of the sound banks (flags 0xFF21: per stream a format chunk 0x76 and a data chunk 0x55 of 2 KB pages one after the other) are read too, their sounds of 10 s or more listed and played. The kept list's layout changed (songs.txt starts with v2), so it is made again once.
+
+A radio song is called by the game's own title and artist: the text labels <number>S and <number>A (the title's %dS and %dA), looked for in the title's memory once its text is loaded (a list of label hash, zero, address of a string object whose class table is at image+0x6501A20 in v1.0.2.1), kept in titles.txt so the search runs only while titles are missing. In a run of the game 846 of 865 numbers had a title. Accents are taken off for the panel's font. Without a title a song is "Track <number>", a part of a mix "Part <n>", a sound "Sound <n>". Station names are not in the text loaded then, so stations are numbered.
+
+The owner's names are kept a file a group (names\radio-01.txt, music-01.txt, sounds-01.txt...); names.txt of the first version is still read. set_leila_music_dir takes the image's base too.
+
+Tests: headers of both kinds, the game's hashes, a sound's format, groups by archive and kind with their titles and files, text made plain, the menu's groups opened and a song named. Ignored, with VICTORY_MUSIC_RPF: the whole archive (10637 songs and sounds in 88 groups in 6 s), and a long sound of a bank decoded.
+---
+ apps/victory/src/run.rs              |   2 +-
+ crates/victory-gpu/src/host/leila.rs | 160 ++++--
+ crates/victory-gpu/src/host/music.rs | 728 +++++++++++++++++++++------
+ 3 files changed, 687 insertions(+), 203 deletions(-)
+
+diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
+index 04fbf800..dee1918f 100644
+--- a/apps/victory/src/run.rs
++++ b/apps/victory/src/run.rs
+@@ -365,7 +365,7 @@ pub fn run(
+                 victory_hle::provide_leila_actions(victory_hle::LeilaActions { ask: leila_ask, last: victory_loader::leila_actions::last, status: leila_status });
+                 // The menu is written in the title's own font, found in its image.
+                 victory_hle::install_leila_font(image.base());
+-                victory_hle::set_leila_music_dir(title_dir);
++                victory_hle::set_leila_music_dir(title_dir, image.base());
+             }
+             Err(why) => println!("leila menu: off: {why}"),
+         }
+diff --git a/crates/victory-gpu/src/host/leila.rs b/crates/victory-gpu/src/host/leila.rs
+index 5b88ed71..65f131af 100644
+--- a/crates/victory-gpu/src/host/leila.rs
++++ b/crates/victory-gpu/src/host/leila.rs
+@@ -266,9 +266,13 @@ pub(super) struct Leila {
+     weather: usize,
+     /// The last action's words and when they changed: shown for a few seconds.
+     said: (String, Option<Instant>),
+-    /// The song picked on the music page, and the name being typed for it.
++    /// The music page: the group picked, the group open (its songs shown), the song picked in it,
++    /// the name being typed for it, and whether the game's titles were asked for since it opened.
++    group: usize,
++    open_group: Option<usize>,
+     song: usize,
+     naming: Option<String>,
++    titles_asked: bool,
+     painter: Painter,
+ }
+ 
+@@ -301,8 +305,11 @@ impl Leila {
+             hour: 12,
+             weather: 0,
+             said: (String::new(), None),
++            group: 0,
++            open_group: None,
+             song: 0,
+             naming: None,
++            titles_asked: false,
+             painter: Painter::new(),
+         }
+     }
+@@ -445,6 +452,7 @@ impl Leila {
+         match page {
+             PLAYER => self.wanted = status.wanted.unwrap_or(self.wanted).clamp(0, 5),
+             WORLD => self.hour = status.clock.map_or(self.hour, |(h, _)| h),
++            MUSIC => self.titles_asked = false,
+             _ => {}
+         }
+         self.back.push((self.page, self.at));
+@@ -491,31 +499,58 @@ impl Leila {
+         Shown::Same
+     }
+ 
+-    /// The music page: the songs (a window of them round the one picked), the one playing with
+-    /// how far it is, the name being typed on the picked line.
++    /// The music page: its groups (radio stations, music, sounds), or the songs of the group open (a
++    /// window of them round the one picked), the one playing with how far it is, the name being
++    /// typed on the picked line.
+     fn music_view(&mut self) -> View {
+         let now = music::now();
+         let item = |text: String, detail: String, picked: bool| aurora::Line::Item { text, detail, state: None, picked };
++        let window = |at: usize, len: usize| {
++            let top = at.saturating_sub(ROWS / 2).min(len.saturating_sub(ROWS));
++            top..(top + ROWS).min(len)
++        };
+         let (lines, subtitle) = match music::catalog() {
+-            Catalog::Ready(songs) if !songs.is_empty() => {
+-                self.song = self.song.min(songs.len() - 1);
+-                let top = self.song.saturating_sub(ROWS / 2).min(songs.len().saturating_sub(ROWS));
+-                let lines = (top..(top + ROWS).min(songs.len()))
+-                    .map(|i| {
+-                        let s = &songs[i];
+-                        let picked = i == self.song;
+-                        let text = match &self.naming {
+-                            Some(typed) if picked => format!("{typed}_"),
+-                            _ => plain(&music::name(s, i)),
+-                        };
+-                        let detail = match &now {
+-                            Some((p, at)) if p == s => format!("\u{4} {} / {}", clock(*at), clock(s.seconds())),
+-                            _ => clock(s.seconds()),
+-                        };
+-                        item(text, detail, picked)
+-                    })
+-                    .collect();
+-                (lines, format!("Leila / Music  {} of {}", self.song + 1, songs.len()))
++            Catalog::Ready(groups) if !groups.is_empty() => {
++                if !self.titles_asked {
++                    self.titles_asked = true;
++                    music::want_titles(&groups);
++                }
++                match self.open_group.and_then(|g| groups.get(g)) {
++                    Some(group) => {
++                        let songs = &group.songs;
++                        self.song = self.song.min(songs.len().saturating_sub(1));
++                        let lines = window(self.song, songs.len())
++                            .map(|i| {
++                                let s = &songs[i];
++                                let picked = i == self.song;
++                                let text = match &self.naming {
++                                    Some(typed) if picked => format!("{typed}_"),
++                                    _ => plain(&music::name(group, s, i)),
++                                };
++                                let detail = match &now {
++                                    Some((p, at)) if p == s => format!("\u{4} {} / {}", clock(*at), clock(s.seconds())),
++                                    _ => clock(s.seconds()),
++                                };
++                                item(text, detail, picked)
++                            })
++                            .collect();
++                        (lines, format!("Music / {}  {} of {}", group.title(), self.song + 1, songs.len()))
++                    }
++                    None => {
++                        self.open_group = None;
++                        self.group = self.group.min(groups.len() - 1);
++                        let lines = window(self.group, groups.len())
++                            .map(|i| {
++                                let g = &groups[i];
++                                let playing = now.as_ref().is_some_and(|(p, _)| g.songs.contains(p));
++                                let what = if g.kind == music::GroupKind::Sounds { "sounds" } else { "songs" };
++                                let detail = format!("{}{} {what} \u{4}", if playing { "\u{4} " } else { "" }, g.songs.len());
++                                item(g.title(), detail, i == self.group)
++                            })
++                            .collect();
++                        (lines, format!("Leila / Music  {} groups", groups.len()))
++                    }
++                }
+             }
+             Catalog::Ready(_) => (vec![item("No songs found in audio.rpf".into(), String::new(), true)], "Leila / Music".into()),
+             Catalog::Failed(why) => (vec![item(plain(&why), String::new(), true)], "Leila / Music".into()),
+@@ -530,19 +565,21 @@ impl Leila {
+         let note = if self.naming.is_some() {
+             "Type its name: Enter keeps it, Esc does not".to_owned()
+         } else if let Some((s, at)) = &now {
+-            let songs = match music::catalog() {
+-                Catalog::Ready(songs) => songs,
++            let groups = match music::catalog() {
++                Catalog::Ready(groups) => groups,
+                 _ => Default::default(),
+             };
+-            let index = songs.iter().position(|x| x == s).unwrap_or(0);
+-            plain(&format!("Playing {} ({})", music::name(s, index), clock(*at)))
++            let named = groups.iter().find_map(|g| g.songs.iter().position(|x| x == s).map(|i| music::name(g, s, i)));
++            plain(&format!("Playing {} ({})", named.unwrap_or_default(), clock(*at)))
+         } else {
+             String::new()
+         };
+         let keys: &[(&str, &str)] = if self.naming.is_some() {
+             &[("Enter", "Keep"), ("Esc", "Cancel"), ("Bksp", "Erase")]
+-        } else {
++        } else if self.open_group.is_some() {
+             &[("\u{1}\u{2}", "Pick"), ("Enter", "Play / stop"), ("\u{4}", "Name"), ("\u{3}", "Stop"), ("Esc", "Back")]
++        } else {
++            &[("\u{1}\u{2}", "Pick"), ("Enter", "Open"), ("\u{3}", "Stop"), ("Esc", "Back")]
+         };
+         View {
+             name: "Leila".to_owned(),
+@@ -555,22 +592,24 @@ impl Leila {
+         }
+     }
+ 
+-    /// A key on the music page. Up and Down pick a song (Page Up and Down by a window), Enter plays
+-    /// it or stops it, Left stops, Right starts naming it; while naming, letters, digits, space and
+-    /// dash are typed, Backspace erases, Enter keeps the name (an empty one gives back its own) and
+-    /// Esc leaves it as it was.
++    /// A key on the music page. Up and Down pick (Page Up and Down by a window); on the groups,
++    /// Enter or Right opens one; in a group, Enter plays the song or stops it, Right starts naming it,
++    /// and Esc goes back to the groups. Left stops. While naming, letters, digits, space and dash are
++    /// typed, Backspace erases, Enter keeps the name (an empty one gives back its own) and Esc leaves
++    /// it as it was.
+     fn music_press(&mut self, vk: u16) -> Shown {
+-        let songs = match music::catalog() {
+-            Catalog::Ready(songs) => songs,
++        let groups = match music::catalog() {
++            Catalog::Ready(groups) => groups,
+             _ => Default::default(),
+         };
+-        let picked = songs.get(self.song);
++        let group = self.open_group.and_then(|g| groups.get(g));
++        let picked = group.and_then(|g| g.songs.get(self.song));
+         if let Some(typed) = &mut self.naming {
+             let key = vk & !SHIFTED;
+             match key {
+                 VK_RETURN => {
+-                    if let Some(s) = picked {
+-                        music::set_name(s, typed);
++                    if let (Some(g), Some(s)) = (group, picked) {
++                        music::set_name(g, s, typed);
+                     }
+                     self.naming = None;
+                 }
+@@ -587,12 +626,22 @@ impl Leila {
+             }
+             return Shown::Same;
+         }
+-        let len = songs.len().max(1);
++        let (at, len) = match group {
++            Some(g) => (&mut self.song, g.songs.len().max(1)),
++            None => (&mut self.group, groups.len().max(1)),
++        };
+         match vk {
+-            VK_UP => self.song = (self.song + len - 1) % len,
+-            VK_DOWN => self.song = (self.song + 1) % len,
+-            VK_PRIOR => self.song = self.song.saturating_sub(ROWS),
+-            VK_NEXT => self.song = (self.song + ROWS).min(len - 1),
++            VK_UP => *at = (*at + len - 1) % len,
++            VK_DOWN => *at = (*at + 1) % len,
++            VK_PRIOR => *at = at.saturating_sub(ROWS),
++            VK_NEXT => *at = (*at + ROWS).min(len - 1),
++            VK_LEFT => music::stop(),
++            VK_RETURN | VK_RIGHT if group.is_none() => {
++                if self.group < groups.len() {
++                    self.open_group = Some(self.group);
++                    self.song = 0;
++                }
++            }
+             VK_RETURN => {
+                 if let Some(s) = picked {
+                     if music::now().is_some_and(|(p, _)| &p == s) {
+@@ -602,12 +651,12 @@ impl Leila {
+                     }
+                 }
+             }
+-            VK_LEFT => music::stop(),
+             VK_RIGHT => {
+-                if let Some(s) = picked {
+-                    self.naming = Some(music::name(s, self.song));
++                if let (Some(g), Some(s)) = (group, picked) {
++                    self.naming = Some(music::name(g, s, self.song));
+                 }
+             }
++            VK_ESCAPE | VK_BACK if group.is_some() => self.open_group = None,
+             VK_ESCAPE | VK_BACK => match self.back.pop() {
+                 Some((page, at)) => (self.page, self.at) = (page, at),
+                 None => return Shown::Closed,
+@@ -768,17 +817,24 @@ mod tests {
+         assert_eq!(leila.press(VK_BACK, true), Shown::Closed);
+     }
+ 
+-    /// The music page lists the songs found, by number until named; Right names the one picked
+-    /// (letters typed, Shift for a capital, Backspace erases), Enter keeps the name, Esc goes back.
++    /// The music page lists the groups found; Enter opens one, whose songs are called by number
++    /// until named; Right names the one picked (letters typed, Shift for a capital, Backspace erases),
++    /// Enter keeps the name, Esc goes back to the groups and then to the main page.
+     #[test]
+-    fn songs_are_listed_and_named() {
+-        let song = |track, start| music::Song { awc: 0x800, data: 0x1000, data_len: 0x80000, block: 0x80000, blocks: 1, channels: 1, channel: 0, opus: 2, start, end: start + 48_000 * 200, track };
+-        music::set_songs_for_test(vec![song(Some(1838), 0), song(None, 48_000 * 200)]);
++    fn songs_are_grouped_and_named() {
++        let mut second = music::tests::song(4, None, false);
++        second.start = 48_000 * 200;
++        second.end = 48_000 * 400;
++        music::set_songs_for_test(vec![music::tests::song(4, Some(1838), false), second, music::tests::song(6, None, true)]);
+         let mut leila = menu();
+         leila.enter(MUSIC);
+         let shown = items(&leila.view());
++        assert_eq!(shown[0], ("Radio station 1".to_owned(), "2 songs \u{4}".to_owned(), None, true));
++        assert_eq!(shown[1].0, "Sounds, not sorted 1");
++        leila.press(VK_RETURN, true);
++        let shown = items(&leila.view());
+         assert_eq!(shown[0], ("Track 1838".to_owned(), "3:20".to_owned(), None, true));
+-        assert_eq!(shown[1].0, "Song 2");
++        assert_eq!(shown[1].0, "Part 2");
+         leila.press(VK_DOWN, true);
+         leila.press(VK_RIGHT, true);
+         for _ in 0..6 {
+@@ -791,12 +847,14 @@ mod tests {
+         assert_eq!(items(&leila.view())[1].0, "Hi 2_");
+         leila.press(VK_RETURN, true);
+         assert_eq!(items(&leila.view())[1].0, "Hi 2");
+-        // Esc while naming leaves the name; then Esc goes back to the main page.
++        // Esc while naming leaves the name; then Esc goes back to the groups, then to the main page.
+         leila.press(VK_RIGHT, true);
+         leila.press(u16::from(b'Z'), true);
+         leila.press(VK_ESCAPE, true);
+         assert_eq!(items(&leila.view())[1].0, "Hi 2");
+         assert_eq!(leila.press(VK_ESCAPE, true), Shown::Same);
++        assert_eq!(items(&leila.view())[0].0, "Radio station 1");
++        assert_eq!(leila.press(VK_ESCAPE, true), Shown::Same);
+         assert_eq!(leila.page, 0);
+     }
+ 
+diff --git a/crates/victory-gpu/src/host/music.rs b/crates/victory-gpu/src/host/music.rs
+index e3ea1916..80e575c7 100644
+--- a/crates/victory-gpu/src/host/music.rs
++++ b/crates/victory-gpu/src/host/music.rs
+@@ -1,46 +1,78 @@
+-//! Leila's music player: the songs in the title's own `audio.rpf`, played on the PC.
++//! Leila's music player: the songs and sounds in the title's own `audio.rpf`, played on the PC,
++//! grouped by where they are kept, with the titles the game itself shows.
+ //!
+ //! The archive's tables are encrypted (by the title's own cipher, a 128-bit block cipher in CBC
+ //! mode with one key for every archive), but what they hold is not: the sound files inside it are
+-//! plain AWC containers (`ADAT`), each at a 2 KB boundary of the archive. So the songs are found by
+-//! reading the archive once from end to end, without its tables, and the list is kept in a file
+-//! (`%LOCALAPPDATA%\victory\leila-music\songs.txt`) until the archive changes.
++//! plain AWC containers (`ADAT`), each at a 2 KB boundary of the archive, and so are the headers of
++//! its inner archives (`RPF9`). So the sounds are found by reading the archive once from end to end,
++//! without its tables, and the list is kept in a file (`%LOCALAPPDATA%\victory\leila-music\songs.txt`)
++//! until the archive changes.
+ //!
+-//! Music and radio are the *streamed* containers (flags `0xFF25`, with a stream-format chunk `0x48`):
+-//! blocks of 512 KB, each a header (per channel: its page count and samples, then its seek table)
+-//! and 2 KB pages per channel, each page Opus packets of 20 ms at 48 kHz, every one after its length
+-//! as a 16-bit number. A station's mix is cut into songs at its `trackid` markers (chunk `0xBD`:
+-//! the hash of `trackid`, the song's number as a float, the frame it starts at).
++//! Two kinds of container are read:
++//! - *streamed* (flags `0xFF25`, a stream-format chunk `0x48`): blocks of 512 KB, each a header (per
++//!   channel: its page count and samples, then its seek table) and 2 KB pages per channel. Music and
++//!   radio. A station's mix is cut into songs at its `trackid` markers (chunk `0xBD`: the hash of
++//!   `trackid`, the song's number as a float, the frame it starts at).
++//! - *paged* (flags `0xFF21`): per stream a format chunk `0x76` (samples, rate, codec) and a data
++//!   chunk `0x55` of 2 KB pages one after the other. Sound banks; only sounds of 10 s or more are
++//!   listed.
+ //!
+-//! The names are the owner's own: a song is called by its number until it is given a name, which
+-//! is kept in `names.txt` beside the list (one `key<TAB>name` a line, so it can be edited by hand).
++//! A page is Opus packets of 20 ms at 48 kHz, each after its length as a 16-bit number; the sample
++//! counts count every Opus channel.
++//!
++//! Groups are the inner archives: one with numbered songs is a radio station, one with other
++//! streamed music is music not sorted further, one with sounds only is sounds not sorted further
++//! (what a sound is for is not written anywhere we can read, so it is not guessed).
++//!
++//! A radio song's title and artist are the game's own text, labels `<number>S` and `<number>A`
++//! (`%dS`, `%dA` in the title's code), found in the title's memory once its text is loaded
++//! ([`find_titles`]) and kept in `titles.txt`. Every name can be changed by the owner; the names are
++//! kept a file a group (`names\<group>.txt`, one `key<TAB>name` a line).
+ 
+ use std::collections::HashMap;
+ use std::fs::File;
+ use std::io::{Read, Seek, SeekFrom};
+ use std::path::{Path, PathBuf};
+-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+ use std::sync::{Arc, Mutex, OnceLock};
+ use std::time::Duration;
+ 
+ /// `joaat("trackid")`: a radio song's start.
+ const TRACKID: u32 = 0xA6D9_3246;
+-/// A page of a streamed container.
++/// A page of a container.
+ const PAGE: u64 = 0x800;
+ /// Songs shorter than this are left out (stingers, jingles).
+ const SHORTEST: u64 = 20 * 48_000;
++/// Sounds of a bank shorter than this are left out.
++const SHORTEST_SOUND: u64 = 10 * 48_000;
++/// The kept list's first word: a list of another layout is read again.
++const LIST: &str = "v2";
++
++/// The game's hash of a name (Jenkins one-at-a-time, of the name in lower case).
++pub(super) fn joaat(s: &str) -> u32 {
++    let mut h: u32 = 0;
++    for c in s.bytes().map(|c| c.to_ascii_lowercase()) {
++        h = h.wrapping_add(u32::from(c));
++        h = h.wrapping_add(h << 10);
++        h ^= h >> 6;
++    }
++    h = h.wrapping_add(h << 3);
++    h ^= h >> 11;
++    h.wrapping_add(h << 15)
++}
+ 
+-/// One song: where its stream is and which part of it.
++/// One song or sound: where its stream is and which part of it.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub(super) struct Song {
+     /// The container's place in the archive.
+     pub awc: u64,
+-    /// Its data chunk, and how long it is.
++    /// Its data, and how long it is.
+     pub data: u64,
+     pub data_len: u64,
++    /// Streamed: the block size and count; paged: 0 and 0.
+     pub block: u64,
+     pub blocks: u32,
+-    /// Channels of the container (each an Opus stream), and the one this song is.
++    /// Streamed: the container's channels, and the one this song is; paged: 1 and the stream's place.
+     pub channels: u32,
+     pub channel: u32,
+     /// Opus channels of the stream (1 or 2).
+@@ -50,23 +82,31 @@ pub(super) struct Song {
+     pub end: u64,
+     /// Its number in the title's radio (its `trackid`).
+     pub track: Option<u32>,
++    /// The inner archive it is in (0 for the first).
++    pub group: u32,
+ }
+ 
+ impl Song {
+-    /// What the song is known by in the names file.
++    /// What the song is known by in the names files.
+     pub fn key(&self) -> String {
+         format!("{:x}.{}.{}", self.awc, self.channel, self.start)
+     }
+     pub fn seconds(&self) -> u64 {
+         (self.end - self.start) / 48_000
+     }
++    pub fn paged(&self) -> bool {
++        self.block == 0
++    }
+     fn line(&self) -> String {
+         let t = self.track.map_or("-".to_owned(), |t| t.to_string());
+-        format!("{} {} {} {} {} {} {} {} {} {} {}", self.awc, self.data, self.data_len, self.block, self.blocks, self.channels, self.channel, self.opus, self.start, self.end, t)
++        format!(
++            "{} {} {} {} {} {} {} {} {} {} {} {}",
++            self.awc, self.data, self.data_len, self.block, self.blocks, self.channels, self.channel, self.opus, self.start, self.end, t, self.group
++        )
+     }
+     fn from_line(line: &str) -> Option<Song> {
+         let v: Vec<&str> = line.split(' ').collect();
+-        if v.len() != 11 {
++        if v.len() != 12 {
+             return None;
+         }
+         let n = |i: usize| v[i].parse::<u64>().ok();
+@@ -82,6 +122,7 @@ impl Song {
+             start: n(8)?,
+             end: n(9)?,
+             track: v[10].parse().ok(),
++            group: n(11)? as u32,
+         })
+     }
+ }
+@@ -96,38 +137,45 @@ fn u64_at(b: &[u8], o: usize) -> Option<u64> {
+     Some(u64::from_le_bytes(b.get(o..o + 8)?.try_into().ok()?))
+ }
+ 
+-/// A streamed container's header, as far as the player needs it.
+-#[derive(Clone, Debug, PartialEq, Eq)]
+-pub(super) struct Streamed {
+-    /// Chunks by type: (size, offset from the container's start).
+-    pub format: (u32, u32),
+-    pub data: (u32, u32),
+-    pub markers: Vec<(u32, u32)>,
++/// A container's chunk: its type, size and offset from the container's start.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) struct Chunk {
++    pub kind: u8,
++    pub size: u32,
++    pub at: u32,
++}
++
++/// A container's kind.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) enum Kind {
++    Streamed,
++    Paged,
+ }
+ 
+-/// How long the header (up to the first chunk) is, from its first 16 bytes; `None` if it is not a
+-/// streamed container.
+-pub(super) fn header_len(first: &[u8]) -> Option<usize> {
++/// The container's kind and header length, from its first 16 bytes; `None` if it is not one the
++/// player reads.
++pub(super) fn header_len(first: &[u8]) -> Option<(Kind, usize)> {
+     if first.get(..4)? != b"ADAT" || u16_at(first, 4)? != 1 {
+         return None;
+     }
+     let flags = u16_at(first, 6)?;
+-    // Chunk indices (1) and a stream-format chunk (4); the 0x40 layout is not known.
+-    if flags & 0x05 != 0x05 || flags & 0x40 != 0 {
++    // Chunk indices (1) are needed; the 0x40 layout is not known.
++    if flags & 0x01 == 0 || flags & 0x40 != 0 {
+         return None;
+     }
+     let len = u32_at(first, 12)? as usize;
+-    (16..0x10_0000).contains(&len).then_some(len)
++    let kind = if flags & 0x04 != 0 { Kind::Streamed } else { Kind::Paged };
++    (16..0x10_0000).contains(&len).then_some((kind, len))
+ }
+ 
+-/// Reads a streamed container's header (its first [`header_len`] bytes): per stream a chunk
+-/// index (16 bits) and an id (32 bits), then (flag `0x20`) one more 32-bit word a stream and one,
+-/// then the chunks, 64 bits each: offset (28 bits), size (28) and type (8).
+-pub(super) fn parse_header(h: &[u8]) -> Option<Streamed> {
++/// Reads a container's header (its first [`header_len`] bytes): per stream a chunk index (16
++/// bits) and an id (32 bits), then (flag `0x20`) one more 32-bit word a stream and one, then the
++/// chunks, 64 bits each: offset (28 bits), size (28) and type (8). The chunks of each stream.
++pub(super) fn parse_header(h: &[u8]) -> Option<Vec<Vec<Chunk>>> {
+     let flags = u16_at(h, 6)?;
+     let n = u32_at(h, 8)? as usize;
+     let end = u32_at(h, 12)? as usize;
+-    if n == 0 || n > 8192 || h.len() < end {
++    if n == 0 || n > 0x4000 || h.len() < end {
+         return None;
+     }
+     let mut p = 16 + 2 * n + 4 * n;
+@@ -137,18 +185,27 @@ pub(super) fn parse_header(h: &[u8]) -> Option<Streamed> {
+     if p > end || !(end - p).is_multiple_of(8) {
+         return None;
+     }
+-    let (mut format, mut data, mut markers) = (None, None, Vec::new());
+-    for i in 0..(end - p) / 8 {
+-        let v = u64_at(h, p + 8 * i)?;
+-        let (kind, size, at) = ((v >> 56) as u8, ((v >> 28) & 0x0FFF_FFFF) as u32, (v & 0x0FFF_FFFF) as u32);
+-        match kind {
+-            0x48 if format.is_none() => format = Some((size, at)),
+-            0x55 if data.is_none() => data = Some((size, at)),
+-            0xBD => markers.push((size, at)),
+-            _ => {}
++    let count = (end - p) / 8;
++    let chunks: Vec<Chunk> = (0..count)
++        .map(|i| {
++            let v = u64_at(h, p + 8 * i).unwrap_or(0);
++            Chunk { kind: (v >> 56) as u8, size: ((v >> 28) & 0x0FFF_FFFF) as u32, at: (v & 0x0FFF_FFFF) as u32 }
++        })
++        .collect();
++    let first: Vec<usize> = (0..n).map(|k| usize::from(u16_at(h, 16 + 2 * k).unwrap_or(0))).collect();
++    let mut out = Vec::with_capacity(n);
++    for k in 0..n {
++        let (a, b) = (first[k], first.get(k + 1).copied().unwrap_or(count));
++        if a > b || b > count {
++            return None;
+         }
++        out.push(chunks[a..b].to_vec());
+     }
+-    Some(Streamed { format: format?, data: data?, markers })
++    Some(out)
++}
++
++fn chunk(streams: &[Vec<Chunk>], kind: u8) -> Option<Chunk> {
++    streams.iter().flatten().find(|c| c.kind == kind).copied()
+ }
+ 
+ /// The stream-format chunk: blocks, block size, and per channel its samples (counted per Opus
+@@ -162,6 +219,12 @@ pub(super) fn parse_format(c: &[u8]) -> Option<(u32, u64, Vec<(u32, u16)>)> {
+     Some((blocks, u64::from(block), chans))
+ }
+ 
++/// A paged stream's format chunk: its samples (counted per Opus channel), if it is Opus at 48 kHz.
++pub(super) fn parse_sound_format(c: &[u8]) -> Option<u32> {
++    let (samples, rate) = (u32_at(c, 0)?, u16_at(c, 8)?);
++    (rate == 48_000 && c.get(0x1C).is_none_or(|&codec| codec == 0x0B)).then_some(samples)
++}
++
+ /// The `trackid` markers of a markers chunk: (song number, first frame).
+ pub(super) fn parse_markers(c: &[u8]) -> Vec<(u32, u64)> {
+     c.chunks_exact(16)
+@@ -189,8 +252,8 @@ pub(super) fn packets(page: &[u8]) -> impl Iterator<Item = &[u8]> {
+     })
+ }
+ 
+-/// The songs of one container: a song per channel, cut at its `trackid` markers.
+-pub(super) fn songs_of(awc: u64, s: &Streamed, format: (u32, u64, Vec<(u32, u16)>), opus: &[u32], marks: &[(u32, u64)]) -> Vec<Song> {
++/// The songs of one streamed container: a song per channel, cut at its `trackid` markers.
++pub(super) fn songs_of(awc: u64, data: Chunk, format: (u32, u64, Vec<(u32, u16)>), opus: &[u32], marks: &[(u32, u64)], group: u32) -> Vec<Song> {
+     let (blocks, block, chans) = format;
+     let mut marks = marks.to_vec();
+     marks.sort_by_key(|m| m.1);
+@@ -211,8 +274,8 @@ pub(super) fn songs_of(awc: u64, s: &Streamed, format: (u32, u64, Vec<(u32, u16)
+             if end - start >= SHORTEST {
+                 out.push(Song {
+                     awc,
+-                    data: awc + u64::from(s.data.1),
+-                    data_len: u64::from(s.data.0),
++                    data: awc + u64::from(data.at),
++                    data_len: u64::from(data.size),
+                     block,
+                     blocks,
+                     channels: chans.len() as u32,
+@@ -221,6 +284,7 @@ pub(super) fn songs_of(awc: u64, s: &Streamed, format: (u32, u64, Vec<(u32, u16)
+                     start,
+                     end,
+                     track,
++                    group,
+                 });
+             }
+         }
+@@ -236,29 +300,123 @@ fn read_at(f: &mut File, at: u64, len: usize) -> std::io::Result<Vec<u8>> {
+     Ok(b)
+ }
+ 
+-/// One container's songs, read from the archive.
+-fn read_songs(f: &mut File, awc: u64) -> Option<Vec<Song>> {
++/// Opus channels of a stream, from its first packet's first byte.
++fn opus_channels(f: &mut File, page: u64) -> Option<u32> {
++    let toc = read_at(f, page + 2, 1).ok()?[0];
++    Some(if toc & 0x04 != 0 { 2 } else { 1 })
++}
++
++/// One container's songs or sounds, read from the archive.
++fn read_songs(f: &mut File, awc: u64, group: u32) -> Option<Vec<Song>> {
+     let first = read_at(f, awc, 16).ok()?;
+-    let h = read_at(f, awc, header_len(&first)?).ok()?;
+-    let s = parse_header(&h)?;
+-    let format = parse_format(&read_at(f, awc + u64::from(s.format.1), s.format.0 as usize).ok()?)?;
+-    let mut marks = Vec::new();
+-    for &(size, at) in &s.markers {
+-        marks.extend(parse_markers(&read_at(f, awc + u64::from(at), size as usize).ok()?));
+-    }
+-    // Each channel's first packet says whether it is mono or stereo.
+-    let data = awc + u64::from(s.data.1);
+-    let head = read_at(f, data, PAGE as usize * 2).ok()?;
+-    let (per, pages_at) = parse_block(&head, format.2.len())?;
+-    let mut opus = Vec::new();
+-    let mut page = 0;
+-    for &(pages, _) in &per {
+-        let at = pages_at + page * PAGE;
+-        let toc = read_at(f, data + at + 2, 1).ok()?[0];
+-        opus.push(if toc & 0x04 != 0 { 2 } else { 1 });
+-        page += u64::from(pages);
+-    }
+-    Some(songs_of(awc, &s, format, &opus, &marks))
++    let (kind, len) = header_len(&first)?;
++    let streams = parse_header(&read_at(f, awc, len).ok()?)?;
++    match kind {
++        Kind::Streamed => {
++            let (format, data) = (chunk(&streams, 0x48)?, chunk(&streams, 0x55)?);
++            let format = parse_format(&read_at(f, awc + u64::from(format.at), format.size as usize).ok()?)?;
++            let mut marks = Vec::new();
++            for c in streams.iter().flatten().filter(|c| c.kind == 0xBD) {
++                marks.extend(parse_markers(&read_at(f, awc + u64::from(c.at), c.size as usize).ok()?));
++            }
++            // Each channel's first packet says whether it is mono or stereo.
++            let start = awc + u64::from(data.at);
++            let head = read_at(f, start, 0x18 * format.2.len()).ok()?;
++            let (per, pages_at) = parse_block(&head, format.2.len())?;
++            let mut opus = Vec::new();
++            let mut page = 0;
++            for &(pages, _) in &per {
++                opus.push(opus_channels(f, start + pages_at + page * PAGE)?);
++                page += u64::from(pages);
++            }
++            Some(songs_of(awc, data, format, &opus, &marks, group))
++        }
++        Kind::Paged => {
++            let mut out = Vec::new();
++            for (k, s) in streams.iter().enumerate() {
++                let (Some(format), Some(data)) = (s.iter().find(|c| c.kind == 0x76), s.iter().find(|c| c.kind == 0x55)) else { continue };
++                let Some(samples) = read_at(f, awc + u64::from(format.at), format.size as usize).ok().and_then(|c| parse_sound_format(&c)) else { continue };
++                if u64::from(samples) < SHORTEST_SOUND || data.size < 3 {
++                    continue;
++                }
++                let at = awc + u64::from(data.at);
++                let Some(opus) = opus_channels(f, at) else { continue };
++                let end = u64::from(samples) / u64::from(opus);
++                if end >= SHORTEST_SOUND {
++                    out.push(Song { awc, data: at, data_len: u64::from(data.size), block: 0, blocks: 0, channels: 1, channel: k as u32, opus, start: 0, end, track: None, group });
++                }
++            }
++            Some(out)
++        }
++    }
++}
++
++/// What a group holds.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) enum GroupKind {
++    /// Numbered songs: a radio station.
++    Radio,
++    /// Streamed music without numbers.
++    Music,
++    /// Sounds of the banks.
++    Sounds,
++}
++
++/// A group: an inner archive's songs, or its sounds.
++#[derive(Clone, Debug)]
++pub(super) struct Group {
++    pub kind: GroupKind,
++    /// Its place among the groups of its kind (1 for the first).
++    pub number: usize,
++    pub songs: Vec<Song>,
++}
++
++impl Group {
++    pub fn title(&self) -> String {
++        match self.kind {
++            GroupKind::Radio => format!("Radio station {}", self.number),
++            GroupKind::Music => format!("Music, not sorted {}", self.number),
++            GroupKind::Sounds => format!("Sounds, not sorted {}", self.number),
++        }
++    }
++    /// Its names file.
++    pub fn file(&self) -> String {
++        match self.kind {
++            GroupKind::Radio => format!("radio-{:02}.txt", self.number),
++            GroupKind::Music => format!("music-{:02}.txt", self.number),
++            GroupKind::Sounds => format!("sounds-{:02}.txt", self.number),
++        }
++    }
++}
++
++/// The groups of a list of songs: an inner archive with numbered songs is a radio station (its
++/// sounds, if any, a group of their own), one with other streamed music is music, one with sounds
++/// only sounds. Radio stations first, then music, then sounds, each in the archive's order.
++pub(super) fn groups(songs: &[Song]) -> Vec<Group> {
++    let mut by: std::collections::BTreeMap<(u32, bool), Vec<Song>> = Default::default();
++    for s in songs {
++        by.entry((s.group, s.paged())).or_default().push(s.clone());
++    }
++    let mut out: Vec<Group> = by
++        .into_values()
++        .map(|songs| {
++            let kind = if songs[0].paged() {
++                GroupKind::Sounds
++            } else if songs.iter().any(|s| s.track.is_some()) {
++                GroupKind::Radio
++            } else {
++                GroupKind::Music
++            };
++            Group { kind, number: 0, songs }
++        })
++        .collect();
++    out.sort_by_key(|g| g.kind as u8);
++    let mut counts = [0usize; 3];
++    for g in &mut out {
++        counts[g.kind as usize] += 1;
++        g.number = counts[g.kind as usize];
++    }
++    out
+ }
+ 
+ /// What the catalog is doing.
+@@ -268,29 +426,34 @@ pub(super) enum Catalog {
+     Idle,
+     /// Reading the archive: bytes done of all.
+     Looking(u64, u64),
+-    Ready(Arc<Vec<Song>>),
++    Ready(Arc<Vec<Group>>),
+     Failed(String),
+ }
+ 
+ struct Shared {
+     catalog: Catalog,
+-    names: HashMap<String, String>,
++    /// The owner's names, by group file then key.
++    names: HashMap<String, HashMap<String, String>>,
++    /// The game's titles of radio songs: number to (title, artist).
++    titles: HashMap<u32, (String, String)>,
+ }
+ 
+ fn shared() -> &'static Mutex<Shared> {
+     static S: OnceLock<Mutex<Shared>> = OnceLock::new();
+-    S.get_or_init(|| Mutex::new(Shared { catalog: Catalog::Idle, names: HashMap::new() }))
++    S.get_or_init(|| Mutex::new(Shared { catalog: Catalog::Idle, names: HashMap::new(), titles: HashMap::new() }))
+ }
+ fn lock() -> std::sync::MutexGuard<'static, Shared> {
+     shared().lock().unwrap_or_else(|e| e.into_inner())
+ }
+ 
+ static GAME_DIR: OnceLock<PathBuf> = OnceLock::new();
++static IMAGE: AtomicUsize = AtomicUsize::new(0);
+ static LOOKED: AtomicU64 = AtomicU64::new(0);
+ 
+-/// The game's folder (where `audio.rpf` is); set once at start.
+-pub fn set_game_dir(dir: &Path) {
++/// The game's folder (where `audio.rpf` is) and its image's base (for the titles); set once at start.
++pub fn set_game_dir(dir: &Path, image: usize) {
+     let _ = GAME_DIR.set(dir.to_owned());
++    IMAGE.store(image, Ordering::Relaxed);
+ }
+ 
+ /// Where the list and the names are kept.
+@@ -310,11 +473,12 @@ pub(super) fn catalog() -> Catalog {
+         drop(s);
+         let _ = std::thread::Builder::new().name("leila music catalog".into()).spawn(|| {
+             let result = find_songs();
+-            let names = load_names();
++            let (names, titles) = (load_names(), load_titles());
+             let mut s = lock();
+             s.names = names;
++            s.titles = titles;
+             s.catalog = match result {
+-                Ok(songs) => Catalog::Ready(Arc::new(songs)),
++                Ok(songs) => Catalog::Ready(Arc::new(groups(&songs))),
+                 Err(why) => Catalog::Failed(why),
+             };
+         });
+@@ -329,7 +493,7 @@ pub(super) fn catalog() -> Catalog {
+ /// Tests: the catalog as if these songs were found.
+ #[cfg(test)]
+ pub(super) fn set_songs_for_test(songs: Vec<Song>) {
+-    lock().catalog = Catalog::Ready(Arc::new(songs));
++    lock().catalog = Catalog::Ready(Arc::new(groups(&songs)));
+ }
+ 
+ /// The songs: from the kept list if the archive has not changed, else by reading it all.
+@@ -337,7 +501,7 @@ fn find_songs() -> Result<Vec<Song>, String> {
+     let dir = GAME_DIR.get().ok_or("the game's folder is not known")?;
+     let path = dir.join("audio.rpf");
+     let meta = std::fs::metadata(&path).map_err(|e| format!("audio.rpf: {e}"))?;
+-    let stamp = format!("{} {}", meta.len(), meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs()));
++    let stamp = format!("{LIST} {} {}", meta.len(), meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs()));
+     let kept = store().join("songs.txt");
+     if let Ok(text) = std::fs::read_to_string(&kept) {
+         let mut lines = text.lines();
+@@ -348,10 +512,7 @@ fn find_songs() -> Result<Vec<Song>, String> {
+             }
+         }
+     }
+-    {
+-        let mut s = lock();
+-        s.catalog = Catalog::Looking(0, meta.len());
+-    }
++    lock().catalog = Catalog::Looking(0, meta.len());
+     let songs = scan(&path).map_err(|e| format!("reading audio.rpf: {e}"))?;
+     let _ = std::fs::create_dir_all(store());
+     let mut text = stamp + "\n";
+@@ -363,13 +524,14 @@ fn find_songs() -> Result<Vec<Song>, String> {
+     Ok(songs)
+ }
+ 
+-/// Reads the archive from end to end, a container at a 2 KB boundary.
++/// Reads the archive from end to end, a container or an inner archive's header at a 2 KB boundary.
+ pub(super) fn scan(path: &Path) -> std::io::Result<Vec<Song>> {
+     let mut f = File::open(path)?;
+     let mut headers = File::open(path)?;
+     let mut buf = vec![0u8; 16 << 20];
+     let mut at = 0u64;
+     let mut found = Vec::new();
++    let mut group = 0u32;
+     loop {
+         let mut got = 0;
+         while got < buf.len() {
+@@ -383,8 +545,12 @@ pub(super) fn scan(path: &Path) -> std::io::Result<Vec<Song>> {
+             break;
+         }
+         for o in (0..got.saturating_sub(15)).step_by(PAGE as usize) {
+-            if header_len(&buf[o..o + 16]).is_some() {
+-                found.push(at + o as u64);
++            let w = &buf[o..o + 16];
++            // An inner archive starts (the outer one's own header is at 0).
++            if &w[..4] == b"9FPR" && at + o as u64 > 0 {
++                group += 1;
++            } else if header_len(w).is_some() {
++                found.push((at + o as u64, group));
+             }
+         }
+         at += got as u64;
+@@ -394,50 +560,236 @@ pub(super) fn scan(path: &Path) -> std::io::Result<Vec<Song>> {
+         }
+     }
+     let mut songs = Vec::new();
+-    for awc in found {
+-        songs.extend(read_songs(&mut headers, awc).unwrap_or_default());
++    for (awc, group) in found {
++        songs.extend(read_songs(&mut headers, awc, group).unwrap_or_default());
+     }
+     Ok(songs)
+ }
+ 
+-fn load_names() -> HashMap<String, String> {
+-    std::fs::read_to_string(store().join("names.txt"))
++fn load_names() -> HashMap<String, HashMap<String, String>> {
++    let mut out: HashMap<String, HashMap<String, String>> = HashMap::new();
++    for entry in std::fs::read_dir(store().join("names")).into_iter().flatten().flatten() {
++        let file = entry.file_name().to_string_lossy().into_owned();
++        let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
++        let map = out.entry(file).or_default();
++        for (k, v) in text.lines().filter_map(|l| l.split_once('\t')) {
++            map.insert(k.to_owned(), v.to_owned());
++        }
++    }
++    // The first version kept every name in one file: those names count in every group.
++    if let Ok(text) = std::fs::read_to_string(store().join("names.txt")) {
++        let map = out.entry(String::new()).or_default();
++        for (k, v) in text.lines().filter_map(|l| l.split_once('\t')) {
++            map.insert(k.to_owned(), v.to_owned());
++        }
++    }
++    out
++}
++
++fn load_titles() -> HashMap<u32, (String, String)> {
++    std::fs::read_to_string(store().join("titles.txt"))
+         .unwrap_or_default()
+         .lines()
+-        .filter_map(|l| l.split_once('\t'))
+-        .map(|(k, v)| (k.to_owned(), v.to_owned()))
++        .filter_map(|l| {
++            let mut v = l.split('\t');
++            Some((v.next()?.parse().ok()?, (v.next()?.to_owned(), v.next().unwrap_or_default().to_owned())))
++        })
+         .collect()
+ }
+ 
+-/// A song's name: the owner's, else its number, else where it is.
+-pub(super) fn name(song: &Song, index: usize) -> String {
+-    if let Some(n) = lock().names.get(&song.key()) {
+-        return n.clone();
++/// A song's title as the game shows it, if found: "Title - Artist".
++pub(super) fn title(song: &Song) -> Option<String> {
++    let s = lock();
++    let (t, a) = s.titles.get(&song.track?)?;
++    Some(if a.is_empty() { t.clone() } else { format!("{t} - {a}") })
++}
++
++/// A song's name: the owner's, else the game's title, else its number or place.
++pub(super) fn name(group: &Group, song: &Song, index: usize) -> String {
++    {
++        let s = lock();
++        let key = song.key();
++        if let Some(n) = s.names.get(&group.file()).and_then(|m| m.get(&key)).or_else(|| s.names.get("").and_then(|m| m.get(&key))) {
++            return n.clone();
++        }
+     }
+-    default_name(song, index)
++    title(song).unwrap_or_else(|| default_name(song, index))
+ }
+ 
+ pub(super) fn default_name(song: &Song, index: usize) -> String {
+     match song.track {
+         Some(t) => format!("Track {t}"),
+-        None => format!("Song {}", index + 1),
++        None if song.paged() => format!("Sound {}", index + 1),
++        None => format!("Part {}", index + 1),
+     }
+ }
+ 
+-/// Gives a song a name (an empty one gives it back its own), and keeps the names.
+-pub(super) fn set_name(song: &Song, name: &str) {
++/// Gives a song a name (an empty one gives it back its own), and keeps its group's names.
++pub(super) fn set_name(group: &Group, song: &Song, name: &str) {
+     let mut s = lock();
+     let name = name.trim();
++    let key = song.key();
++    if let Some(old) = s.names.get_mut("") {
++        old.remove(&key);
++    }
++    let map = s.names.entry(group.file()).or_default();
+     if name.is_empty() {
+-        s.names.remove(&song.key());
++        map.remove(&key);
+     } else {
+-        s.names.insert(song.key(), name.replace(['\t', '\n', '\r'], " "));
++        map.insert(key, name.replace(['\t', '\n', '\r'], " "));
+     }
+-    let mut keys: Vec<_> = s.names.iter().collect();
++    let mut keys: Vec<_> = map.iter().collect();
+     keys.sort();
+     let text: String = keys.into_iter().map(|(k, v)| format!("{k}\t{v}\n")).collect();
+-    let _ = std::fs::create_dir_all(store());
+-    let _ = std::fs::write(store().join("names.txt"), text);
++    let dir = store().join("names");
++    let _ = std::fs::create_dir_all(&dir);
++    let _ = std::fs::write(dir.join(group.file()), text);
++}
++
++/// Whether a search for titles is going on or was done (once a run; again only if it found none).
++static TITLES_ASKED: AtomicBool = AtomicBool::new(false);
++
++/// Looks for the radio songs' titles in the game's memory, once, if some are not known yet.
++pub(super) fn want_titles(groups: &[Group]) {
++    let numbers: Vec<u32> = groups.iter().flat_map(|g| g.songs.iter().filter_map(|s| s.track)).collect();
++    {
++        let s = lock();
++        let known = numbers.iter().filter(|n| s.titles.contains_key(n)).count();
++        if numbers.is_empty() || known * 10 >= numbers.len() * 9 {
++            return;
++        }
++    }
++    let image = IMAGE.load(Ordering::Relaxed);
++    if image == 0 || TITLES_ASKED.swap(true, Ordering::Relaxed) {
++        return;
++    }
++    let _ = std::thread::Builder::new().name("leila music titles".into()).spawn(move || {
++        let found = find_titles(image, &numbers);
++        if found.is_empty() {
++            // Not loaded yet: the next time the page opens, look again.
++            TITLES_ASKED.store(false, Ordering::Relaxed);
++            return;
++        }
++        let mut s = lock();
++        s.titles.extend(found);
++        let mut all: Vec<_> = s.titles.iter().collect();
++        all.sort();
++        let text: String = all.into_iter().map(|(n, (t, a))| format!("{n}\t{t}\t{a}\n")).collect();
++        let _ = std::fs::create_dir_all(store());
++        let _ = std::fs::write(store().join("titles.txt"), text);
++    });
++}
++
++/// Where the title's text-string class keeps its table of methods, from the image's start
++/// (v1.0.2.1). A loaded text is a list of (label hash: 32 bits, 32 zero bits, address of a string
++/// object), each string object this table's address and the address of its text.
++const TEXT_STRING: usize = 0x0650_1A20;
++
++/// The game's text for the labels `<n>S` (title) and `<n>A` (artist) of these song numbers,
++/// looked for in the title's memory (its part of the address space, 4 GiB to 1 TiB).
++#[cfg(windows)]
++fn find_titles(image: usize, numbers: &[u32]) -> HashMap<u32, (String, String)> {
++    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery};
++    let mut wanted: HashMap<u32, (u32, bool)> = HashMap::new();
++    for &n in numbers {
++        wanted.insert(joaat(&format!("{n}S")), (n, true));
++        wanted.insert(joaat(&format!("{n}A")), (n, false));
++    }
++    let class = (image + TEXT_STRING) as u64;
++    let mut found: HashMap<u32, (String, String)> = HashMap::new();
++    let mut at: usize = 1 << 32;
++    let mut buf = vec![0u8; 4 << 20];
++    while at < 1 << 40 {
++        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
++        // SAFETY: a plain query of our own address space, into our struct.
++        if unsafe { VirtualQuery(at as *const _, &mut m, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
++            break;
++        }
++        let (base, size) = (m.BaseAddress as usize, m.RegionSize);
++        if m.State == MEM_COMMIT && m.Protect == PAGE_READWRITE && size <= 256 << 20 {
++            let mut o = 0;
++            while o < size {
++                let n = (size - o).min(buf.len());
++                if read_own(base + o, &mut buf[..n]) {
++                    for e in buf[..n].chunks_exact(16) {
++                        if e[4..8] != [0; 4] {
++                            continue;
++                        }
++                        let hash = u32::from_le_bytes(e[0..4].try_into().unwrap());
++                        let Some(&(number, is_title)) = wanted.get(&hash) else { continue };
++                        let mut obj = [0u8; 16];
++                        let object = u64::from_le_bytes(e[8..16].try_into().unwrap()) as usize;
++                        if !read_own(object, &mut obj) || u64::from_le_bytes(obj[0..8].try_into().unwrap()) != class {
++                            continue;
++                        }
++                        let mut text = [0u8; 200];
++                        let at = u64::from_le_bytes(obj[8..16].try_into().unwrap()) as usize;
++                        let got = if read_own(at, &mut text) { 200 } else if read_own(at, &mut text[..48]) { 48 } else { continue };
++                        let len = text[..got].iter().position(|&b| b == 0).unwrap_or(got);
++                        let s = decode_text(&text[..len]);
++                        let slot = found.entry(number).or_default();
++                        if is_title { slot.0 = s } else { slot.1 = s }
++                    }
++                }
++                o += n;
++            }
++        }
++        at = base + size;
++    }
++    found.retain(|_, (t, _)| !t.is_empty());
++    tracing::info!(titles = found.len(), of = numbers.len(), "leila music: radio titles found in the game's text");
++    found
++}
++
++#[cfg(not(windows))]
++fn find_titles(_: usize, _: &[u32]) -> HashMap<u32, (String, String)> {
++    HashMap::new()
++}
++
++/// Copies our own memory at `at`; false if any of it can't be read.
++#[cfg(windows)]
++fn read_own(at: usize, out: &mut [u8]) -> bool {
++    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
++    use windows_sys::Win32::System::Threading::GetCurrentProcess;
++    let mut got = 0;
++    // SAFETY: reads into our buffer; a page that can't be read fails the call instead of faulting.
++    unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, out.as_mut_ptr().cast(), out.len(), &mut got) != 0 && got == out.len() }
++}
++
++/// The game's text: UTF-8, or else one byte a letter (Latin-1), with accents taken off for the
++/// panel's font.
++pub(super) fn decode_text(b: &[u8]) -> String {
++    let s = match std::str::from_utf8(b) {
++        Ok(s) => s.to_owned(),
++        Err(_) => b.iter().map(|&c| char::from(c)).collect(),
++    };
++    s.chars().filter(|&c| c != '\u{FFFD}').map(fold).collect::<String>().trim().to_owned()
++}
++
++/// A letter without its accent (the Latin letters the panel's font lacks).
++fn fold(c: char) -> char {
++    match c {
++        'À'..='Å' => 'A',
++        'à'..='å' => 'a',
++        'Ç' => 'C',
++        'ç' => 'c',
++        'È'..='Ë' => 'E',
++        'è'..='ë' => 'e',
++        'Ì'..='Ï' => 'I',
++        'ì'..='ï' => 'i',
++        'Ñ' => 'N',
++        'ñ' => 'n',
++        'Ò'..='Ö' | 'Ø' => 'O',
++        'ò'..='ö' | 'ø' => 'o',
++        'Ù'..='Ü' => 'U',
++        'ù'..='ü' => 'u',
++        'Ý' => 'Y',
++        'ý' | 'ÿ' => 'y',
++        '\u{2018}' | '\u{2019}' => '\'',
++        '\u{201C}' | '\u{201D}' => '"',
++        '\u{2013}' | '\u{2014}' => '-',
++        c => c,
++    }
+ }
+ 
+ /// What is playing: the song and the frames played of it.
+@@ -490,7 +842,42 @@ pub(super) fn decode(path: &Path, song: &Song, mut sink: impl FnMut(&[i16]) -> b
+     let mut dec = OpusDecoder::new(48_000, 2).map_err(|e| format!("{e:?}"))?;
+     let mut pcm = vec![0f32; 5760 * 2];
+     let mut out = Vec::with_capacity(5760 * 2);
+-    let mut pos = 0u64; // frames of the channel before the block
++    // Frames decoded so far.
++    let mut pos = 0u64;
++    // Decodes a run of pages: false once the song is over or the sink wants no more.
++    let mut pages = |bytes: &[u8], pos: &mut u64| -> Result<bool, String> {
++        for page in bytes.chunks(PAGE as usize) {
++            for packet in packets(page) {
++                let n = dec.decode(packet, 5760, &mut pcm).map_err(|e| format!("{e:?}"))?;
++                let (lo, hi) = (song.start.saturating_sub(*pos).min(n as u64) as usize, song.end.saturating_sub(*pos).min(n as u64) as usize);
++                *pos += n as u64;
++                if lo < hi {
++                    out.clear();
++                    out.extend(pcm[lo * 2..hi * 2].iter().map(|&s| (s.clamp(-1.0, 1.0) * 32767.0) as i16));
++                    if !sink(&out) {
++                        return Ok(false);
++                    }
++                }
++                if *pos >= song.end {
++                    return Ok(false);
++                }
++            }
++        }
++        Ok(true)
++    };
++    if song.paged() {
++        // A sound: its pages one after the other, read 512 KB at a time.
++        let mut at = 0;
++        while at < song.data_len {
++            let n = (song.data_len - at).min(0x8_0000);
++            let bytes = read_at(&mut f, song.data + at, n as usize).map_err(|e| e.to_string())?;
++            if !pages(&bytes, &mut pos)? {
++                return Ok(());
++            }
++            at += n;
++        }
++        return Ok(());
++    }
+     for k in 0..u64::from(song.blocks) {
+         let at = song.data + k * song.block;
+         let len = song.block.min(song.data_len.saturating_sub(k * song.block));
+@@ -499,31 +886,17 @@ pub(super) fn decode(path: &Path, song: &Song, mut sink: impl FnMut(&[i16]) -> b
+         }
+         let head = read_at(&mut f, at, 0x18 * song.channels as usize).map_err(|e| e.to_string())?;
+         let (per, pages_at) = parse_block(&head, song.channels as usize).ok_or("a bad block")?;
+-        let (pages, samples) = per[song.channel as usize];
++        let (count, samples) = per[song.channel as usize];
+         let frames = u64::from(samples) / u64::from(song.opus);
+         if pos + frames <= song.start {
+             pos += frames;
+             continue;
+         }
+         let before: u64 = per[..song.channel as usize].iter().map(|&(p, _)| u64::from(p)).sum();
+-        let bytes = read_at(&mut f, at + pages_at + before * PAGE, (u64::from(pages) * PAGE).min(len - pages_at - before * PAGE) as usize).map_err(|e| e.to_string())?;
+-        for page in bytes.chunks(PAGE as usize) {
+-            for packet in packets(page) {
+-                let n = dec.decode(packet, 5760, &mut pcm).map_err(|e| format!("{e:?}"))?;
+-                // Frames of this packet that are in the song.
+-                let (lo, hi) = (song.start.saturating_sub(pos).min(n as u64) as usize, (song.end.saturating_sub(pos)).min(n as u64) as usize);
+-                pos += n as u64;
+-                if lo < hi {
+-                    out.clear();
+-                    out.extend(pcm[lo * 2..hi * 2].iter().map(|&s| (s.clamp(-1.0, 1.0) * 32767.0) as i16));
+-                    if !sink(&out) {
+-                        return Ok(());
+-                    }
+-                }
+-                if pos >= song.end {
+-                    return Ok(());
+-                }
+-            }
++        let from = pages_at + before * PAGE;
++        let bytes = read_at(&mut f, at + from, (u64::from(count) * PAGE).min(len.saturating_sub(from)) as usize).map_err(|e| e.to_string())?;
++        if !pages(&bytes, &mut pos)? {
++            return Ok(());
+         }
+     }
+     Ok(())
+@@ -630,20 +1003,21 @@ mod out {
+     }
+ }
+ 
++
+ #[cfg(test)]
+-mod tests {
++pub(super) mod tests {
+     use super::*;
+ 
+     fn tag(kind: u8, size: u32, at: u32) -> [u8; 8] {
+         ((u64::from(kind) << 56) | (u64::from(size) << 28) | u64::from(at)).to_le_bytes()
+     }
+ 
+-    /// A container laid out as the title's: two streams, flags 0xFF25.
+-    fn container() -> Vec<u8> {
++    /// A container laid out as the title's: two streams, the first with three chunks.
++    fn container(flags: u16) -> Vec<u8> {
+         let n = 2u32;
+         let mut h = b"ADAT".to_vec();
+         h.extend(1u16.to_le_bytes());
+-        h.extend(0xFF25u16.to_le_bytes());
++        h.extend(flags.to_le_bytes());
+         h.extend(n.to_le_bytes());
+         let start = 16 + 10 * 2 + 4;
+         h.extend(((start + 4 * 8) as u32).to_le_bytes());
+@@ -658,16 +1032,24 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn a_streamed_header_is_read() {
+-        let h = container();
+-        assert_eq!(header_len(&h[..16]), Some(h.len()));
++    fn headers_are_read() {
++        let h = container(0xFF25);
++        assert_eq!(header_len(&h[..16]), Some((Kind::Streamed, h.len())));
+         let s = parse_header(&h).unwrap();
+-        assert_eq!(s.format, (0x1c, 0x400));
+-        assert_eq!(s.data, (0x3000, 0x800));
+-        assert_eq!(s.markers, vec![(0x30, 0x41c)]);
+-        let mut other = h.clone();
+-        other[6] = 0x21;
+-        assert_eq!(header_len(&other[..16]), None, "not streamed");
++        assert_eq!(s.len(), 2);
++        assert_eq!(s[0].iter().map(|c| c.kind).collect::<Vec<_>>(), vec![0x48, 0x55, 0xa3]);
++        assert_eq!(s[1], vec![Chunk { kind: 0xbd, size: 0x30, at: 0x41c }]);
++        assert_eq!(chunk(&s, 0x55), Some(Chunk { kind: 0x55, size: 0x3000, at: 0x800 }));
++        assert_eq!(header_len(&container(0xFF21)[..16]).map(|k| k.0), Some(Kind::Paged));
++        assert_eq!(header_len(&container(0xFF61)[..16]), None, "the 0x40 layout");
++        assert_eq!(header_len(&container(0xFF02)[..16]), None, "no chunk indices");
++    }
++
++    #[test]
++    fn hashes_are_the_games() {
++        assert_eq!(joaat("trackid"), TRACKID);
++        assert_eq!(joaat("TrackId"), TRACKID);
++        assert_eq!(joaat("1838S"), 0x1F82_5218);
+     }
+ 
+     #[test]
+@@ -679,6 +1061,12 @@ mod tests {
+         c.extend([0x88u8, 0xff, 0x80, 0xbb, 0x0b, 0x02, 0xff, 0xff]);
+         assert_eq!(parse_format(&c), Some((2, 0x80000, vec![(9_600_000, 48_000)])));
+ 
++        let sound = hex("a446e4020000000080bb3aff52237201000000000000000051230b4a0b020000");
++        assert_eq!(parse_sound_format(&sound), Some(0x02E4_46A4));
++        let mut other = sound.clone();
++        other[0x1c] = 4;
++        assert_eq!(parse_sound_format(&other), None, "not Opus");
++
+         let mut m = Vec::new();
+         for (h, v, at) in [(TRACKID, 1838.0f32, 624_000u32), (0xE89A_E78C, 4.0, 5), (TRACKID, 1830.0, 9_744_000)] {
+             m.extend(h.to_le_bytes());
+@@ -703,19 +1091,52 @@ mod tests {
+         assert_eq!(packets(&page).collect::<Vec<_>>(), vec![&[0xfc, 1, 2][..], &[0xfc, 3][..]]);
+     }
+ 
++    fn hex(s: &str) -> Vec<u8> {
++        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
++    }
++
+     #[test]
+     fn a_mix_is_cut_at_its_songs() {
+-        let s = parse_header(&container()).unwrap();
+         let minute = 60 * 48_000u64;
+-        let songs = songs_of(0x1000, &s, (2, 0x80000, vec![((10 * minute * 2) as u32, 48_000)]), &[2], &[(1838, minute / 2), (1830, 4 * minute), (6666, 4 * minute + 100)]);
++        let data = Chunk { kind: 0x55, size: 0x3000, at: 0x800 };
++        let songs = songs_of(0x1000, data, (2, 0x80000, vec![((10 * minute * 2) as u32, 48_000)]), &[2], &[(1838, minute / 2), (1830, 4 * minute), (6666, 4 * minute + 100)], 3);
+         let parts: Vec<_> = songs.iter().map(|s| (s.track, s.start, s.end)).collect();
+         // The 30 s before the first song is kept, the song of 100 frames is not.
+         assert_eq!(parts, vec![(None, 0, minute / 2), (Some(1838), minute / 2, 4 * minute), (Some(6666), 4 * minute + 100, 10 * minute)]);
+-        assert_eq!(songs[1].data, 0x1800);
++        assert_eq!((songs[1].data, songs[1].group), (0x1800, 3));
+         let line = songs[1].line();
+         assert_eq!(Song::from_line(&line).as_ref(), Some(&songs[1]));
+         assert_eq!(default_name(&songs[1], 4), "Track 1838");
+-        assert_eq!(default_name(&songs[0], 4), "Song 5");
++        assert_eq!(default_name(&songs[0], 4), "Part 5");
++    }
++
++    pub(crate) fn song(group: u32, track: Option<u32>, paged: bool) -> Song {
++        Song { awc: 0x800, data: 0x1000, data_len: 0x80000, block: if paged { 0 } else { 0x80000 }, blocks: u32::from(!paged), channels: 1, channel: 0, opus: 2, start: 0, end: 48_000 * 200, track, group }
++    }
++
++    #[test]
++    fn groups_by_archive_and_kind() {
++        let songs = [song(5, None, false), song(2, Some(1), false), song(2, None, false), song(2, None, true), song(7, Some(9), false), song(9, None, true)];
++        let g = groups(&songs);
++        let shown: Vec<_> = g.iter().map(|g| (g.title(), g.file(), g.songs.len())).collect();
++        assert_eq!(
++            shown,
++            vec![
++                ("Radio station 1".to_owned(), "radio-01.txt".to_owned(), 2),
++                ("Radio station 2".to_owned(), "radio-02.txt".to_owned(), 1),
++                ("Music, not sorted 1".to_owned(), "music-01.txt".to_owned(), 1),
++                ("Sounds, not sorted 1".to_owned(), "sounds-01.txt".to_owned(), 1),
++                ("Sounds, not sorted 2".to_owned(), "sounds-02.txt".to_owned(), 1),
++            ]
++        );
++        assert_eq!(default_name(&songs[3], 0), "Sound 1");
++    }
++
++    #[test]
++    fn text_is_made_plain() {
++        assert_eq!(decode_text(b"OUMOU SANGAR\xC9"), "OUMOU SANGARE");
++        assert_eq!(decode_text("R\u{d3}IS\u{cd}N MURPHY".as_bytes()), "ROISIN MURPHY");
++        assert_eq!(decode_text("Livin\u{2019} On The Edge ".as_bytes()), "Livin' On The Edge");
+     }
+ 
+     /// `VICTORY_MUSIC_RPF=<audio.rpf> VICTORY_MUSIC_AT=<a container's offset>`: decodes its first
+@@ -726,9 +1147,9 @@ mod tests {
+         let path = PathBuf::from(std::env::var_os("VICTORY_MUSIC_RPF").expect("VICTORY_MUSIC_RPF"));
+         let at: u64 = std::env::var("VICTORY_MUSIC_AT").expect("VICTORY_MUSIC_AT").parse().unwrap();
+         let mut f = File::open(&path).unwrap();
+-        let songs = read_songs(&mut f, at).expect("a streamed container");
++        let songs = read_songs(&mut f, at, 0).expect("a container the player reads");
+         for s in &songs {
+-            println!("{} {:?} {}s opus {}ch", s.key(), s.track, s.seconds(), s.opus);
++            println!("{} {:?} {}s opus {}ch paged {}", s.key(), s.track, s.seconds(), s.opus, s.paged());
+         }
+         let song = songs.iter().find(|s| s.track.is_some()).unwrap_or(&songs[0]);
+         let mut pcm: Vec<i16> = Vec::new();
+@@ -758,16 +1179,21 @@ mod tests {
+         }
+     }
+ 
+-    /// `VICTORY_MUSIC_RPF=<audio.rpf>`: the whole archive read, its songs counted.
++    /// `VICTORY_MUSIC_RPF=<audio.rpf>`: the whole archive read, its groups counted.
+     #[test]
+     #[ignore]
+     fn finds_the_songs() {
+         let path = PathBuf::from(std::env::var_os("VICTORY_MUSIC_RPF").expect("VICTORY_MUSIC_RPF"));
+         let t = std::time::Instant::now();
+         let songs = scan(&path).unwrap();
+-        let named = songs.iter().filter(|s| s.track.is_some()).count();
+-        let hours = songs.iter().map(Song::seconds).sum::<u64>() / 3600;
+-        println!("{} songs ({named} with a number), {hours} h, in {:?}", songs.len(), t.elapsed());
++        let g = groups(&songs);
++        for k in [GroupKind::Radio, GroupKind::Music, GroupKind::Sounds] {
++            let of: Vec<&Group> = g.iter().filter(|g| g.kind == k).collect();
++            let n: usize = of.iter().map(|g| g.songs.len()).sum();
++            let hours = of.iter().flat_map(|g| &g.songs).map(Song::seconds).sum::<u64>() / 3600;
++            println!("{k:?}: {} groups, {n} songs, {hours} h", of.len());
++        }
++        println!("{} in all, in {:?}", songs.len(), t.elapsed());
+         assert!(songs.len() > 100);
+     }
+ }

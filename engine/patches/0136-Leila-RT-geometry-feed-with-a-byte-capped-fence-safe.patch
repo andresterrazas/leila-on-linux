@@ -1,0 +1,1490 @@
+From c772ae80e09e00814b44832e9194a45c78df393f Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 00:27:09 +0000
+Subject: [PATCH 136/156] Leila: RT geometry feed with a byte-capped,
+ fence-safe index cache (VICTORY_RT_LEVEL=1; unset: as before)
+
+rt_index.rs turns the title's build request geometry (16/32-bit and
+meshlet-packed indices, float and packed positions, transform) into D3D12
+triangle geometry in upload buffers kept in an LRU cache of bytes: 256/512/768
+MB by level (rtbudget host ceiling), VICTORY_RT_INDEX_CACHE_MB 32..2048, a
+quarter under host pressure. Only entries no unfinished submission names are
+let go; bytes let go count until the buffer is really freed (host::retire);
+what is decoded at the moment is capped at a quarter of the cap. Decoders
+adapted from VIctory-NVIDIA PR #3706 (hwrt.rs, by dyshay, GPL-3.0-or-later;
+lineage Leslie-d-a, dakisback2, Manley.B), whose cache had no cap. One atomic
+load with the level off; the sweep ticks it, host::read is crate-visible.
+---
+ crates/victory-gpu/src/host.rs     |    4 +-
+ crates/victory-gpu/src/lib.rs      |    2 +
+ crates/victory-gpu/src/rt_index.rs | 1425 ++++++++++++++++++++++++++++
+ 3 files changed, 1430 insertions(+), 1 deletion(-)
+ create mode 100644 crates/victory-gpu/src/rt_index.rs
+
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 08800dc2..d7b7f783 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -458,6 +458,8 @@ fn sweep() {
+     #[cfg(feature = "diagnostics")]
+     crate::book::check();
+     crate::residency::refresh();
++    // (A quarter of the geometry cache's cap under host pressure; one load with ray tracing off.)
++    crate::rt_index::tick();
+     // Free memory under its soft floor: let go ahead of need, not only when
+     // a compile is short of commit.
+     crate::memguard::trim_ahead();
+@@ -10591,7 +10593,7 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
+ 
+ /// Copies `len` bytes from `src` to `dst` unless a source page is not
+ /// readable.
+-fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
++pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+     // Views the runtime keeps in its books alone (`VICTORY_SOFT_VIEWS`) are
+     // read from their pages, and stay as they are: no view of the host's is
+     // made for our reading. What lies between them is read as before.
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index 8ba14930..7347ab98 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -113,6 +113,8 @@ mod memory;
+ mod rtbudget;
+ #[cfg(windows)]
+ pub(crate) mod rt;
++#[cfg(windows)]
++pub(crate) mod rt_index;
+ mod rtlog;
+ #[cfg(windows)]
+ mod pairmiss;
+diff --git a/crates/victory-gpu/src/rt_index.rs b/crates/victory-gpu/src/rt_index.rs
+new file mode 100644
+index 00000000..d502a474
+--- /dev/null
++++ b/crates/victory-gpu/src/rt_index.rs
+@@ -0,0 +1,1425 @@
++//! The geometry feed of hardware ray tracing (`VICTORY_RT_LEVEL` 1 and up):
++//! what the title's structure build requests name in its memory (index
++//! buffers in three formats, vertex positions in three layouts, a transform)
++//! turned into D3D12 triangle geometry whose buffers are ours, and kept for
++//! the next build of the same geometry in a cache that has a size.
++//!
++//! The decoders and the idea of the cache are those of the hardware ray
++//! tracing port (VIctory-NVIDIA PR #3706, `hwrt.rs`: `decode_title_meshlet_ib`,
++//! `decode_title_quant24_vb`, `cached_meshlet_ib`, `sane_triangle`,
++//! `sane_position`, by dyshay, GPL-3.0-or-later; lineage Leslie-d-a,
++//! dakisback2, Manley.B). Ours are the shape: pure decoders on byte slices,
++//! content-keyed entries, and above all the bounds below. Upstream's cache of
++//! decoded index buffers sits in system-memory upload heaps with no cap and
++//! leaves only when the title frees the memory: that is the shape that once
++//! took this PC's memory, so here:
++//!
++//! **Bounds** (every allocation has one):
++//! - the cache: [`cap_now`] bytes of upload buffers, live and let go but not
++//!   yet freed together. Default the host ceiling of the level (`rtbudget`:
++//!   256 MiB at level 1, 512 at 2, 768 at 3, never more than a thirty-second
++//!   of the PC); `VICTORY_RT_INDEX_CACHE_MB` sets it, clamped to 32..=2048; a
++//!   quarter of it while the host is pressured (`residency::pressured`).
++//!   Each entry's width counts in full, 256 bytes at the least.
++//! - one entry: [`MAX_ENTRY`] (32 MiB) and half the cap.
++//! - what is being decoded at the moment (the title's bytes read, the
++//!   decoded bytes, before they are an entry): at most a quarter of the cap
++//!   across all threads ([`Transient`]); a request that would pass it is
++//!   refused (the structure is built later, or masked).
++//! - what is read of the title's memory for one part: the part's own size,
++//!   by the same limits; a meshlet buffer's index tail at most
++//!   [`MESHLET_TAIL`] bytes, its headers [`MESHLET_HEADERS_MAX`].
++//!
++//! **Fence safety.** An entry is stamped with the number of the submission
++//! the list recording it will have at the earliest ([`stamp`]). The least
++//! recently used entry is let go only if every submission up to its stamp
++//! has finished (`host::submissions`), so none a recorded build still reads
++//! is evicted. One the title's freeing of memory forgets while in flight is
++//! dropped from the books only: its upload buffer's last owner hands it to
++//! `host::retire` (the lag of `bury` and all), and the lists that read it
++//! hold it until they reset ([`Hold::keep_in`]). Bytes let go count against
++//! the cap until the buffer is really freed, so the cap holds in reality,
++//! not only in the books (so a miss right after an eviction may be refused
++//! once: the buffer is freed some frames later; the caller masks the
++//! geometry and asks again). Under a cap that went down (host pressure)
++//! in-flight entries stay until idle.
++//!
++//! **Locks.** One mutex, held for map operations only: never over a decode,
++//! a D3D call or `retire`, and with no lock of the texture books
++//! (`PLACED_TEXTURES`, `TEXTURES`) taken or awaited, no per-slot `Made`
++//! lock. With the level off every entry point is one atomic load.
++//!
++//! Not done here (phase 1): vertex formats other than float positions and the
++//! title's packed ones (half and snorm formats), and AABB geometry; they are
++//! refused (`None`).
++
++#![allow(dead_code)]
++
++use std::collections::{BTreeMap, HashMap};
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::{Arc, Mutex, OnceLock};
++
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::Win32::Graphics::Dxgi::Common::*;
++
++use crate::rtbudget::{self, Level};
++
++// ---------------------------------------------------------------------------
++// What the title asks and what it is given
++// ---------------------------------------------------------------------------
++
++/// The triangle geometry of one of the title's build requests, as it names
++/// it (`D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC` of the console's layout;
++/// every address a title address).
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub(crate) struct RtBuildRequest {
++    /// Geometry flags (opaque, no duplicate any-hit), as the title gave them.
++    pub(crate) flags: u32,
++    /// Title address of a 3x4 float transform, or 0.
++    pub(crate) transform3x4: u64,
++    /// The console's index format: 0 none, 39 or 42 32 bits, 57 16 bits, 53
++    /// the title's meshlet-packed buffer.
++    pub(crate) index_format: u32,
++    /// The console's vertex format: 1, 2, 5, 6 four or three floats (the
++    /// first three are used), 15 two floats, 16 the title's 24-24-16 packed
++    /// positions.
++    pub(crate) vertex_format: u32,
++    pub(crate) index_count: u32,
++    pub(crate) vertex_count: u32,
++    pub(crate) index_buffer: u64,
++    pub(crate) vertex_buffer: u64,
++    /// Bytes between vertices (low 15 bits); bit 15 flips the winding of a
++    /// meshlet buffer.
++    pub(crate) vertex_stride: u64,
++}
++
++/// What a geometry's buffers need to stay: the entries it names. While the
++/// build holds it the entries are not let go (their stamp is in the future
++/// of the build's submission), and [`Hold::keep_in`] makes the list hold the
++/// buffers until it resets.
++#[derive(Default)]
++pub(crate) struct Hold {
++    parts: [Option<Arc<Upload>>; 3],
++    /// The submission number the geometry was named under.
++    stamp: u64,
++}
++
++impl Hold {
++    /// The submission number the build is recorded under at the earliest.
++    pub(crate) fn stamp(&self) -> u64 {
++        self.stamp
++    }
++
++    pub(crate) fn resources(&self) -> impl Iterator<Item = &ID3D12Resource> {
++        self.parts.iter().flatten().filter_map(|u| u.res.as_ref())
++    }
++
++    /// The list keeps the buffers until it is reset: the fence-side hold of a
++    /// recorded build.
++    pub(crate) fn keep_in(&self, list: &crate::host::HostList) {
++        for r in self.resources() {
++            list.keep(r);
++        }
++    }
++}
++
++/// A geometry as D3D12 is given it: triangles with the host's addresses
++/// (indices and positions decoded, in range, sane), and what holds them.
++pub(crate) struct GeometryDesc {
++    pub(crate) flags: u32,
++    pub(crate) triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC,
++    pub(crate) hold: Hold,
++}
++
++impl GeometryDesc {
++    /// `D3D12_RAYTRACING_GEOMETRY_DESC` of these triangles.
++    pub(crate) fn as_d3d12(&self) -> D3D12_RAYTRACING_GEOMETRY_DESC {
++        D3D12_RAYTRACING_GEOMETRY_DESC {
++            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
++            Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS((self.flags & 0x3) as i32),
++            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 { Triangles: self.triangles },
++        }
++    }
++}
++
++/// The 5 s log line: bytes held in entries, entries, hits, misses,
++/// evictions; and what is let go but not yet freed, and the cap now.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub(crate) struct Stats {
++    pub(crate) bytes: u64,
++    pub(crate) entries: u64,
++    pub(crate) hits: u64,
++    pub(crate) misses: u64,
++    pub(crate) evictions: u64,
++    pub(crate) pending: u64,
++    pub(crate) cap: u64,
++}
++
++// ---------------------------------------------------------------------------
++// The cap
++// ---------------------------------------------------------------------------
++
++pub(crate) const CAP_MIN_MB: u64 = 32;
++pub(crate) const CAP_MAX_MB: u64 = 2048;
++/// The most one entry holds.
++pub(crate) const MAX_ENTRY: u64 = 32 << 20;
++/// The most of a meshlet buffer's vertex-index tail that is read: a triangle
++/// reaches at most 17 + 7 bits of vertex index.
++pub(crate) const MESHLET_TAIL: usize = (0x1_FFFF + 0x7F + 1) * 2;
++/// A meshlet buffer's headers: at most 17 bits of meshlets, 16 bytes each.
++const MESHLET_HEADERS_MAX: u64 = 0x1_FFFF * 16;
++
++/// Whether anything here runs: one atomic load.
++#[inline]
++fn on() -> bool {
++    rtbudget::level() != Level::Off
++}
++
++/// The cap of the cache at `level` on a PC with `physical` bytes: the level's
++/// host ceiling, or `env_mb` (`VICTORY_RT_INDEX_CACHE_MB`) clamped to 32..=2048
++/// in its place; a quarter of it under host `pressure`; 0 with the level off.
++pub(crate) fn cap_for(level: Level, env_mb: Option<u64>, physical: u64, pressure: bool) -> u64 {
++    if level == Level::Off {
++        return 0;
++    }
++    let base = match env_mb {
++        Some(mb) => mb.clamp(CAP_MIN_MB, CAP_MAX_MB) << 20,
++        None => rtbudget::ram_ceiling_for(level, physical, None),
++    };
++    if pressure { base / 4 } else { base }
++}
++
++fn env_mb() -> Option<u64> {
++    static V: OnceLock<Option<u64>> = OnceLock::new();
++    *V.get_or_init(|| std::env::var("VICTORY_RT_INDEX_CACHE_MB").ok().and_then(|v| v.trim().parse().ok()))
++}
++
++fn physical() -> u64 {
++    static V: OnceLock<u64> = OnceLock::new();
++    *V.get_or_init(|| crate::residency::memory_status().map_or(0, |s| s.ullTotalPhys))
++}
++
++/// The cap now.
++pub(crate) fn cap_now() -> u64 {
++    cap_for(rtbudget::level(), env_mb(), physical(), crate::residency::pressured())
++}
++
++/// The most one entry may hold under `cap`.
++pub(crate) fn entry_max(cap: u64) -> u64 {
++    MAX_ENTRY.min(cap / 2)
++}
++
++// ---------------------------------------------------------------------------
++// The books: an LRU of bytes, fence-safe, with no D3D in it
++// ---------------------------------------------------------------------------
++
++#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
++pub(crate) struct Key {
++    /// 1 meshlet indices, 2 plain indices, 3 positions, 4 transform.
++    kind: u8,
++    /// Bit 0: winding flipped; bit 1: 32-bit indices; bit 2: packed positions.
++    flags: u8,
++    /// The title address the parts were read at (what the freeing of memory
++    /// forgets by).
++    va: u64,
++    count: u32,
++    extra: u32,
++    /// Of the bytes read, for what the title may change in place (0 for the
++    /// meshlet buffers, taken as immutable as upstream does).
++    hash: u64,
++}
++
++struct Slot<P> {
++    p: Arc<P>,
++    bytes: u64,
++    tick: u64,
++    /// The submission number it was last named under.
++    used: u64,
++}
++
++/// The cache without D3D: keyed entries of `bytes` each, least recently used
++/// out, never one still used by a submission not finished.
++pub(crate) struct Core<P> {
++    map: HashMap<Key, Slot<P>>,
++    order: BTreeMap<u64, Key>,
++    tick: u64,
++    /// Bytes of the entries in the map.
++    live: u64,
++    /// Bytes reserved for entries being made.
++    creating: u64,
++    /// Bytes of entries out of the map whose buffers are not yet freed (the
++    /// payload's drop takes them off, `retire`'s lag included).
++    pending: Arc<AtomicU64>,
++    hits: u64,
++    misses: u64,
++    evictions: u64,
++}
++
++impl<P> Core<P> {
++    pub(crate) fn new() -> Self {
++        Core {
++            map: HashMap::new(),
++            order: BTreeMap::new(),
++            tick: 0,
++            live: 0,
++            creating: 0,
++            pending: Arc::new(AtomicU64::new(0)),
++            hits: 0,
++            misses: 0,
++            evictions: 0,
++        }
++    }
++
++    /// What payloads take off when they are really freed.
++    pub(crate) fn pending_counter(&self) -> Arc<AtomicU64> {
++        self.pending.clone()
++    }
++
++    /// Everything the cache accounts for: in the books, being made, let go
++    /// and not yet freed.
++    pub(crate) fn held(&self) -> u64 {
++        self.live + self.creating + self.pending.load(Relaxed)
++    }
++
++    pub(crate) fn live(&self) -> u64 {
++        self.live
++    }
++
++    pub(crate) fn entries(&self) -> usize {
++        self.map.len()
++    }
++
++    /// A hit: the entry, named under submission `stamp`.
++    pub(crate) fn get(&mut self, key: &Key, stamp: u64) -> Option<Arc<P>> {
++        let slot = self.map.get_mut(key)?;
++        self.tick += 1;
++        self.order.remove(&slot.tick);
++        slot.tick = self.tick;
++        slot.used = slot.used.max(stamp);
++        self.order.insert(self.tick, *key);
++        self.hits += 1;
++        Some(slot.p.clone())
++    }
++
++    /// Lets go of the least recently used entries that no unfinished
++    /// submission names (`used <= finished`) while `live + creating + extra`
++    /// is over `target`. The payloads go back for the caller to drop outside
++    /// the lock.
++    fn evict_to(&mut self, target: u64, extra: u64, finished: u64) -> Vec<Arc<P>> {
++        let mut out = Vec::new();
++        if self.live + self.creating + extra <= target {
++            return out;
++        }
++        let mut victims = Vec::new();
++        let mut live = self.live;
++        for (&tick, key) in &self.order {
++            if live + self.creating + extra <= target {
++                break;
++            }
++            let slot = &self.map[key];
++            if slot.used <= finished {
++                live -= slot.bytes;
++                victims.push((tick, *key));
++            }
++        }
++        for (tick, key) in victims {
++            self.order.remove(&tick);
++            if let Some(slot) = self.map.remove(&key) {
++                self.live -= slot.bytes;
++                self.pending.fetch_add(slot.bytes, Relaxed);
++                self.evictions += 1;
++                out.push(slot.p);
++            }
++        }
++        out
++    }
++
++    /// Room for an entry of `bytes` under `cap`, if there is: counted as
++    /// being made (give it to [`Core::insert`] or [`Core::cancel`]). A miss.
++    /// Idle entries go first when the books would pass seven eighths of the
++    /// cap, so the headroom for what is let go but not yet freed is kept. The
++    /// payloads let go come back whatever the answer.
++    pub(crate) fn reserve(&mut self, bytes: u64, cap: u64, finished: u64) -> (bool, Vec<Arc<P>>) {
++        self.misses += 1;
++        if bytes == 0 || bytes > entry_max(cap) {
++            return (false, Vec::new());
++        }
++        let evicted = self.evict_to(cap - cap / 8, bytes, finished);
++        if self.held() + bytes > cap {
++            return (false, evicted);
++        }
++        self.creating += bytes;
++        (true, evicted)
++    }
++
++    /// The entry made: in the books under `key`. If another thread was first,
++    /// its entry is the answer and `p` comes back as the second value to be
++    /// dropped (outside the lock), its bytes counting as let go till then.
++    pub(crate) fn insert(&mut self, key: Key, p: Arc<P>, bytes: u64, stamp: u64) -> (Arc<P>, Option<Arc<P>>) {
++        self.creating = self.creating.saturating_sub(bytes);
++        if let Some(slot) = self.map.get_mut(&key) {
++            self.pending.fetch_add(bytes, Relaxed);
++            self.tick += 1;
++            self.order.remove(&slot.tick);
++            slot.tick = self.tick;
++            slot.used = slot.used.max(stamp);
++            self.order.insert(self.tick, key);
++            return (slot.p.clone(), Some(p));
++        }
++        self.tick += 1;
++        self.order.insert(self.tick, key);
++        self.live += bytes;
++        self.map.insert(key, Slot { p: p.clone(), bytes, tick: self.tick, used: stamp });
++        (p, None)
++    }
++
++    /// The reservation was not used.
++    pub(crate) fn cancel(&mut self, bytes: u64) {
++        self.creating = self.creating.saturating_sub(bytes);
++    }
++
++    /// The cap went down: idle entries go down to seven eighths of it.
++    pub(crate) fn shrink(&mut self, cap: u64, finished: u64) -> Vec<Arc<P>> {
++        self.evict_to(cap - cap / 8, 0, finished)
++    }
++
++    /// The title freed `[lo, hi)`: what was decoded from there is not what
++    /// will be there. Out of the books at once, in flight or not; the buffers
++    /// are freed by their last owner, through `retire`.
++    pub(crate) fn forget(&mut self, lo: u64, hi: u64) -> Vec<Arc<P>> {
++        let keys: Vec<Key> = self.map.keys().filter(|k| lo <= k.va && k.va < hi).copied().collect();
++        let mut out = Vec::with_capacity(keys.len());
++        for key in keys {
++            if let Some(slot) = self.map.remove(&key) {
++                self.order.remove(&slot.tick);
++                self.live -= slot.bytes;
++                self.pending.fetch_add(slot.bytes, Relaxed);
++                out.push(slot.p);
++            }
++        }
++        out
++    }
++
++    pub(crate) fn counts(&self) -> (u64, u64, u64) {
++        (self.hits, self.misses, self.evictions)
++    }
++}
++// ---------------------------------------------------------------------------
++// The upload buffers
++// ---------------------------------------------------------------------------
++
++/// A buffer of the cache in an upload heap (system memory). Its last owner
++/// hands it to the layer's retirement; its bytes leave the books' `pending`
++/// when it is really freed.
++pub(crate) struct Upload {
++    res: Option<ID3D12Resource>,
++    gpu_va: u64,
++    /// Its width, as counted against the cap.
++    bytes: u64,
++    /// What it holds: triangles, indices, vertices or bytes of a transform.
++    units: u32,
++    pending: Arc<AtomicU64>,
++}
++
++// SAFETY: D3D12 resources are free-threaded.
++unsafe impl Send for Upload {}
++// SAFETY: as above.
++unsafe impl Sync for Upload {}
++
++/// What `retire` drops: the buffer, then its bytes off `pending`.
++struct Freed {
++    res: Option<ID3D12Resource>,
++    bytes: u64,
++    pending: Arc<AtomicU64>,
++}
++
++impl Drop for Freed {
++    fn drop(&mut self) {
++        drop(self.res.take());
++        self.pending.fetch_sub(self.bytes, Relaxed);
++    }
++}
++
++// SAFETY: as above.
++unsafe impl Send for Freed {}
++
++impl Drop for Upload {
++    fn drop(&mut self) {
++        crate::host::retire(Freed { res: self.res.take(), bytes: self.bytes, pending: self.pending.clone() });
++    }
++}
++
++struct Cache {
++    core: Mutex<Core<Upload>>,
++    pending: Arc<AtomicU64>,
++}
++
++fn cache() -> &'static Cache {
++    static C: OnceLock<Cache> = OnceLock::new();
++    C.get_or_init(|| {
++        let core = Core::new();
++        Cache { pending: core.pending_counter(), core: Mutex::new(core) }
++    })
++}
++
++static BYTES: AtomicU64 = AtomicU64::new(0);
++static ENTRIES: AtomicU64 = AtomicU64::new(0);
++static HITS: AtomicU64 = AtomicU64::new(0);
++static MISSES: AtomicU64 = AtomicU64::new(0);
++static EVICTIONS: AtomicU64 = AtomicU64::new(0);
++
++fn publish(core: &Core<Upload>) {
++    BYTES.store(core.live(), Relaxed);
++    ENTRIES.store(core.entries() as u64, Relaxed);
++    let (h, m, e) = core.counts();
++    HITS.store(h, Relaxed);
++    MISSES.store(m, Relaxed);
++    EVICTIONS.store(e, Relaxed);
++}
++
++/// For the 5 s log line. Reads atomics only.
++pub(crate) fn stats() -> Stats {
++    if !on() {
++        return Stats::default();
++    }
++    Stats {
++        bytes: BYTES.load(Relaxed),
++        entries: ENTRIES.load(Relaxed),
++        hits: HITS.load(Relaxed),
++        misses: MISSES.load(Relaxed),
++        evictions: EVICTIONS.load(Relaxed),
++        pending: cache().pending.load(Relaxed),
++        cap: cap_now(),
++    }
++}
++
++/// The number of the submission a list recorded now will have at the
++/// earliest (as `host::retire` numbers them, and one past): an entry named
++/// under it is idle once the submissions up to it have finished.
++fn stamp() -> u64 {
++    crate::host::submissions().0 + crate::queue::queued() + 1
++}
++
++fn finished() -> u64 {
++    crate::host::submissions().1
++}
++
++/// What is being decoded at the moment, across threads: at most a quarter
++/// of the cap.
++static TRANSIENT: AtomicU64 = AtomicU64::new(0);
++
++struct Transient(u64);
++
++impl Transient {
++    fn claim(bytes: u64, limit: u64) -> Option<Transient> {
++        let prev = TRANSIENT.fetch_add(bytes, Relaxed);
++        if prev.saturating_add(bytes) > limit {
++            TRANSIENT.fetch_sub(bytes, Relaxed);
++            return None;
++        }
++        Some(Transient(bytes))
++    }
++}
++
++impl Drop for Transient {
++    fn drop(&mut self) {
++        TRANSIENT.fetch_sub(self.0, Relaxed);
++    }
++}
++
++fn lookup(key: &Key, stamp: u64) -> Option<Arc<Upload>> {
++    let mut core = cache().core.lock().unwrap_or_else(|e| e.into_inner());
++    let hit = core.get(key, stamp);
++    publish(&core);
++    hit
++}
++
++/// Makes `bytes` (of `units` things) an entry under `key`: room found (idle
++/// entries let go), an upload buffer made and filled, in the books. `None` if
++/// it does not fit or the host has no buffer for it.
++fn store(key: Key, bytes: &[u8], units: u32, stamp: u64) -> Option<Arc<Upload>> {
++    let host = crate::host::host_made()?;
++    let c = cache();
++    let width = (bytes.len() as u64).max(256).next_multiple_of(256);
++    let cap = cap_now();
++    let (ok, evicted) = {
++        let mut core = c.core.lock().unwrap_or_else(|e| e.into_inner());
++        let r = core.reserve(width, cap, finished());
++        publish(&core);
++        r
++    };
++    drop(evicted);
++    if !ok {
++        return None;
++    }
++    let made = host.upload_buffer(width).map(|(res, ptr)| {
++        // SAFETY: `ptr` maps `width >= bytes.len()` bytes of the buffer just made.
++        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
++        // SAFETY: a buffer of ours.
++        let gpu_va = unsafe { res.GetGPUVirtualAddress() };
++        Arc::new(Upload { res: Some(res), gpu_va, bytes: width, units, pending: c.pending.clone() })
++    });
++    let mut core = c.core.lock().unwrap_or_else(|e| e.into_inner());
++    let Some(up) = made else {
++        core.cancel(width);
++        publish(&core);
++        return None;
++    };
++    let (use_it, spare) = core.insert(key, up, width, stamp);
++    publish(&core);
++    drop(core);
++    drop(spare);
++    Some(use_it)
++}
++
++// ---------------------------------------------------------------------------
++// Decoders (pure)
++// ---------------------------------------------------------------------------
++
++/// A position as the builds are given it: a component not finite or farther
++/// than 1e10 makes the vertex NaN (a triangle DXR leaves out). Upstream's
++/// `sane_position`.
++pub(crate) fn sane_position(p: [f32; 3]) -> [f32; 3] {
++    const FAR_BITS: u32 = 0x5015_02F9;
++    if p.iter().any(|c| c.to_bits() & 0x7FFF_FFFF > FAR_BITS) { [f32::from_bits(0x7FC0_0000); 3] } else { p }
++}
++
++/// A triangle naming a vertex at or past `vertex_count` is `0,0,0`: it keeps
++/// its place (`PrimitiveIndex` stays the title's). Upstream's `sane_triangle`.
++pub(crate) fn sane_triangle(t: [u32; 3], vertex_count: u32) -> [u32; 3] {
++    if t.iter().any(|&i| i >= vertex_count) { [0; 3] } else { t }
++}
++
++/// The first 12 bytes of the title's meshlet-packed index buffer:
++/// `(num_meshlets, num_packed_tris)`, if both are there.
++pub(crate) fn meshlet_header(head: &[u8]) -> Option<(u32, u32)> {
++    let w0 = u32::from_le_bytes(head.get(0..4)?.try_into().ok()?);
++    let w1 = u32::from_le_bytes(head.get(4..8)?.try_into().ok()?);
++    let n = w0 & 0x1_FFFF;
++    (n != 0 && w1 != 0).then_some((n, w1))
++}
++
++/// The title's meshlet-packed indices as 16-bit ones, a triangle each, from
++/// the three parts of the buffer: `meshlets` (16 bytes each), `packed` (4
++/// bytes a triangle, as many as to decode) and `vi` (the vertex indices, as
++/// far as read). A triangle outside what was read or past `vertex_count` is
++/// `0,0,0`. `flip` swaps its first and last. Upstream's
++/// `decode_title_meshlet_ib`, on slices.
++pub(crate) fn decode_meshlet(
++    num_meshlets: u32,
++    meshlets: &[u8],
++    packed: &[u8],
++    vi: &[u8],
++    vertex_count: u32,
++    flip: bool,
++) -> Vec<u8> {
++    let tris = packed.len() / 4;
++    let max_vi = (vi.len() / 2) as u64;
++    let mut out = Vec::with_capacity(tris * 6);
++    let rd32 = |b: &[u8], at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
++    for t in 0..tris {
++        let p = rd32(packed, t * 4);
++        let (i0, i1, i2) = (p & 0x7F, (p >> 7) & 0x7F, (p >> 14) & 0x7F);
++        let id = (p >> 21) & 0x7FF;
++        let tri = (|| {
++            if id >= num_meshlets || (id as usize + 1) * 16 > meshlets.len() {
++                return None;
++            }
++            let m = id as usize * 16;
++            let (m0, m1) = (rd32(meshlets, m), rd32(meshlets, m + 4));
++            let base = ((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF);
++            if u64::from(base + i0.max(i1).max(i2)) >= max_vi {
++                return None;
++            }
++            let at = |i: u32| {
++                let o = (base + i) as usize * 2;
++                u32::from(u16::from_le_bytes([vi[o], vi[o + 1]]))
++            };
++            let (mut a, b, mut c) = (at(i0), at(i1), at(i2));
++            if flip {
++                std::mem::swap(&mut a, &mut c);
++            }
++            Some(sane_triangle([a, b, c], vertex_count))
++        })()
++        .unwrap_or([0; 3]);
++        for v in tri {
++            out.extend_from_slice(&(v as u16).to_le_bytes());
++        }
++    }
++    out
++}
++
++/// Plain 16- or 32-bit (`wide`) triangle-list indices, `icount` of them (a
++/// multiple of 3), with the triangles that name a vertex past `vertex_count`
++/// made `0,0,0`. Short sources leave the rest `0,0,0`.
++pub(crate) fn clamp_indices(src: &[u8], wide: bool, icount: u32, vertex_count: u32) -> Vec<u8> {
++    let w = if wide { 4 } else { 2 };
++    let tris = (icount / 3) as usize;
++    let mut out = vec![0u8; tris * 3 * w];
++    let at = |i: usize| -> Option<u32> {
++        let o = i * w;
++        let b = src.get(o..o + w)?;
++        Some(if wide { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { u32::from(u16::from_le_bytes([b[0], b[1]])) })
++    };
++    for t in 0..tris {
++        let tri = match (at(t * 3), at(t * 3 + 1), at(t * 3 + 2)) {
++            (Some(a), Some(b), Some(c)) => sane_triangle([a, b, c], vertex_count),
++            _ => [0; 3],
++        };
++        for (k, v) in tri.into_iter().enumerate() {
++            let o = (t * 3 + k) * w;
++            if wide {
++                out[o..o + 4].copy_from_slice(&v.to_le_bytes());
++            } else {
++                out[o..o + 2].copy_from_slice(&(v as u16).to_le_bytes());
++            }
++        }
++    }
++    out
++}
++
++/// How the title lays out vertex positions.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum VertexKind {
++    /// Three floats (the first of four, or of a typeless three).
++    F3,
++    /// Two floats, the third 0.
++    F2,
++    /// The title's 24-24-16 packed positions, 8 bytes a vertex, with a
++    /// header 0x20 bytes before the buffer.
++    Quant24,
++}
++
++impl VertexKind {
++    pub(crate) fn from_format(console_fmt: u32) -> Option<VertexKind> {
++        match crate::resource::pc_format(console_fmt) {
++            1 | 2 | 5 | 6 => Some(VertexKind::F3),
++            15 => Some(VertexKind::F2),
++            16 => Some(VertexKind::Quant24),
++            _ => None,
++        }
++    }
++
++    /// Bytes of one vertex's position.
++    pub(crate) fn element(self) -> u64 {
++        match self {
++            VertexKind::F3 => 12,
++            VertexKind::F2 | VertexKind::Quant24 => 8,
++        }
++    }
++}
++
++/// The quantization header of a packed buffer: bias, swizzle, scale.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(crate) struct QuantHeader {
++    bias: [f32; 3],
++    swizzle: u32,
++    scale: [f32; 3],
++}
++
++impl QuantHeader {
++    /// From the 32 bytes at `buffer - 0x20`: `bias.xyz, swizzle, scale.xyz`
++    /// (the fourth float of the second half is not used).
++    pub(crate) fn parse(b: &[u8]) -> Option<QuantHeader> {
++        let f = |i: usize| Some(f32::from_le_bytes(b.get(i * 4..i * 4 + 4)?.try_into().ok()?));
++        let bias = [f(0)?, f(1)?, f(2)?];
++        let swizzle = u32::from_le_bytes(b.get(12..16)?.try_into().ok()?);
++        let scale = [f(4)?, f(5)?, f(6)?];
++        (bias.iter().chain(scale.iter()).all(|v| v.is_finite())).then_some(QuantHeader { bias, swizzle, scale })
++    }
++}
++
++/// `vcount` positions as three little-endian floats each (12 bytes a vertex),
++/// sane ([`sane_position`]). `src` starts at the first vertex; vertices are
++/// `stride` apart. `None` if `src` is too short.
++pub(crate) fn decode_positions(
++    kind: VertexKind,
++    src: &[u8],
++    vcount: u32,
++    stride: u64,
++    quant: Option<&QuantHeader>,
++) -> Option<Vec<u8>> {
++    let stride = stride.max(kind.element()) as usize;
++    let elem = kind.element() as usize;
++    if vcount == 0 || (vcount as usize - 1).checked_mul(stride)?.checked_add(elem)? > src.len() {
++        return None;
++    }
++    let q = match kind {
++        VertexKind::Quant24 => Some(quant?),
++        _ => None,
++    };
++    let mut out = Vec::with_capacity(vcount as usize * 12);
++    let f = |b: &[u8], at: usize| f32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
++    for i in 0..vcount as usize {
++        let o = i * stride;
++        let pos = match kind {
++            VertexKind::F3 => [f(src, o), f(src, o + 4), f(src, o + 8)],
++            VertexKind::F2 => [f(src, o), f(src, o + 4), 0.0],
++            VertexKind::Quant24 => {
++                let q = q?;
++                let w0 = u32::from_le_bytes([src[o], src[o + 1], src[o + 2], src[o + 3]]);
++                let w1 = u32::from_le_bytes([src[o + 4], src[o + 5], src[o + 6], src[o + 7]]);
++                let q0 = w0 >> 8;
++                let q1 = ((w1 & 0xFFFF) << 8) | (w0 & 0xFF);
++                let q2 = w1 >> 16;
++                let a = q.scale[0].mul_add(q0 as f32, q.bias[0]);
++                let b = q.scale[1].mul_add(q1 as f32, q.bias[1]);
++                let c = q.scale[2].mul_add(q2 as f32, q.bias[2]);
++                match q.swizzle {
++                    0 => [c, b, a],
++                    1 => [b, c, a],
++                    _ => [a, b, c],
++                }
++            }
++        };
++        for v in sane_position(pos) {
++            out.extend_from_slice(&v.to_le_bytes());
++        }
++    }
++    Some(out)
++}
++
++/// A hash of `bytes` for the keys of what the title may change in place.
++pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
++    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ bytes.len() as u64;
++    let mut chunks = bytes.chunks_exact(8);
++    for c in &mut chunks {
++        let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
++        h = (h ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
++    }
++    for &b in chunks.remainder() {
++        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
++    }
++    h ^ (h >> 32)
++}
++// ---------------------------------------------------------------------------
++// Title memory
++// ---------------------------------------------------------------------------
++
++/// `len` bytes of title memory at `at`, if all of it can be read (through the
++/// layer's own reader: a page not there is a refusal, not a fault).
++fn read_title(at: u64, len: usize) -> Option<Vec<u8>> {
++    if at == 0 || len == 0 {
++        return None;
++    }
++    let mut v = vec![0u8; len];
++    crate::host::read(at as *const u8, v.as_mut_ptr(), len).then_some(v)
++}
++
++/// As much as can be read of up to `max` bytes at `at`: `max`, else half,
++/// and so on (at most 12 tries, 64 bytes at the least).
++fn read_title_upto(at: u64, max: usize) -> Vec<u8> {
++    let mut n = max;
++    while n >= 64 {
++        if let Some(v) = read_title(at, n) {
++            return v;
++        }
++        n /= 2;
++    }
++    Vec::new()
++}
++
++// ---------------------------------------------------------------------------
++// The feed
++// ---------------------------------------------------------------------------
++
++const IFMT_MESHLET: u32 = 53;
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum Indices {
++    None,
++    Meshlet,
++    Plain { wide: bool },
++}
++
++fn index_kind(req: &RtBuildRequest) -> Option<Indices> {
++    if req.index_format == IFMT_MESHLET {
++        return (req.index_buffer != 0 && req.index_count >= 3).then_some(Indices::Meshlet);
++    }
++    let wide = match crate::resource::pc_format(req.index_format) {
++        39 | 42 => Some(true),
++        57 => Some(false),
++        _ => None,
++    };
++    if req.index_count > 0 || (req.index_buffer != 0 && wide.is_some()) {
++        let wide = wide?;
++        return (req.index_buffer != 0 && req.index_count >= 3).then_some(Indices::Plain { wide });
++    }
++    Some(Indices::None)
++}
++
++/// The meshlet-packed index buffer at title address `ib_va` as an entry of
++/// 16-bit indices (`index_count` of them asked for, `vertex_count` vertices),
++/// found in the cache or decoded and stored; `None` if it cannot be given.
++fn meshlet_part(ib_va: u64, index_count: u32, vertex_count: u32, flip: bool, stamp: u64, cap: u64) -> Option<Arc<Upload>> {
++    let key = Key {
++        kind: 1,
++        flags: u8::from(flip),
++        va: ib_va & !3,
++        count: index_count,
++        extra: vertex_count,
++        hash: 0,
++    };
++    if let Some(up) = lookup(&key, stamp) {
++        return Some(up);
++    }
++    let ib = ib_va & !3;
++    let head = read_title(ib, 12)?;
++    let (num_meshlets, num_packed) = meshlet_header(&head)?;
++    let tris = u64::from((index_count / 3).min(num_packed));
++    let meshlets_len = u64::from(num_meshlets) * 16;
++    if meshlets_len > MESHLET_HEADERS_MAX || tris == 0 || tris * 6 > entry_max(cap) {
++        return None;
++    }
++    let packed_off = 12 + meshlets_len;
++    let vi_off = packed_off + u64::from(num_packed) * 4;
++    let _t = Transient::claim(meshlets_len + tris * 4 + MESHLET_TAIL as u64 + tris * 6, cap / 4)?;
++    let meshlets = read_title(ib + 12, meshlets_len as usize)?;
++    let packed = read_title(ib + packed_off, (tris * 4) as usize)?;
++    let vi = read_title_upto(ib + vi_off, MESHLET_TAIL);
++    if vi.is_empty() {
++        return None;
++    }
++    let bytes = decode_meshlet(num_meshlets, &meshlets, &packed, &vi, vertex_count, flip);
++    store(key, &bytes, tris as u32, stamp)
++}
++
++/// For the hardware ray tracing builds' own geometry (`hwrt.rs`): the decoded
++/// 16-bit indices of a meshlet buffer, from the bounded cache, the list
++/// holding the buffer until it resets. `(gpu address, index count)`.
++pub(crate) fn meshlet_indices(
++    list: &crate::host::HostList,
++    ib_va: u64,
++    index_count: u32,
++    vertex_count: u32,
++    flip: bool,
++) -> Option<(u64, u32)> {
++    if !on() {
++        return None;
++    }
++    crate::host::host_made()?;
++    let up = meshlet_part(ib_va, index_count, vertex_count, flip, stamp(), cap_now())?;
++    if let Some(res) = up.res.as_ref() {
++        list.keep(res);
++    }
++    Some((up.gpu_va, up.units * 3))
++}
++/// The D3D12 geometry for a build request's triangles, its buffers decoded
++/// from title memory and held in the bounded cache (or just found there);
++/// `None` when the level is off or the request cannot be given (unsupported
++/// formats, unreadable or out-of-range memory, too big for an entry, no room
++/// under the cap now): the caller gives the geometry as inactive and asks
++/// again later. The caller names `GeometryDesc::hold` to the list
++/// ([`Hold::keep_in`]) it records the build in.
++pub(crate) fn geometry_for(request: &RtBuildRequest) -> Option<GeometryDesc> {
++    if !on() {
++        return None;
++    }
++    crate::host::host_made()?;
++    let cap = cap_now();
++    let limit = cap / 4;
++    let stamp = stamp();
++    let r = request;
++    if r.vertex_buffer == 0 || r.vertex_count == 0 {
++        return None;
++    }
++    let vkind = VertexKind::from_format(r.vertex_format)?;
++    let ikind = index_kind(r)?;
++    let flip = (r.vertex_stride & 0x8000) != 0;
++    let stride = (r.vertex_stride & 0x7FFF).max(vkind.element());
++    let mut hold = Hold { stamp, ..Hold::default() };
++
++    // Indices.
++    let (ib_va, icount, ifmt, vcount) = match ikind {
++        Indices::None => {
++            let vc = (r.vertex_count / 3) * 3;
++            if vc < 3 {
++                return None;
++            }
++            (0, 0, DXGI_FORMAT_UNKNOWN, vc)
++        }
++        Indices::Meshlet => {
++            let up = meshlet_part(r.index_buffer, r.index_count, r.vertex_count, flip, stamp, cap)?;
++            let (va, count) = (up.gpu_va, up.units * 3);
++            hold.parts[0] = Some(up);
++            (va, count, DXGI_FORMAT_R16_UINT, r.vertex_count)
++        }
++        Indices::Plain { wide } => {
++            let icount = (r.index_count / 3) * 3;
++            let w = if wide { 4u64 } else { 2 };
++            let ibytes = u64::from(icount) * w;
++            if ibytes > entry_max(cap) {
++                return None;
++            }
++            let _t = Transient::claim(ibytes * 2, limit)?;
++            let src = read_title(r.index_buffer, ibytes as usize)?;
++            let key = Key {
++                kind: 2,
++                flags: u8::from(wide) << 1,
++                va: r.index_buffer,
++                count: icount,
++                extra: r.vertex_count,
++                hash: hash_bytes(&src),
++            };
++            let up = match lookup(&key, stamp) {
++                Some(up) => up,
++                None => store(key, &clamp_indices(&src, wide, icount, r.vertex_count), icount, stamp)?,
++            };
++            let va = up.gpu_va;
++            hold.parts[0] = Some(up);
++            (va, icount, if wide { DXGI_FORMAT_R32_UINT } else { DXGI_FORMAT_R16_UINT }, r.vertex_count)
++        }
++    };
++
++    // Positions.
++    let vbytes = (u64::from(vcount) - 1) * stride + vkind.element();
++    if u64::from(vcount) * 12 > entry_max(cap) || vbytes > 64 << 20 {
++        return None;
++    }
++    let _t = Transient::claim(vbytes + 32 + u64::from(vcount) * 12, limit)?;
++    let (header, header_hash) = if vkind == VertexKind::Quant24 {
++        let raw = read_title(r.vertex_buffer.checked_sub(0x20)?, 32)?;
++        (Some(QuantHeader::parse(&raw)?), hash_bytes(&raw))
++    } else {
++        (None, 0)
++    };
++    let src = read_title(r.vertex_buffer, vbytes as usize)?;
++    let key = Key {
++        kind: 3,
++        flags: if vkind == VertexKind::Quant24 { 4 } else { 0 },
++        va: r.vertex_buffer,
++        count: vcount,
++        extra: stride as u32 | (vkind as u32) << 16,
++        hash: hash_bytes(&src) ^ header_hash.rotate_left(17),
++    };
++    let up = match lookup(&key, stamp) {
++        Some(up) => up,
++        None => store(key, &decode_positions(vkind, &src, vcount, stride, header.as_ref())?, vcount, stamp)?,
++    };
++    let vb_va = up.gpu_va;
++    hold.parts[1] = Some(up);
++
++    // The transform.
++    let mut tx_va = 0;
++    if r.transform3x4 != 0 {
++        let raw = read_title(r.transform3x4, 48)?;
++        let key = Key { kind: 4, flags: 0, va: r.transform3x4, count: 48, extra: 0, hash: hash_bytes(&raw) };
++        let up = match lookup(&key, stamp) {
++            Some(up) => up,
++            None => store(key, &raw, 48, stamp)?,
++        };
++        tx_va = up.gpu_va;
++        hold.parts[2] = Some(up);
++    }
++
++    Some(GeometryDesc {
++        flags: r.flags,
++        triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
++            Transform3x4: tx_va,
++            IndexFormat: ifmt,
++            VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
++            IndexCount: icount,
++            VertexCount: vcount,
++            IndexBuffer: ib_va,
++            VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: vb_va, StrideInBytes: 12 },
++        },
++        hold,
++    })
++}
++
++// ---------------------------------------------------------------------------
++// Hooks
++// ---------------------------------------------------------------------------
++
++/// The title is about to free `[at, at + len)`: what was decoded from there
++/// leaves the books (in flight or not; see the module's fence note). One
++/// atomic load with the level off.
++pub(crate) fn title_memory_freed(at: usize, len: usize) {
++    if !on() || len == 0 {
++        return;
++    }
++    let (lo, hi) = (at as u64, (at as u64).saturating_add(len as u64));
++    let gone = {
++        let mut core = cache().core.lock().unwrap_or_else(|e| e.into_inner());
++        let gone = core.forget(lo, hi);
++        publish(&core);
++        gone
++    };
++    drop(gone);
++}
++
++/// Once a second, from the sweep: the cap may have gone down (host
++/// pressure): idle entries go down to it. One atomic load with the level off.
++pub(crate) fn tick() {
++    if !on() {
++        return;
++    }
++    let cap = cap_now();
++    let gone = {
++        let mut core = cache().core.lock().unwrap_or_else(|e| e.into_inner());
++        let gone = core.shrink(cap, finished());
++        publish(&core);
++        gone
++    };
++    drop(gone);
++}
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    struct Fake {
++        bytes: u64,
++        pending: Arc<AtomicU64>,
++    }
++    impl Drop for Fake {
++        fn drop(&mut self) {
++            self.pending.fetch_sub(self.bytes, Relaxed);
++        }
++    }
++
++    fn key(n: u64) -> Key {
++        Key { kind: 2, flags: 0, va: n * 4096, count: 3, extra: 0, hash: n }
++    }
++
++    /// Reserve and insert, as `store` does; what was let go is dropped at once.
++    fn put(c: &mut Core<Fake>, n: u64, bytes: u64, cap: u64, stamp: u64, finished: u64) -> bool {
++        let (ok, evicted) = c.reserve(bytes, cap, finished);
++        drop(evicted);
++        if !ok {
++            return false;
++        }
++        let f = Arc::new(Fake { bytes, pending: c.pending_counter() });
++        let (_, spare) = c.insert(key(n), f, bytes, stamp);
++        drop(spare);
++        true
++    }
++
++    #[test]
++    fn cap_follows_level_env_and_pressure() {
++        let phys = 31u64 << 30;
++        assert_eq!(cap_for(Level::Off, Some(512), phys, false), 0);
++        assert_eq!(cap_for(Level::Shadows, None, phys, false), 256 << 20);
++        assert_eq!(cap_for(Level::Reflections, None, phys, false), 512 << 20);
++        assert_eq!(cap_for(Level::Full, None, phys, false), 768 << 20);
++        assert_eq!(cap_for(Level::Shadows, Some(1), phys, false), 32 << 20);
++        assert_eq!(cap_for(Level::Shadows, Some(100_000), phys, false), 2048 << 20);
++        assert_eq!(cap_for(Level::Shadows, Some(400), phys, false), 400 << 20);
++    }
++
++    #[test]
++    fn pressure_shrinks_to_a_quarter() {
++        let phys = 31u64 << 30;
++        for l in [Level::Shadows, Level::Reflections, Level::Full] {
++            assert_eq!(cap_for(l, None, phys, true), cap_for(l, None, phys, false) / 4);
++        }
++        assert_eq!(cap_for(Level::Shadows, Some(512), phys, true), 128 << 20);
++        // and the books follow: idle entries go to the lower cap
++        let mut c = Core::<Fake>::new();
++        let one = 1 << 20;
++        for n in 0..200 {
++            assert!(put(&mut c, n, one, 256 << 20, n + 1, n));
++        }
++        assert_eq!(c.live(), 200 * one);
++        let quarter = 64 << 20;
++        drop(c.shrink(quarter, 1000));
++        assert!(c.live() <= quarter - quarter / 8, "{}", c.live());
++        assert_eq!(c.held(), c.live());
++        // entries in flight stay, whatever the cap
++        let mut c = Core::<Fake>::new();
++        for n in 0..10 {
++            assert!(put(&mut c, n, one, 256 << 20, 50, 0));
++        }
++        drop(c.shrink(8 << 20, 10));
++        assert_eq!(c.live(), 10 * one);
++        drop(c.shrink(8 << 20, 50));
++        assert!(c.live() <= 7 << 20);
++    }
++
++    #[test]
++    fn the_cap_is_never_passed() {
++        let cap: u64 = 8 << 20;
++        let mut c = Core::<Fake>::new();
++        let mut x: u64 = 0x1234_5678_9abc_def1;
++        let (mut finished, mut stamp) = (0, 1);
++        let mut kept: Vec<Arc<Fake>> = Vec::new();
++        let mut admitted = 0;
++        for n in 0..5000u64 {
++            x ^= x << 13;
++            x ^= x >> 7;
++            x ^= x << 17;
++            let bytes = (x % (3 << 20)).max(256).next_multiple_of(256);
++            stamp += x % 2;
++            finished += (x >> 8) % 2;
++            if put(&mut c, x % 400, bytes, cap, stamp, finished.min(stamp)) {
++                admitted += 1;
++            }
++            // a list holds some of the entries for a while: let go, they
++            // still count until really freed
++            if n % 7 == 0 {
++                if let Some(p) = c.map.values().next().map(|s| s.p.clone()) {
++                    kept.push(p);
++                }
++            }
++            if n % 50 == 0 {
++                kept.clear();
++            }
++            assert!(c.held() <= cap, "step {n}: {} > {cap}", c.held());
++        }
++        assert!(admitted > 100, "{admitted}");
++        kept.clear();
++        drop(c.shrink(0, u64::MAX));
++        assert_eq!(c.held(), 0, "everything let go is accounted for once freed");
++    }
++
++    #[test]
++    fn an_entry_in_flight_is_not_evicted() {
++        let cap: u64 = 8 << 20;
++        let mut c = Core::<Fake>::new();
++        assert!(put(&mut c, 1, 3 << 20, cap, 10, 0)); // A, named under submission 10
++        assert!(put(&mut c, 2, 2 << 20, cap, 3, 0)); // B, under 3
++        let a = c.get(&key(1), 10).unwrap();
++        // submissions to 5 have finished: B is idle, A is in flight
++        let (ok, evicted) = c.reserve(3 << 20, cap, 5);
++        assert!(ok);
++        assert_eq!(evicted.len(), 1);
++        assert!(c.map.contains_key(&key(1)), "the in-flight entry is still there");
++        assert!(!c.map.contains_key(&key(2)));
++        drop(evicted);
++        c.cancel(3 << 20);
++        // with C also in flight nothing is idle: a new one is refused, nothing evicted
++        assert!(put(&mut c, 3, 3 << 20, cap, 12, 5));
++        let (ok, evicted) = c.reserve(4 << 20, cap, 5);
++        assert!(!ok && evicted.is_empty());
++        assert!(c.map.contains_key(&key(1)) && c.map.contains_key(&key(3)));
++        // once submission 10 has finished A may go (and the room is there once it is freed)
++        let (ok, evicted) = c.reserve(4 << 20, cap, 10);
++        assert!(!ok);
++        assert_eq!(evicted.len(), 1);
++        assert!(!c.map.contains_key(&key(1)));
++        drop(evicted);
++        drop(a);
++        let (ok, _) = c.reserve(4 << 20, cap, 10);
++        assert!(ok);
++    }
++
++    #[test]
++    fn let_go_bytes_count_until_really_freed() {
++        let cap: u64 = 8 << 20;
++        let mut c = Core::<Fake>::new();
++        assert!(put(&mut c, 1, 4 << 20, cap, 1, 0));
++        assert!(put(&mut c, 2, 4 << 20, cap, 1, 0));
++        let in_a_list = c.get(&key(1), 1).unwrap();
++        let (ok, evicted) = c.reserve(4 << 20, cap, 1);
++        // both idle ones are out of the books, but one buffer is still held
++        assert_eq!(evicted.len(), 2);
++        assert!(!ok);
++        drop(evicted);
++        assert_eq!(c.held(), 4 << 20, "the one a list holds");
++        drop(in_a_list);
++        assert_eq!(c.held(), 0);
++        assert!(c.reserve(4 << 20, cap, 1).0);
++    }
++
++    #[test]
++    fn what_the_title_frees_leaves_the_books_even_in_flight() {
++        let cap: u64 = 16 << 20;
++        let mut c = Core::<Fake>::new();
++        assert!(put(&mut c, 1, 1 << 20, cap, 99, 0));
++        assert!(put(&mut c, 2, 1 << 20, cap, 99, 0));
++        let a = c.get(&key(1), 99).unwrap();
++        let gone = c.forget(4096, 4097);
++        assert_eq!(gone.len(), 1);
++        assert_eq!(c.entries(), 1);
++        drop(gone);
++        // the build's own hold keeps the buffer, counted, till it lets go
++        assert_eq!(c.held(), 2 << 20);
++        drop(a);
++        assert_eq!(c.held(), 1 << 20);
++    }
++
++    #[test]
++    fn an_entry_over_half_the_cap_is_refused() {
++        let mut c = Core::<Fake>::new();
++        assert!(!put(&mut c, 1, 3 << 20, 4 << 20, 1, 0));
++        assert!(put(&mut c, 1, 2 << 20, 4 << 20, 1, 0));
++        assert_eq!(entry_max(1 << 30), MAX_ENTRY);
++    }
++
++    #[test]
++    fn a_duplicate_is_counted_until_freed() {
++        let cap: u64 = 8 << 20;
++        let mut c = Core::<Fake>::new();
++        assert!(put(&mut c, 1, 1 << 20, cap, 1, 0));
++        // a second thread made the same entry meanwhile
++        assert!(c.reserve(1 << 20, cap, 0).0);
++        let f = Arc::new(Fake { bytes: 1 << 20, pending: c.pending_counter() });
++        let (used, spare) = c.insert(key(1), f, 1 << 20, 2);
++        assert!(spare.is_some());
++        assert_eq!(c.entries(), 1);
++        assert_eq!(c.held(), 2 << 20);
++        drop(spare);
++        drop(used);
++        assert_eq!(c.held(), 1 << 20);
++    }
++
++    #[test]
++    fn transient_decoding_is_bounded() {
++        let a = Transient::claim(60, 100).unwrap();
++        assert!(Transient::claim(50, 100).is_none());
++        let b = Transient::claim(40, 100).unwrap();
++        drop(a);
++        drop(b);
++        assert_eq!(TRANSIENT.load(Relaxed), 0);
++    }
++    // --- decoders ---
++
++    fn u16s(v: &[u16]) -> Vec<u8> {
++        v.iter().flat_map(|x| x.to_le_bytes()).collect()
++    }
++    fn u32s(v: &[u32]) -> Vec<u8> {
++        v.iter().flat_map(|x| x.to_le_bytes()).collect()
++    }
++    fn back16(b: &[u8]) -> Vec<u16> {
++        b.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
++    }
++    fn back32(b: &[u8]) -> Vec<u32> {
++        b.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
++    }
++
++    #[test]
++    fn plain_16_bit_indices_out_of_range_become_degenerate() {
++        let src = u16s(&[0, 1, 2, 2, 3, 9, 1, 2, 3]);
++        let out = clamp_indices(&src, false, 9, 4);
++        assert_eq!(back16(&out), vec![0, 1, 2, 0, 0, 0, 1, 2, 3]);
++    }
++
++    #[test]
++    fn plain_32_bit_indices_out_of_range_become_degenerate() {
++        let src = u32s(&[0, 1, 2, 70_000, 1, 2, 3, 2, 1]);
++        let out = clamp_indices(&src, true, 9, 10);
++        assert_eq!(back32(&out), vec![0, 1, 2, 0, 0, 0, 3, 2, 1]);
++        // a short source leaves the rest degenerate
++        let out = clamp_indices(&src[..16], true, 9, 100);
++        assert_eq!(back32(&out), vec![0, 1, 2, 0, 0, 0, 0, 0, 0]);
++    }
++
++    #[test]
++    fn meshlet_indices_decode_flip_and_clamp() {
++        // one meshlet, base_vi 2; vertex indices [10 .. 15] from 2 on
++        let mut meshlet = [0u8; 16];
++        meshlet[4..8].copy_from_slice(&2u32.to_le_bytes());
++        let tri = |a: u32, b: u32, c: u32, m: u32| a | b << 7 | c << 14 | m << 21;
++        let packed = u32s(&[tri(0, 1, 2, 0), tri(1, 2, 3, 0), tri(0, 1, 90, 0), tri(0, 1, 2, 5)]);
++        let vi = u16s(&[0, 0, 10, 11, 12, 13, 14, 15]);
++        let out = decode_meshlet(1, &meshlet, &packed, &vi, 100, false);
++        assert_eq!(back16(&out), vec![10, 11, 12, 11, 12, 13, 0, 0, 0, 0, 0, 0]);
++        let out = decode_meshlet(1, &meshlet, &packed, &vi, 100, true);
++        assert_eq!(&back16(&out)[..6], &[12, 11, 10, 13, 12, 11]);
++        // 13 vertices: the second triangle names 13
++        let out = decode_meshlet(1, &meshlet, &packed, &vi, 13, false);
++        assert_eq!(&back16(&out)[..6], &[10, 11, 12, 0, 0, 0]);
++        // base_vi's 17th bit comes from bit 14 of the first word
++        let mut m2 = [0u8; 16];
++        m2[0..4].copy_from_slice(&(1u32 << 14).to_le_bytes());
++        let mut big = vec![0u8; 2 * 0x1_0003];
++        big[0x1_0000 * 2..0x1_0000 * 2 + 6].copy_from_slice(&u16s(&[7, 8, 9]));
++        let out = decode_meshlet(1, &m2, &u32s(&[tri(0, 1, 2, 0)]), &big, 100, false);
++        assert_eq!(back16(&out), vec![7, 8, 9]);
++    }
++
++    #[test]
++    fn meshlet_header_needs_meshlets_and_triangles() {
++        let h = |a: u32, b: u32| [a.to_le_bytes(), b.to_le_bytes(), [0; 4]].concat();
++        assert_eq!(meshlet_header(&h(3, 10)), Some((3, 10)));
++        assert_eq!(meshlet_header(&h(0x2_0001, 10)), Some((1, 10)));
++        assert_eq!(meshlet_header(&h(0, 10)), None);
++        assert_eq!(meshlet_header(&h(3, 0)), None);
++        assert_eq!(meshlet_header(&[0; 4]), None);
++    }
++
++    #[test]
++    fn positions_of_each_layout() {
++        let f3 = [1.0f32, 2.0, 3.0, 9.0, 4.0, 5.0, 6.0, 9.0].iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>();
++        // stride 16: x y z w
++        let out = decode_positions(VertexKind::F3, &f3, 2, 16, None).unwrap();
++        let fl: Vec<f32> = back32(&out).into_iter().map(f32::from_bits).collect();
++        assert_eq!(fl, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
++        // two floats: z is 0
++        let out = decode_positions(VertexKind::F2, &f3, 2, 16, None).unwrap();
++        let fl: Vec<f32> = back32(&out).into_iter().map(f32::from_bits).collect();
++        assert_eq!(fl, vec![1.0, 2.0, 0.0, 4.0, 5.0, 0.0]);
++        // too short
++        assert!(decode_positions(VertexKind::F3, &f3[..20], 2, 16, None).is_none());
++        // not finite: a NaN vertex
++        let bad = [f32::INFINITY, 0.0, 0.0].iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>();
++        let out = decode_positions(VertexKind::F3, &bad, 1, 12, None).unwrap();
++        assert!(back32(&out).into_iter().all(|b| f32::from_bits(b).is_nan()));
++    }
++
++    #[test]
++    fn packed_positions_decode_with_the_header_and_swizzle() {
++        let hdr = |swz: u32| {
++            let mut v = Vec::new();
++            for f in [10.0f32, 20.0, 30.0] {
++                v.extend_from_slice(&f.to_le_bytes());
++            }
++            v.extend_from_slice(&swz.to_le_bytes());
++            for f in [1.0f32, 0.5, 2.0, 0.0] {
++                v.extend_from_slice(&f.to_le_bytes());
++            }
++            v
++        };
++        // q0 = 4, q1 = 6, q2 = 8
++        let (q0, q1, q2) = (4u32, 6u32, 8u32);
++        let w0 = q0 << 8 | (q1 & 0xFF);
++        let w1 = (q1 >> 8) | q2 << 16;
++        let src = u32s(&[w0, w1]);
++        let (a, b, c) = (10.0 + 4.0, 20.0 + 3.0, 30.0 + 16.0);
++        for (swz, want) in [(0, [c, b, a]), (1, [b, c, a]), (2, [a, b, c])] {
++            let h = QuantHeader::parse(&hdr(swz)).unwrap();
++            let out = decode_positions(VertexKind::Quant24, &src, 1, 8, Some(&h)).unwrap();
++            let fl: Vec<f32> = back32(&out).into_iter().map(f32::from_bits).collect();
++            assert_eq!(fl, want.to_vec(), "swizzle {swz}");
++        }
++        assert!(decode_positions(VertexKind::Quant24, &src, 1, 8, None).is_none());
++        let mut nan = hdr(0);
++        nan[0..4].copy_from_slice(&f32::NAN.to_le_bytes());
++        assert!(QuantHeader::parse(&nan).is_none());
++        assert!(QuantHeader::parse(&hdr(0)[..20]).is_none());
++    }
++
++    #[test]
++    fn index_and_vertex_formats_are_told_apart() {
++        assert_eq!(VertexKind::from_format(16), Some(VertexKind::Quant24));
++        assert_eq!(VertexKind::from_format(6), Some(VertexKind::F3));
++        assert_eq!(VertexKind::from_format(15), Some(VertexKind::F2));
++        assert_eq!(VertexKind::from_format(10), None);
++        let mut r = RtBuildRequest { index_buffer: 0x1000, index_count: 6, ..Default::default() };
++        for (fmt, want) in [
++            (57, Some(Indices::Plain { wide: false })),
++            (42, Some(Indices::Plain { wide: true })),
++            (39, Some(Indices::Plain { wide: true })),
++            (IFMT_MESHLET, Some(Indices::Meshlet)),
++            (60, None),
++        ] {
++            r.index_format = fmt;
++            assert_eq!(index_kind(&r), want, "format {fmt}");
++        }
++        r.index_format = 0;
++        r.index_buffer = 0;
++        r.index_count = 0;
++        assert_eq!(index_kind(&r), Some(Indices::None));
++        assert_ne!(hash_bytes(&[1, 2, 3, 4, 5, 6, 7, 8, 9]), hash_bytes(&[1, 2, 3, 4, 5, 6, 7, 8, 8]));
++        assert_eq!(hash_bytes(b"abc"), hash_bytes(b"abc"));
++    }
++
++    #[test]
++    fn off_is_off() {
++        if !on() {
++            assert!(geometry_for(&RtBuildRequest::default()).is_none());
++            assert_eq!(stats(), Stats::default());
++            title_memory_freed(0x1000, 0x1000);
++            tick();
++        }
++    }
++}
+\ No newline at end of file

@@ -1,0 +1,76 @@
+From 5266e9682244de6d2e2fc083126b12982c09bd6d Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 00:22:18 +0000
+Subject: [PATCH 127/156] Leila: past the card's budget, eviction lets go of
+ idle copies only shaders pick by index, and DLSS out-of-VRAM answers grow the
+ frame-generation reserve (VICTORY_EVICT_OVER_BUDGET=0: as before)
+
+A run held the card at about 11 GB of a 10.8 GB budget for 15 minutes: DLSS logged 'out of VRAM, the upscaling was not recorded' 7,598 times, while slot eviction let go of nothing (11,000 idle copies picked by index, which went only for refused first uploads) and the reserve, adapting to frame generation's answers alone, shrank from 1,536 to 512 MB. Past the budget the card reports, those copies now go for the line's need after the shorter idle time, and DLSS's out-of-VRAM answers count as warnings for the reserve.
+---
+ crates/victory-gpu/src/resource.rs   | 22 ++++++++++++++++++++--
+ crates/victory-gpu/src/streamline.rs |  5 +++++
+ 2 files changed, 25 insertions(+), 2 deletions(-)
+
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index 9f6986a4..ddc7afe9 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -3522,6 +3522,15 @@ fn frame_at(ring: &std::collections::VecDeque<(u64, u64)>, at_ms: u64) -> Option
+     ring.iter().rev().find(|&&(_, ms)| ms <= at_ms).map(|&(frame, _)| frame)
+ }
+ 
++/// `VICTORY_EVICT_OVER_BUDGET` (on unless 0): past the budget the card reports, slot eviction
++/// lets go of copies only shaders pick by index for the line's need, not only for refused
++/// first uploads.
++#[cfg(windows)]
++fn evict_over_budget() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_EVICT_OVER_BUDGET").is_none_or(|v| v != "0"))
++}
++
+ /// The least idle time a host copy of a texture needs before eviction lets it go, while the
+ /// card's own use is within its budget: `VICTORY_EVICT_IDLE_FLOOR_MS` (8,000 ms; 0: none, as
+ /// before). Past the budget (a use the card reports above it), none.
+@@ -3697,7 +3706,16 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
+         }
+         return;
+     }
+-    let indexed_ms = indexed_idle_ms_for(need_wanted, wanted_indexed, extra.indexed_idle_ms, extra.refused_idle_ms);
++    // Past the budget the card itself reports (DLSS logged "out of VRAM" hundreds of times a
++    // minute, the upscaling not recorded, while 11,000 copies only shaders pick by index sat idle):
++    // those go for the line's need too, after the shorter idle time (`VICTORY_EVICT_OVER_BUDGET=0`:
++    // only for refused first uploads, as before).
++    let over_budget = evict_over_budget() && system_used > budget;
++    let indexed_ms = if over_budget {
++        extra.refused_idle_ms.min(extra.indexed_idle_ms)
++    } else {
++        indexed_idle_ms_for(need_wanted, wanted_indexed, extra.indexed_idle_ms, extra.refused_idle_ms)
++    };
+     // Not yet a frame `idle_ms` back: nothing is known idle by its slots.
+     let Some(cutoff) = cutoff else {
+         return;
+@@ -3770,7 +3788,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
+             r.host.made.try_lock().ok().and_then(|m| m.as_ref().map(|(h, _)| h.bytes)).unwrap_or(0)
+         }).sum();
+         // (With `VICTORY_SLOT_EVICT_INDEXED=2` they also go for the lines' need.)
+-        let asked = if crate::descriptor::host::evict_indexed_mode() >= 2 { need } else { need_wanted };
++        let asked = if crate::descriptor::host::evict_indexed_mode() >= 2 || over_budget { need } else { need_wanted };
+         let second = oldest_covering(indexed, asked.saturating_sub(freed));
+         // (The time counts from here: finding them took what it took.)
+         let letting_go = std::time::Instant::now();
+diff --git a/crates/victory-gpu/src/streamline.rs b/crates/victory-gpu/src/streamline.rs
+index c630ad97..5ece7ed2 100644
+--- a/crates/victory-gpu/src/streamline.rs
++++ b/crates/victory-gpu/src/streamline.rs
+@@ -1288,6 +1288,11 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
+     let camera = up.camera;
+     let fail = |why: &str| {
+         FAILED.fetch_add(1, Relaxed);
++        // The card's memory past its budget: the frame-generation reserve grows on it, as on
++        // frame generation's own answer (it shrank to 512 MB while DLSS said this 7,598 times).
++        if why.contains("out of VRAM") {
++            FG_OUT_OF_VRAM.fetch_add(1, Relaxed);
++        }
+         tracing::warn!(id, "DLSS: the upscaling was not recorded: {why} (the output keeps what it had)");
+         false
+     };

@@ -1,0 +1,75 @@
+From a4dd8d8121d9bfc65370c73b8b68fa8241fa0414 Mon Sep 17 00:00:00 2001
+From: ALi <159044754+tshadofr@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 16:43:45 +0300
+Subject: [PATCH 146/156] Leila: a finished pipeline wakes only the threads
+ waiting for it
+
+---
+ crates/victory-gpu/src/pipeline/make.rs | 26 +++++++++++++++++--------
+ 1 file changed, 18 insertions(+), 8 deletions(-)
+
+diff --git a/crates/victory-gpu/src/pipeline/make.rs b/crates/victory-gpu/src/pipeline/make.rs
+index 3ead7863..ccec2adb 100644
+--- a/crates/victory-gpu/src/pipeline/make.rs
++++ b/crates/victory-gpu/src/pipeline/make.rs
+@@ -40,6 +40,7 @@ pub(crate) struct Pending {
+     /// Taken by a worker from the resolves' own line ([`Queue::resolves`]).
+     as_resolve: AtomicBool,
+     made: OnceLock<Option<HostPipeline>>,
++    completion: Completion,
+     /// What identifies it across runs (shader containers and state), and
+     /// whether a draw or dispatch has requested it yet.
+     key: String,
+@@ -230,6 +231,7 @@ impl Pending {
+             was_slow: AtomicBool::new(false),
+             as_resolve: AtomicBool::new(false),
+             made: OnceLock::new(),
++            completion: Completion::default(),
+             key: key.finalize().to_hex()[..32].to_owned(),
+             used: AtomicBool::new(false),
+             building: Mutex::new(()),
+@@ -277,9 +279,20 @@ impl Pending {
+                 }
+             }
+         }
+-        let (lock, done) = &DONE;
+-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+-        done.notify_all();
++        self.completion.notify();
++    }
++}
++
++#[derive(Default)]
++struct Completion {
++    lock: Mutex<()>,
++    done: Condvar,
++}
++
++impl Completion {
++    fn notify(&self) {
++        let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
++        self.done.notify_all();
+     }
+ }
+ 
+@@ -368,9 +381,6 @@ pub(crate) fn hashes(p: &Pending) -> String {
+     hashes.join("+")
+ }
+ 
+-/// Signalled whenever a worker has made a pipeline.
+-static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+-
+ /// What a frame waits for pipelines by default, in all (`VICTORY_PIPELINE_WAIT_MS`).
+ /// It was 500 ms: with about 36 pipelines compiling in 30 s of the
+ /// 2026-11-29 logs, some 20 frames took 300-990 ms. A draw dropped for a
+@@ -539,8 +549,8 @@ fn wait(p: &Pending, frame: u64) {
+         return;
+     }
+     let started = Instant::now();
+-    let (lock, done) = &DONE;
+-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
++    let done = &p.completion.done;
++    let mut held = p.completion.lock.lock().unwrap_or_else(|e| e.into_inner());
+     while p.made.get().is_none() && !p.put_off() {
+         let mut rest = left.saturating_sub(started.elapsed());
+         // Put off for memory while it waits: no more than the others wait.

@@ -1,8 +1,8 @@
-From feea7263e3249e5b786820b6efca337b305c1f0d Mon Sep 17 00:00:00 2001
+From 51329afec25f66ab100914bf280e880dec5da661 Mon Sep 17 00:00:00 2001
 From: ALi <159044754+tshadofr@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 12:35:15 +0300
-Subject: [PATCH 19/19] Leila: vehicles spawn on a PC, and more of the game in
- the mod menu
+Subject: [PATCH 019/156] Leila: vehicles spawn on a PC, and more of the game
+ in the mod menu
 
 Vehicles: the game's vehicle cheat asks for its model and lets the request go
 at once when the model is not loaded yet; on a PC, where models stream in
@@ -31,7 +31,7 @@ What an action said shows for four seconds and is gone after; no hint line.
  6 files changed, 607 insertions(+), 101 deletions(-)
 
 diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
-index df7a48d..327e49a 100644
+index df7a48d0..327e49a2 100644
 --- a/apps/victory/src/run.rs
 +++ b/apps/victory/src/run.rs
 @@ -347,7 +347,7 @@ pub fn run(
@@ -74,7 +74,7 @@ index df7a48d..327e49a 100644
 +    victory_hle::LeilaStatus { position: i.position, clock: i.clock, weather: i.weather, wanted: i.wanted }
 +}
 diff --git a/crates/victory-gpu/src/host/leila.rs b/crates/victory-gpu/src/host/leila.rs
-index 767fcc7..1985ee6 100644
+index 767fcc7e..1985ee69 100644
 --- a/crates/victory-gpu/src/host/leila.rs
 +++ b/crates/victory-gpu/src/host/leila.rs
 @@ -14,11 +14,11 @@
@@ -663,7 +663,7 @@ index 767fcc7..1985ee6 100644
          let pitch = (w as usize * 4).next_multiple_of(256);
          let out = paint(&view, DXGI_FORMAT_B8G8R8A8_UNORM, 1000, pitch).unwrap();
 diff --git a/crates/victory-gpu/src/host/menu.rs b/crates/victory-gpu/src/host/menu.rs
-index b73a10f..e1e8de8 100644
+index b73a10fa..e1e8de8c 100644
 --- a/crates/victory-gpu/src/host/menu.rs
 +++ b/crates/victory-gpu/src/host/menu.rs
 @@ -315,7 +315,7 @@ fn live(item: &Item) -> bool {
@@ -676,7 +676,7 @@ index b73a10f..e1e8de8 100644
      ON.get_or_init(|| AtomicBool::new(std::env::var_os("VICTORY_FPS_LINE").is_none_or(|v| v != "0")))
  }
 diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
-index e9f580f..21b5456 100644
+index e9f580f6..21b54562 100644
 --- a/crates/victory-gpu/src/lib.rs
 +++ b/crates/victory-gpu/src/lib.rs
 @@ -120,7 +120,7 @@ mod texback;
@@ -689,7 +689,7 @@ index e9f580f..21b5456 100644
  /// first thing, before the process's other allocations can fill [4 GiB, 2^37).
  #[cfg(windows)]
 diff --git a/crates/victory-hle/src/lib.rs b/crates/victory-hle/src/lib.rs
-index 421fb41..73b8456 100644
+index 421fb419..73b8456d 100644
 --- a/crates/victory-hle/src/lib.rs
 +++ b/crates/victory-hle/src/lib.rs
 @@ -17,7 +17,7 @@ mod image_watch;
@@ -702,7 +702,7 @@ index 421fb41..73b8456 100644
  
  pub mod modules;
 diff --git a/crates/victory-loader/src/leila_actions.rs b/crates/victory-loader/src/leila_actions.rs
-index 39d3f59..fcfa6d9 100644
+index 39d3f590..fcfa6d94 100644
 --- a/crates/victory-loader/src/leila_actions.rs
 +++ b/crates/victory-loader/src/leila_actions.rs
 @@ -436,6 +436,45 @@ pub enum Action {

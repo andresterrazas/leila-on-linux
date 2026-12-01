@@ -1,0 +1,195 @@
+From 6dba9bd68999e609a89bf55932f583d942e3e41c Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 19:08:19 +0000
+Subject: [PATCH 106/156] Leila: a CPU-written R8 plane is uploaded again only
+ when its bytes change (VICTORY_PLANE_SAME=0: by every list, every frame)
+
+Every single-level linear R8 texture the CPU writes counts as a "movie plane" (a video's frames are), and each list that used one filled an upload buffer with all of it at submission, changed or not. In a world cutscene a fifth of the submitting thread's samples were `fill_plane`; cutscene frames went from 48-69 ms to 33-43 ms in foxhound's measurement.
+
+Now a plane whose host copy was uploaded before is asked once a frame (`Staging::plane_unchanged`): the digest of all the memory the upload reads (`Staging::memory`, the same bytes `fill_plane` reads) is compared with the one of the last asking, and every list of the frame gets that answer. A changed plane is uploaded by each list that uses it, as before; the first asking never says "the same"; one that changed at four askings in a row (a video) is taken as changing for 30 frames without being read.
+
+A change is not missed: a write after the asking in the same frame differs from the stored digest at the next frame's asking and is uploaded then; `Staging::forget` resets the digest; and when no upload buffer could be had for a changed plane the digest is forgotten too, so the next asking does not find the memory "the same" with nothing uploaded for it. The log line counts the uploads left out.
+
+Tests: a_plane_is_left_out_only_when_its_bytes_are_those_of_the_last_asking, a_plane_that_changes_four_times_in_a_row_is_taken_as_changing_unread (the decision is a pure method of `Last`, so they need no device).
+
+Ported from foxhound (readmet3xt-lab) 4349ab5, adapted to this base: the decision moved into `Last::plane_asked` so it can be tested, and the digest is dropped when an upload buffer is refused.
+---
+ crates/victory-gpu/src/texture.rs | 140 ++++++++++++++++++++++++++++++
+ 1 file changed, 140 insertions(+)
+
+diff --git a/crates/victory-gpu/src/texture.rs b/crates/victory-gpu/src/texture.rs
+index d43fc458..b4643755 100644
+--- a/crates/victory-gpu/src/texture.rs
++++ b/crates/victory-gpu/src/texture.rs
+@@ -110,8 +110,65 @@ struct Last {
+     /// first checks, and after the hash found a change the guard had not
+     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
+     hot_until: u64,
++    /// Linear planes the CPU writes ([`Staging::movie_plane`]): the digest of
++    /// the memory at the last asking ([`Staging::plane_unchanged`]), the frame
++    /// of that asking and what it found, how many askings in a row found it
++    /// changed, and the frame until which it is taken as changing unasked.
++    plane: Option<Digest>,
++    plane_frame: u64,
++    plane_same: bool,
++    plane_changes: u32,
++    plane_trust_until: u64,
++}
++
++impl Last {
++    /// The asking of [`Staging::plane_unchanged`] in frame `frame`; `read`
++    /// digests the whole memory the plane is uploaded from (and is called
++    /// only when the answer is not known already).
++    fn plane_asked(&mut self, frame: u64, read: impl FnOnce() -> Digest) -> bool {
++        const VIDEO: u32 = 4;
++        const TRUST: u64 = 30;
++        if frame < self.plane_trust_until {
++            return false;
++        }
++        if self.plane.is_some() && self.plane_frame == frame {
++            return self.plane_same;
++        }
++        let now = read();
++        let same = self.plane == Some(now);
++        self.plane = Some(now);
++        self.plane_frame = frame;
++        self.plane_same = same;
++        if same {
++            self.plane_changes = 0;
++        } else {
++            self.plane_changes += 1;
++            if self.plane_changes >= VIDEO {
++                self.plane_changes = 0;
++                self.plane_trust_until = frame + TRUST;
++            }
++        }
++        same
++    }
++}
++
++/// Whether a linear plane the CPU writes is uploaded again only when its
++/// memory changed (`VICTORY_PLANE_SAME=0`: by every list that uses it, every
++/// frame, as before).
++///
++/// Every single-level linear R8 texture counts as such a plane (a video's
++/// frames are), and each list that used one filled an upload buffer with all
++/// of it when it was submitted, changed or not: a fifth of the submitting
++/// thread's samples in a world cutscene (no video) were `fill_plane`.
++fn plane_same() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_PLANE_SAME").is_none_or(|v| v != "0"))
+ }
+ 
++/// Since the start: uploads of such planes recorded, uploads left out as the
++/// memory was what the last asking found, and their bytes.
++static PLANES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
++
+ /// Frames a guarded texture is hashed at every check from its first check,
+ /// and after the hash found a change the guard did not see.
+ const HOT_FRAMES: u64 = 64;
+@@ -862,11 +919,30 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
+         let footprint = staging.footprints[0].Footprint;
+         let pitch = footprint.RowPitch as usize;
+         let bytes = pitch * staging.rows[0] as usize;
++        // Its memory is what it was when a list last recorded its upload:
++        // the host copy holds these bytes.
++        if plane_same() && staging.uploaded.load(Relaxed) && staging.plane_unchanged() {
++            let n = PLANES[1].fetch_add(1, Relaxed) + 1;
++            PLANES[2].fetch_add(bytes as u64, Relaxed);
++            if n == 1 || n.is_multiple_of(20_000) {
++                tracing::info!(
++                    left_out = n,
++                    mb = PLANES[2].load(Relaxed) >> 20,
++                    uploaded = PLANES[0].load(Relaxed),
++                    "linear planes the CPU writes: uploads left out as their memory had not changed (VICTORY_PLANE_SAME=0: all made)"
++                );
++            }
++            return;
++        }
++        PLANES[0].fetch_add(1, Relaxed);
+         let plane = staging.clone();
+         let Some(source) = list.plane_upload(bytes as u64, (at, len), move |dst| {
+             fill_plane(&plane.layout, at, len, dst, bytes, pitch);
+         }) else {
+             once!("no upload buffer for a CPU-written movie plane");
++            // This asking recorded what the memory is, but nothing was
++            // uploaded for it: the next asking must not find it "the same".
++            staging.plane_forget();
+             return;
+         };
+         record_upload(list, resource, texture, &staging, &source, 0);
+@@ -1454,6 +1530,29 @@ impl Staging {
+             && self.footprints[0].Footprint.Format == DXGI_FORMAT_R8_UNORM
+     }
+ 
++    /// Whether a linear plane's memory ([`Staging::movie_plane`]) is what the
++    /// asking before this one found, of an earlier frame ([`plane_same`]).
++    /// Asked once a frame: every list of the frame gets that answer, so a
++    /// plane that changes is uploaded by each list that uses it, as before.
++    /// One that changed at four askings in a row is a video: taken as
++    /// changing for the next 30 frames without reading it. The digest covers
++    /// all the memory the upload reads ([`Staging::memory`]).
++    fn plane_unchanged(&self) -> bool {
++        let frame = crate::frame::current();
++        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
++        last.plane_asked(frame, || {
++            let (at, len) = self.memory();
++            with_title(at as *const u8, len, digest)
++        })
++    }
++
++    /// Forgets what the last asking found ([`Staging::plane_unchanged`]).
++    fn plane_forget(&self) {
++        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
++        last.plane = None;
++        last.plane_trust_until = 0;
++    }
++
+     /// Returns the bytes of title memory read.
+     fn refresh_now(&self) -> usize {
+         let whole = std::time::Instant::now();
+@@ -2779,3 +2878,44 @@ mod allocation_costs {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod plane_tests {
++    use super::*;
++
++    #[test]
++    fn a_plane_is_left_out_only_when_its_bytes_are_those_of_the_last_asking() {
++        let mut last = Last::default();
++        let a = digest(&[1; 4096]);
++        let mut b_bytes = [1u8; 4096];
++        b_bytes[4095] = 2;
++        let b = digest(&b_bytes);
++        assert_ne!(a, b, "the last byte counts");
++        // The first asking never says "the same".
++        assert!(!last.plane_asked(10, || a));
++        // Later in the frame the answer is kept, the memory not read again.
++        assert!(!last.plane_asked(10, || panic!("read twice in a frame")));
++        assert!(last.plane_asked(11, || a));
++        assert!(last.plane_asked(11, || panic!("read twice in a frame")));
++        // A changed byte is found.
++        assert!(!last.plane_asked(12, || b));
++        assert!(last.plane_asked(13, || b));
++        assert!(!last.plane_asked(14, || a));
++    }
++
++    #[test]
++    fn a_plane_that_changes_four_times_in_a_row_is_taken_as_changing_unread() {
++        let mut last = Last::default();
++        for frame in 1..=4 {
++            let bytes = [frame as u8; 256];
++            assert!(!last.plane_asked(frame, || digest(&bytes)));
++        }
++        // Frames 5 to 33: changing, not read.
++        assert!(!last.plane_asked(5, || panic!("read while trusted")));
++        assert!(!last.plane_asked(33, || panic!("read while trusted")));
++        // Then read again; unchanged memory is found so.
++        let still = digest(&[9; 256]);
++        assert!(!last.plane_asked(34, || still));
++        assert!(last.plane_asked(35, || still));
++    }
++}

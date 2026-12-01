@@ -1,0 +1,86 @@
+From 7ed5bad7fe34295b0e4bef81b5477b5a354c8912 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 17:45:36 +0000
+Subject: [PATCH 045/156] Leila: waiting texture slots show gray with alpha 0
+ (VICTORY_NEUTRAL_ALPHA, default 0): blended smoke draws nothing instead of
+ gray squares
+
+A slot whose texture is not there yet shows a 1x1 gray stand-in. One descriptor serves every draw, so the stand-in cannot follow the draw's blend state, and with its alpha at 0x80 alpha-blended draws (exhaust smoke, particle atlases) drew flat gray squares while their texture was waiting. The alpha is now VICTORY_NEUTRAL_ALPHA (0 to 255, default 0): blended smoke draws nothing, opaque albedo still gets the gray colour (which is what keeps interiors from going black). The trade-off: a draw that tests the alpha (foliage, fences) drops the pixels while its texture is waiting. VICTORY_NEUTRAL_ALPHA=128 gives back the old stand-in.
+
+Tests: new unit test in descriptor::host (the switch parsed, the texel).
+---
+ crates/victory-gpu/src/descriptor/host.rs | 47 ++++++++++++++++++++++-
+ 1 file changed, 46 insertions(+), 1 deletion(-)
+
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 54ec64fa..58e17255 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -407,7 +407,37 @@ fn note_before(index: u32, was: u64, by: &'static str) {
+     }
+ }
+ 
+-/// A 1x1 gray texture, in the place of one that is not there yet.
++/// The alpha byte of the neutral stand-in (`VICTORY_NEUTRAL_ALPHA`, 0 to 255,
++/// default 0): its colour is gray (0x80) whatever it is.
++///
++/// A slot has one descriptor, which every draw reads, so the stand-in cannot
++/// be chosen by the blend state of the draw that samples it; the view format
++/// does not tell either (opaque albedo and particle atlases are both BC7).
++/// So one alpha serves all: 0 makes alpha-blended draws (exhaust smoke,
++/// particle atlases) draw nothing while their texture is not there, where the
++/// old 0x80 drew flat gray squares. Opaque albedo still gets the gray colour,
++/// which is what keeps interiors from going black. The trade-off: a draw that
++/// tests the alpha (foliage, fences) drops the pixels while its texture is
++/// waiting, and one that adds the colour with premultiplied alpha still adds
++/// the gray; 128 gives back the old stand-in.
++fn neutral_alpha() -> u8 {
++    static ALPHA: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
++    *ALPHA.get_or_init(|| parse_neutral_alpha(std::env::var("VICTORY_NEUTRAL_ALPHA").ok().as_deref()))
++}
++
++/// [`neutral_alpha`] from the variable: a number, larger ones capped at 255;
++/// anything else is the default, 0.
++fn parse_neutral_alpha(value: Option<&str>) -> u8 {
++    value.and_then(|v| v.trim().parse::<u32>().ok()).map_or(0, |n| n.min(255) as u8)
++}
++
++/// The stand-in's texel (R8G8B8A8): gray with the given alpha.
++fn neutral_texel(alpha: u8) -> [u8; 4] {
++    [0x80, 0x80, 0x80, alpha]
++}
++
++/// A 1x1 gray texture, in the place of one that is not there yet (with the
++/// alpha [`neutral_alpha`] gives).
+ fn neutral() -> Option<&'static ID3D12Resource> {
+     static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+     TEXTURE
+@@ -419,6 +449,7 @@ fn neutral() -> Option<&'static ID3D12Resource> {
+             // waited for before what it names goes.
+             unsafe {
+                 std::ptr::write_bytes(data, 0x80, 256);
++                std::ptr::copy_nonoverlapping(neutral_texel(neutral_alpha()).as_ptr(), data, 4);
+                 let mut made: Option<ID3D12Resource> = None;
+                 device
+                     .CreateCommittedResource(
+@@ -5850,6 +5881,20 @@ mod tests {
+         assert_eq!(view(1, 4, 0.0), (0, 2, 0.0));
+     }
+ 
++    /// The stand-in is gray; its alpha is 0 unless `VICTORY_NEUTRAL_ALPHA` says.
++    #[test]
++    fn the_neutral_stand_in_is_gray_and_transparent_by_default() {
++        assert_eq!(parse_neutral_alpha(None), 0);
++        assert_eq!(parse_neutral_alpha(Some("")), 0);
++        assert_eq!(parse_neutral_alpha(Some("junk")), 0);
++        assert_eq!(parse_neutral_alpha(Some("-1")), 0);
++        assert_eq!(parse_neutral_alpha(Some(" 128 ")), 128);
++        assert_eq!(parse_neutral_alpha(Some("255")), 255);
++        assert_eq!(parse_neutral_alpha(Some("9999")), 255);
++        assert_eq!(neutral_texel(parse_neutral_alpha(None)), [0x80, 0x80, 0x80, 0]);
++        assert_eq!(neutral_texel(128), [0x80; 4]);
++    }
++
+     /// 2D textures and arrays have a neutral stand-in, others a null view.
+     #[test]
+     fn a_texture_not_there_yet_has_a_neutral_stand_in() {

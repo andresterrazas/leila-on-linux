@@ -1,0 +1,821 @@
+From c0c82b08b224ca78e49ee90a7e904408e4f99873 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 01:44:07 +0000
+Subject: [PATCH 090/156] Leila: big copies in the card's memory are compared
+ only where written lately (VICTORY_LAZY_COMPARE_MB, VICTORY_LAZY_NARROW, off)
+
+The skinning passes declare the whole 174 MB constants heap written, through
+one view, in every submission: its card copy was compared in full after each
+of about 12 submissions a frame (2.2 GB of reads to find about 2.6 MB shaders
+wrote), and while flights were up nearly every constant fill from it counted as
+blocked and was planned onto the card.
+
+VICTORY_LAZY_COMPARE_MB=<MiB> (off by default): of a card copy at least that
+large a submission compares only the pieces found written in the last
+VICTORY_LAZY_HOT compares (64), the left-out pieces about to be sent up (their
+rehash is held back, so the compare still sees older shader writes), and the
+next VICTORY_LAZY_SWEEP (128) left-out pieces in turn. These compares keep their
+hashes; what they find is fetched and merged as before. A log line every 5 s
+counts the pieces.
+
+VICTORY_LAZY_NARROW=1 (needs the switch above, off by default): where steps wait
+for flights or are done on the card in flight order, such a copy counts as
+written only on its pieces written lately; refreshes still see every declared
+write. A piece shaders write for the first time reaches title memory when the
+sweep finds it, about two frames later; until then CPU steps read the title's
+own bytes there. Upstream measured card-step planning 7.4 -> 1.7 ms and frames
+4-6 % shorter (RTX 4070, native 1440p) with both on.
+
+The state machine (which pieces are compared, left pending, forced by a send,
+swept, or cooled off) is moved into State's methods so it has unit tests.
+
+Ported from upstream VIctory-NVIDIA PR #501 (ballsimulation), adapted to this
+base: host.rs hunks were placed by hand (the mod list, the compare mode, the
+found calls beside Leila's GPU-read-only check, the second flight-joining site).
+---
+ crates/victory-gpu/src/host.rs            | 157 +++++++-
+ crates/victory-gpu/src/host/card_steps.rs |   6 +-
+ crates/victory-gpu/src/host/lazy.rs       | 428 ++++++++++++++++++++++
+ 3 files changed, 568 insertions(+), 23 deletions(-)
+ create mode 100644 crates/victory-gpu/src/host/lazy.rs
+
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 27967ed3..196249b7 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -2711,9 +2711,19 @@ struct CardRange {
+     /// Looked at by `crate::picked`, and not declared: what is found changed
+     /// there was written through a view nobody declared. Not landed.
+     picked: bool,
++    /// Picked by [`lazy`]: compared and stored (mode 2), and what is found
++    /// tells `lazy` which pieces were written lately.
++    lazy: bool,
+ }
+ 
+ impl CardPlan {
++    /// [`lazy`] is told which of its pieces the compare found written.
++    fn lazy_found(&self, differs: &[u32]) {
++        for r in self.ranges.iter().filter(|r| r.lazy && r.compared) {
++            lazy::found(&r.shadow, &r.span, |p| differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)));
++        }
++    }
++
+     /// `crate::picked` is told where what it looked at changed, by the
+     /// compare's results.
+     fn picked_found(&self, differs: &[u32]) {
+@@ -3243,6 +3253,9 @@ struct Line {
+     /// The title memory the flights' shaders and texture readbacks may write
+     /// (address, end), in order and joined.
+     written: Vec<(usize, usize)>,
++    /// `written`, with big card copies' parts only where written lately
++    /// ([`lazy::narrow`]; empty when that is off): what steps wait for.
++    narrow: Vec<(usize, usize)>,
+     /// Host lists in the flights.
+     lists: usize,
+     /// The value signalled on the host's fence behind the last flight.
+@@ -3271,6 +3284,7 @@ unsafe impl Send for Line {}
+ static LINE: Mutex<Line> = Mutex::new(Line {
+     line: Vec::new(),
+     written: Vec::new(),
++    narrow: Vec::new(),
+     lists: 0,
+     target: 0,
+     settling: false,
+@@ -3286,6 +3300,33 @@ fn line() -> std::sync::MutexGuard<'static, Line> {
+     LINE.lock().unwrap_or_else(|e| e.into_inner())
+ }
+ 
++impl Line {
++    /// What steps of a submission wait for (or are done on the card for):
++    /// `written`, or with [`lazy::narrow`] its narrowed form.
++    fn blocking(&self) -> &Vec<(usize, usize)> {
++        if lazy::narrow() { &self.narrow } else { &self.written }
++    }
++
++    /// A flight's declared writes and texture read-backs join `written` (and
++    /// `narrow`).
++    fn joined(&mut self, back: &[Declared], textures: &[(usize, usize)]) {
++        join_ranges(&mut self.written, back.iter().flat_map(|(_, r)| r.iter().copied()).chain(textures.iter().copied()));
++        if lazy::narrow() {
++            let mut more: Vec<(usize, usize)> = textures.to_vec();
++            for (shadow, ranges) in back {
++                if lazy::on(shadow) {
++                    for &(from, to) in ranges {
++                        lazy::hot_within(shadow, from, to, &mut more);
++                    }
++                } else {
++                    more.extend(ranges.iter().copied());
++                }
++            }
++            join_ranges(&mut self.narrow, more);
++        }
++    }
++}
++
+ /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
+ pub(crate) const WHY_SYNC: usize = 2;
+ const WHY_CARD_DONE: usize = 3;
+@@ -3350,10 +3391,10 @@ fn flying() -> bool {
+ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
+     let (written, copies) = {
+         let line = line();
+-        if line.written.is_empty() {
++        if line.blocking().is_empty() {
+             return None;
+         }
+-        (line.written.clone(), card_steps::copies(&line))
++        (line.blocking().clone(), card_steps::copies(&line))
+     };
+     blocked_by(&written, runs, true).or_else(|| card_steps::copied_read(&copies, runs).then_some(WHY_READ))
+ }
+@@ -4636,6 +4677,7 @@ mod card_steps;
+ #[cfg(feature = "diagnostics")]
+ pub(crate) mod indirects;
+ mod font;
++mod lazy;
+ pub(crate) mod leila;
+ pub(crate) mod music;
+ pub(crate) mod aurora;
+@@ -5356,6 +5398,12 @@ impl Host {
+                         };
+                         // The same pieces in fewer passes (`rehash_runs`).
+                         let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
++                        // Pending pieces keep their hashes (`lazy`).
++                        let runs = if lazy::on(shadow) && !whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
++                            lazy::hold_back(shadow, runs)
++                        } else {
++                            runs
++                        };
+                         CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                         CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
+                         for run in runs {
+@@ -5397,10 +5445,36 @@ impl Host {
+                 }
+             }
+             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
++            let lazy_copy = twin && lazy::on(shadow);
++            let start = shadow.span().0 as usize;
+             for (from, to) in spans {
+                 let Some(span) = shadow.card_span(from, to) else {
+                     continue;
+                 };
++                if lazy_copy {
++                    // Only what `lazy` picks; the rest is left pending.
++                    for (i0, i1) in lazy::select(shadow, &span) {
++                        let (lo, hi) = (shadow.card_piece(&span, i0).0, shadow.card_piece(&span, i1 - 1).1);
++                        if lo >= hi {
++                            continue;
++                        }
++                        let span = shadow.card_run(lo, hi);
++                        let compared = u64::from(at + span.pieces) * 4 <= work.differs.2;
++                        plan.ranges.push(CardRange {
++                            shadow: shadow.clone(),
++                            declared: (start + lo, start + hi),
++                            span,
++                            at,
++                            compared,
++                            picked: false,
++                            lazy: true,
++                        });
++                        if compared {
++                            at += span.pieces;
++                        }
++                    }
++                    continue;
++                }
+                 let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
+                 plan.ranges.push(CardRange {
+                     shadow: shadow.clone(),
+@@ -5409,12 +5483,44 @@ impl Host {
+                     at,
+                     compared,
+                     picked: false,
++                    lazy: false,
+                 });
+                 if compared {
+                     at += span.pieces;
+                 }
+             }
+         }
++        // `lazy`: the pieces forced by a send and the sweep's next ones, of
++        // the copies declared or sent up here.
++        if lazy::min().is_some() {
++            let mut copies: Vec<&Arc<crate::shadow::Shadow>> = Vec::new();
++            for shadow in declared.iter().map(|d| &d.0).chain(plan._synced.iter()) {
++                if lazy::on(shadow)
++                    && shadow.card_sides().is_some_and(|(_, before, _)| before.is_some())
++                    && !copies.iter().any(|s| Arc::ptr_eq(s, shadow))
++                {
++                    copies.push(shadow);
++                }
++            }
++            for shadow in copies {
++                let start = shadow.span().0 as usize;
++                for span in lazy::sweep(shadow) {
++                    let compared = u64::from(at + span.pieces) * 4 <= work.differs.2;
++                    plan.ranges.push(CardRange {
++                        shadow: shadow.clone(),
++                        declared: (start + span.from as usize, start + span.to as usize),
++                        span,
++                        at,
++                        compared,
++                        picked: false,
++                        lazy: true,
++                    });
++                    if compared {
++                        at += span.pieces;
++                    }
++                }
++            }
++        }
+         for (shadow, from, len) in looked {
+             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
+             if let Some(span) = shadow.card_span(*from, from + len)
+@@ -5428,6 +5534,7 @@ impl Host {
+                     at,
+                     compared: true,
+                     picked: true,
++                    lazy: false,
+                 });
+                 at += span.pieces;
+             }
+@@ -5467,7 +5574,10 @@ impl Host {
+                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                         // (What is only looked at keeps its hashes: what
+                         // changed there is the next declared range's to land.)
+-                        card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
++                        // (the ones `lazy` picks keep what they find: a piece left out
++                        // keeps its old hashes, one compared takes new ones.)
++                        let mode = if r.lazy || flown && !r.picked { 2 } else { 1 };
++                        card_pass(list, &r.span, size as u32, r.at, mode);
+                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                     }
+                     crate::cardmeter::end(list, timed);
+@@ -5599,6 +5709,7 @@ impl Host {
+             for &(plan, behind) in plans {
+                 plan.picked_found(differs);
+                 plan.check_gpu_ro(differs);
++                plan.lazy_found(differs);
+                 let flags: Vec<(usize, u32, bool)> = plan
+                     .ranges
+                     .iter()
+@@ -5968,6 +6079,7 @@ impl Host {
+             let Line {
+                 line: items,
+                 written,
++                narrow,
+                 lists,
+                 settling,
+                 poke,
+@@ -5981,16 +6093,31 @@ impl Host {
+             landing.clear();
+             // What is still in the air, from the flights that are.
+             written.clear();
++            narrow.clear();
+             *lists = 0;
+             let mut ranges = Vec::new();
++            let mut narrowed = Vec::new();
+             for item in items.iter() {
+                 if let Late::Run(flight) = item {
+                     *lists += flight.order.len().max(1);
+                     ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
+                     ranges.extend(flight.texture_back_ranges.iter().copied());
++                    if lazy::narrow() {
++                        narrowed.extend(flight.texture_back_ranges.iter().copied());
++                        for (shadow, r) in &flight.back {
++                            if lazy::on(shadow) {
++                                for &(from, to) in r {
++                                    lazy::hot_within(shadow, from, to, &mut narrowed);
++                                }
++                            } else {
++                                narrowed.extend(r.iter().copied());
++                            }
++                        }
++                    }
+                 }
+             }
+             join_ranges(written, ranges);
++            join_ranges(narrow, narrowed);
+             *settling = false;
+             // The landed lists are reset, and what queues hold looked at,
+             // by the helper thread (they take locks a waiter may hold).
+@@ -6029,6 +6156,7 @@ impl Host {
+         let mut total = 0u64;
+         plan.picked_found(differs);
+         plan.check_gpu_ro(differs);
++        plan.lazy_found(differs);
+         for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
+             for p in 0..r.span.pieces {
+                 if r.compared && !torn::flagged(differs[(r.at + p) as usize]) {
+@@ -6226,14 +6354,8 @@ impl Host {
+         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
+         let most = {
+             let mut line = line();
+-            let Line { line: items, written, lists: flying, target, .. } = &mut *line;
+-            join_ranges(
+-                written,
+-                sent.back
+-                    .iter()
+-                    .flat_map(|(_, ranges)| ranges.iter().copied())
+-                    .chain(sent.texture_back_ranges.iter().copied()),
+-            );
++            line.joined(&sent.back, &sent.texture_back_ranges);
++            let Line { line: items, lists: flying, target, .. } = &mut *line;
+             *flying += order.len();
+             *target = *submitted;
+             items.push(Late::Run(Flight {
+@@ -6285,14 +6407,8 @@ impl Host {
+         let value = *submitted;
+         {
+             let mut line = line();
+-            let Line { line: items, written, lists: flying, target, .. } = &mut *line;
+-            join_ranges(
+-                written,
+-                sent.back
+-                    .iter()
+-                    .flat_map(|(_, ranges)| ranges.iter().copied())
+-                    .chain(sent.texture_back_ranges.iter().copied()),
+-            );
++            line.joined(&sent.back, &sent.texture_back_ranges);
++            let Line { line: items, lists: flying, target, .. } = &mut *line;
+             *flying += 1;
+             *target = *submitted;
+             items.push(Late::Run(Flight {
+@@ -6352,6 +6468,7 @@ impl Host {
+                 }
+                 line.settling = true;
+                 line.written.clear();
++                line.narrow.clear();
+                 line.lists = 0;
+                 std::mem::take(&mut line.line)
+             };
+@@ -6564,7 +6681,7 @@ impl Host {
+                 // Only until the flights that may write what is read have
+                 // landed: their copy-back's end, not the card's other work.
+                 relay_wait(why, |line| {
+-                    blocked_by(&line.written, runs, false).is_none() && !card_steps::copied_read(&card_steps::copies(line), runs)
++                    blocked_by(line.blocking(), runs, false).is_none() && !card_steps::copied_read(&card_steps::copies(line), runs)
+                 });
+             } else {
+                 self.settle(&mut submitted, why);
+diff --git a/crates/victory-gpu/src/host/card_steps.rs b/crates/victory-gpu/src/host/card_steps.rs
+index 7c4078bc..f690be24 100644
+--- a/crates/victory-gpu/src/host/card_steps.rs
++++ b/crates/victory-gpu/src/host/card_steps.rs
+@@ -580,7 +580,7 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
+     if first + 1 == runs.len() {
+         return None;
+     }
+-    let written = line().written.clone();
++    let written = line().blocking().clone();
+     blocked_by(&written, runs, false)?;
+     let (does, steps) = does_of(&written, runs);
+     let mut behind = None;
+@@ -775,10 +775,10 @@ impl Host {
+         }
+         let (written, copies) = {
+             let line = line();
+-            if line.written.is_empty() {
++            if line.blocking().is_empty() {
+                 return None;
+             }
+-            (line.written.clone(), copies(&line))
++            (line.blocking().clone(), copies(&line))
+         };
+         blocked_by(&written, runs, false)?;
+         let taken = if copied_read(&copies, runs) {
+diff --git a/crates/victory-gpu/src/host/lazy.rs b/crates/victory-gpu/src/host/lazy.rs
+new file mode 100644
+index 00000000..fa8e8af0
+--- /dev/null
++++ b/crates/victory-gpu/src/host/lazy.rs
+@@ -0,0 +1,428 @@
++//! Fewer compares of big copies in the card's memory (`VICTORY_LAZY_COMPARE_MB=<MiB>`,
++//! off by default).
++//!
++//! A copy whose shader writes are declared is compared on the card after
++//! every submission, every declared piece. For the constants heap
++//! (174 MB) that is 2.2 GB of the card's reads a frame to find about
++//! 2.6 MB that shaders wrote. With this switch, of a copy at least that
++//! large, a submission compares only:
++//!
++//! - the pieces found written lately ("hot", for `VICTORY_LAZY_HOT`
++//!   compares, 64 by default, after the last time one was found written);
++//! - the pieces about to be sent up that were left out of a compare since
++//!   their last one ("forced": they are not hashed again when sent, so the
++//!   compare still sees what shaders wrote there before);
++//! - the next `VICTORY_LAZY_SWEEP` pieces (128 by default) of those left
++//!   out, in turn, so a piece written for the first time is found within a
++//!   sweep of the copy.
++//!
++//! The other declared pieces are left out and marked pending; their hashes
++//! stay as they were, so what shaders wrote there is found when the sweep
++//! or a send reaches them. These compares store the hashes they make
++//! (mode 2), so a piece the CPU sent up and nothing wrote is not found
++//! again. What is found is fetched and merged as before: a merge takes only
++//! the bytes that differ from the CPU's side, so a piece found that nothing
++//! wrote costs a fetch and nothing else. Left out: shader bytes in a 4 KiB
++//! page that the CPU sends up before the piece's compare are lost.
++
++use std::collections::HashMap;
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{Mutex, OnceLock};
++
++use crate::shadow::{CardSpan, Shadow};
++
++/// The smallest copy (bytes) taken this way, if on.
++pub(super) fn min() -> Option<u64> {
++    static MIN: OnceLock<Option<u64>> = OnceLock::new();
++    *MIN.get_or_init(|| {
++        let mb = std::env::var("VICTORY_LAZY_COMPARE_MB").ok()?.trim().parse::<u64>().ok().filter(|&mb| mb > 0)?;
++        tracing::info!(
++            mb,
++            hot = hot_life(),
++            sweep = sweep_len(),
++            "copies in the card's memory this large are compared only where written lately, before a send, and in a sweep \
++             (VICTORY_LAZY_COMPARE_MB)"
++        );
++        Some(mb << 20)
++    })
++}
++
++fn hot_life() -> u8 {
++    static N: OnceLock<u8> = OnceLock::new();
++    *N.get_or_init(|| std::env::var("VICTORY_LAZY_HOT").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(64))
++}
++
++fn sweep_len() -> usize {
++    static N: OnceLock<usize> = OnceLock::new();
++    *N.get_or_init(|| std::env::var("VICTORY_LAZY_SWEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(128))
++}
++
++/// Whether what flights may write of such a copy counts, for the steps that
++/// wait for flights or are done on the card in their order, as only its
++/// pieces written lately (`VICTORY_LAZY_NARROW=1`, with
++/// `VICTORY_LAZY_COMPARE_MB`). The skinning passes declare the whole
++/// constants heap written; every constant read of it then waited or was
++/// done on the card (5.5 ms a frame of planning on the submitting thread).
++/// A piece written for the first time is read as the title has it until the
++/// sweep finds it, as its write-back is late until then anyway.
++pub(super) fn narrow() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = min().is_some() && std::env::var_os("VICTORY_LAZY_NARROW").is_some_and(|v| v == "1");
++        if on {
++            tracing::info!("flights' writes to big card copies count only where written lately (VICTORY_LAZY_NARROW)");
++        }
++        on
++    })
++}
++
++/// Of the title range `[from, to)` of `shadow`: the parts in pieces written
++/// lately, as title ranges.
++pub(super) fn hot_within(shadow: &Shadow, from: usize, to: usize, out: &mut Vec<(usize, usize)>) {
++    let start = shadow.span().0 as usize;
++    let len = shadow.span().1 as usize;
++    let (lo, hi) = (from.max(start) - start, to.min(start + len).saturating_sub(start));
++    if lo >= hi {
++        return;
++    }
++    let (first, last) = (shadow.card_piece_of(lo), shadow.card_piece_of(hi - 1));
++    let states = STATES.lock().unwrap_or_else(|e| e.into_inner());
++    let Some(state) = states.as_ref().and_then(|s| s.get(&shadow.id())) else {
++        return;
++    };
++    for piece in first..=last {
++        if state.hot.get(piece as usize).is_some_and(|&h| h > 0) {
++            let (a, b) = piece_offsets(shadow, piece);
++            let (a, b) = (a.max(lo) + start, b.min(hi) + start);
++            match out.last_mut() {
++                // (`out` may hold other ranges already, above this one: the
++                // callers sort and join after.)
++                Some(last) if last.0 <= a && last.1 >= a => last.1 = last.1.max(b),
++                _ => out.push((a, b)),
++            }
++        }
++    }
++}
++
++/// Whether `shadow` is compared this way.
++pub(super) fn on(shadow: &Shadow) -> bool {
++    min().is_some_and(|min| shadow.span().1 >= min)
++}
++
++#[derive(Default)]
++struct State {
++    /// Per piece: compares left while it counts as written lately.
++    hot: Vec<u8>,
++    /// Per piece: left out of a compare since it was last compared.
++    pending: Vec<bool>,
++    /// Per piece: pending and sent up without being hashed again.
++    forced: Vec<bool>,
++    cursor: usize,
++}
++
++impl State {
++    fn sized(&mut self, pieces: usize) {
++        if self.hot.len() < pieces {
++            self.hot.resize(pieces, 0);
++            self.pending.resize(pieces, false);
++            self.forced.resize(pieces, false);
++        }
++    }
++
++    /// A send is about to hash pieces `first..first + count`: the pending ones are not
++    /// (they are forced into this submission's compare); the others are `kept`.
++    fn hold_back(&mut self, first: u32, count: u32, kept: &mut Vec<u32>) {
++        for piece in first..first + count {
++            let p = piece as usize;
++            if self.pending.get(p).copied().unwrap_or(false) {
++                self.forced[p] = true;
++            } else {
++                kept.push(piece);
++            }
++        }
++    }
++
++    /// Of a declared span (`count` pieces from `first`): the runs `[i0, i1)` by index in
++    /// the span of the pieces to compare now (written lately or forced), how many pieces
++    /// that is, and how many were left out (marked pending).
++    fn select(&mut self, first: u32, count: u32) -> (Vec<(u32, u32)>, u64, u64) {
++        let mut out: Vec<(u32, u32)> = Vec::new();
++        let (mut now, mut left) = (0u64, 0u64);
++        for i in 0..count {
++            let p = (first + i) as usize;
++            let Some(&hot) = self.hot.get(p) else {
++                continue;
++            };
++            if hot > 0 || self.forced[p] {
++                self.pending[p] = false;
++                self.forced[p] = false;
++                now += 1;
++                match out.last_mut() {
++                    Some(last) if last.1 == i => last.1 = i + 1,
++                    _ => out.push((i, i + 1)),
++                }
++            } else {
++                self.pending[p] = true;
++                left += 1;
++            }
++        }
++        (out, now, left)
++    }
++
++    /// The forced pieces still pending, then the next `limit` pending pieces from the
++    /// cursor; and how many of each.
++    fn sweep(&mut self, limit: usize) -> (Vec<u32>, usize, usize) {
++        let n = self.pending.len();
++        let mut out = Vec::new();
++        for p in 0..n {
++            if self.forced[p] {
++                self.forced[p] = false;
++                self.pending[p] = false;
++                out.push(p as u32);
++            }
++        }
++        let forced = out.len();
++        let (mut taken, mut looked) = (0, 0);
++        while taken < limit && looked < n {
++            let p = self.cursor % n.max(1);
++            self.cursor = (p + 1) % n.max(1);
++            looked += 1;
++            if self.pending[p] {
++                self.pending[p] = false;
++                out.push(p as u32);
++                taken += 1;
++            }
++        }
++        (out, forced, taken)
++    }
++
++    /// Compared pieces `first..first + count` were found written (`flagged`, by index) or
++    /// not: a piece found stays hot for `life` compares. Returns how many were found.
++    fn found(&mut self, first: u32, count: u32, life: u8, flagged: impl Fn(u32) -> bool) -> u64 {
++        let mut hits = 0;
++        for i in 0..count {
++            let p = (first + i) as usize;
++            let Some(hot) = self.hot.get_mut(p) else {
++                continue;
++            };
++            if flagged(i) {
++                *hot = life;
++                hits += 1;
++            } else {
++                *hot = hot.saturating_sub(1);
++            }
++        }
++        hits
++    }
++}
++
++static STATES: Mutex<Option<HashMap<u64, State>>> = Mutex::new(None);
++
++/// Since the last line: pieces compared (hot, forced, swept), left out, found.
++static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
++
++fn with<R>(shadow: &Shadow, f: impl FnOnce(&mut State) -> R) -> R {
++    let pieces = pieces_of(shadow);
++    let mut states = STATES.lock().unwrap_or_else(|e| e.into_inner());
++    let state = states.get_or_insert_with(HashMap::new).entry(shadow.id()).or_default();
++    state.sized(pieces);
++    f(state)
++}
++
++/// How many pieces the copy has (piece 0 holds offset 0).
++fn pieces_of(shadow: &Shadow) -> usize {
++    let len = shadow.span().1 as usize;
++    if len == 0 { 0 } else { shadow.card_piece_of(len - 1) as usize + 1 }
++}
++
++/// The offsets of the copy's piece `piece`.
++fn piece_offsets(shadow: &Shadow, piece: u32) -> (usize, usize) {
++    let full = shadow.card_run(0, usize::MAX);
++    shadow.card_piece(&full, piece - full.first)
++}
++
++/// Contiguous runs of the sorted, unique `pieces`, as spans of the copy.
++fn runs_of(shadow: &Shadow, pieces: &[u32]) -> Vec<CardSpan> {
++    let mut out = Vec::new();
++    let mut i = 0;
++    while i < pieces.len() {
++        let mut j = i + 1;
++        while j < pieces.len() && pieces[j] == pieces[j - 1] + 1 {
++            j += 1;
++        }
++        let lo = piece_offsets(shadow, pieces[i]).0;
++        let hi = piece_offsets(shadow, pieces[j - 1]).1;
++        if lo < hi {
++            out.push(shadow.card_run(lo, hi));
++        }
++        i = j;
++    }
++    out
++}
++
++/// The hash passes after a send: of `runs`, the pending pieces are left
++/// out (and forced into this submission's compare).
++pub(super) fn hold_back(shadow: &Shadow, runs: Vec<CardSpan>) -> Vec<CardSpan> {
++    let mut kept: Vec<u32> = with(shadow, |state| {
++        let mut kept = Vec::new();
++        for run in &runs {
++            state.hold_back(run.first, run.pieces, &mut kept);
++        }
++        kept
++    });
++    kept.sort_unstable();
++    kept.dedup();
++    runs_of(shadow, &kept)
++}
++
++/// Of a declared `span` of the copy: the runs `[i0, i1)` of its pieces (by
++/// index in the span) to compare now; the others are marked pending.
++pub(super) fn select(shadow: &Shadow, span: &CardSpan) -> Vec<(u32, u32)> {
++    with(shadow, |state| {
++        let (out, now, left) = state.select(span.first, span.pieces);
++        STATS[0].fetch_add(now, Ordering::Relaxed);
++        STATS[3].fetch_add(left, Ordering::Relaxed);
++        out
++    })
++}
++
++/// After the declared spans: the copy's forced pieces still pending, and the
++/// next pending pieces of the sweep, as spans to compare now.
++pub(super) fn sweep(shadow: &Shadow) -> Vec<CardSpan> {
++    let pieces: Vec<u32> = with(shadow, |state| {
++        let (out, forced, taken) = state.sweep(sweep_len());
++        STATS[1].fetch_add(forced as u64, Ordering::Relaxed);
++        STATS[2].fetch_add(taken as u64, Ordering::Relaxed);
++        out
++    });
++    let mut pieces = pieces;
++    pieces.sort_unstable();
++    pieces.dedup();
++    runs_of(shadow, &pieces)
++}
++
++/// A compared piece of the copy was found written (`flagged`) or not.
++pub(super) fn found(shadow: &Shadow, span: &CardSpan, flagged: impl Fn(u32) -> bool) {
++    let life = hot_life();
++    let mut hits = 0;
++    with(shadow, |state| hits = state.found(span.first, span.pieces, life, flagged));
++    STATS[4].fetch_add(hits, Ordering::Relaxed);
++    log();
++}
++
++fn log() {
++    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
++    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
++    let now = std::time::Instant::now();
++    if last.is_some_and(|t| now.duration_since(t).as_secs() < 5) {
++        return;
++    }
++    let first = last.is_none();
++    *last = Some(now);
++    if first {
++        return;
++    }
++    let [hot, forced, swept, left, found] = std::array::from_fn(|i| STATS[i].swap(0, Ordering::Relaxed));
++    let hot_now: usize = STATES
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .as_ref()
++        .map_or(0, |s| s.values().map(|s| s.hot.iter().filter(|&&h| h > 0).count()).sum());
++    tracing::info!(
++        hot,
++        forced,
++        swept,
++        left,
++        found,
++        hot_now,
++        "lazy compares in the last 5 s (VICTORY_LAZY_COMPARE_MB): pieces compared as written lately, before a send, in the \
++         sweep; left out; found written; written lately now"
++    );
++}
++
++#[cfg(test)]
++mod tests {
++    use super::State;
++
++    fn state(pieces: usize) -> State {
++        let mut s = State::default();
++        s.sized(pieces);
++        s
++    }
++
++    #[test]
++    fn only_pieces_written_lately_are_compared_and_the_rest_are_left_pending() {
++        let mut s = state(8);
++        // Pieces 2 and 3 are found written (hot for 2 compares), 6 too.
++        s.found(0, 8, 2, |i| matches!(i, 2 | 3 | 6));
++        let (runs, now, left) = s.select(0, 8);
++        assert_eq!(runs, [(2, 4), (6, 7)]);
++        assert_eq!((now, left), (3, 5));
++        assert_eq!(s.pending, [true, true, false, false, true, true, false, true]);
++        // Nothing found: they cool off after `life` compares, one at a time.
++        s.found(0, 8, 2, |_| false);
++        assert_eq!(s.select(0, 8).0, [(2, 4), (6, 7)], "still hot after one compare");
++        s.found(0, 8, 2, |_| false);
++        assert_eq!(s.select(0, 8).0, [], "cold after two");
++        assert!(s.pending.iter().all(|&p| p));
++    }
++
++    #[test]
++    fn a_span_inside_the_copy_is_numbered_from_its_own_first_piece() {
++        let mut s = state(8);
++        s.found(0, 8, 3, |i| i == 5);
++        // Declared span: pieces 4..8, so index 1 is piece 5.
++        let (runs, now, left) = s.select(4, 4);
++        assert_eq!((runs, now, left), (vec![(1, 2)], 1, 3));
++        // A span past the copy's pieces is ignored.
++        assert_eq!(s.select(8, 4), (vec![], 0, 0));
++    }
++
++    #[test]
++    fn a_pending_piece_is_not_hashed_by_a_send_and_is_compared_after_it() {
++        let mut s = state(6);
++        s.select(0, 6); // all cold: all pending
++        let mut kept = Vec::new();
++        s.hold_back(0, 6, &mut kept);
++        assert!(kept.is_empty(), "every piece was pending: none is hashed");
++        assert!(s.forced.iter().all(|&f| f));
++        // After the declared spans, the forced pieces are compared, and are no longer pending.
++        let (pieces, forced, taken) = s.sweep(0);
++        assert_eq!((pieces, forced, taken), (vec![0, 1, 2, 3, 4, 5], 6, 0));
++        assert!(s.pending.iter().all(|&p| !p) && s.forced.iter().all(|&f| !f));
++        // A piece that is not pending is hashed as usual.
++        let mut kept = Vec::new();
++        s.hold_back(2, 3, &mut kept);
++        assert_eq!(kept, [2, 3, 4]);
++    }
++
++    #[test]
++    fn the_sweep_takes_the_pending_pieces_in_turn_until_all_were_looked_at() {
++        let mut s = state(10);
++        s.select(0, 10);
++        let mut seen = Vec::new();
++        for _ in 0..4 {
++            let (pieces, forced, taken) = s.sweep(3);
++            assert_eq!(forced, 0);
++            assert_eq!(taken, pieces.len());
++            seen.extend(pieces);
++        }
++        // 3 + 3 + 3 + 1 of the 10 pending pieces, each once, in order.
++        assert_eq!(seen, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
++        assert_eq!(s.sweep(3).0, [], "nothing is pending any more");
++        // A piece left out again is found by the next lap.
++        s.select(7, 1);
++        assert_eq!(s.sweep(3).0, [7]);
++    }
++
++    #[test]
++    fn found_counts_the_pieces_written_and_a_piece_found_again_is_hot_again() {
++        let mut s = state(4);
++        assert_eq!(s.found(0, 4, 5, |i| i % 2 == 0), 2);
++        assert_eq!(s.hot, [5, 0, 5, 0]);
++        s.found(0, 4, 5, |i| i == 1);
++        assert_eq!(s.hot, [4, 5, 4, 0]);
++        // Pieces past what the state holds are skipped.
++        assert_eq!(s.found(2, 6, 5, |_| true), 2);
++    }
++}
+\ No newline at end of file

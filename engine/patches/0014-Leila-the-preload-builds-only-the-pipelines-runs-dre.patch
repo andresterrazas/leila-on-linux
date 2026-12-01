@@ -1,9 +1,9 @@
-From 30d601fb2ef26abbc24827084cc60886ed4085a4 Mon Sep 17 00:00:00 2001
+From 0979b7c510925fcc6c9f573c531ba2104ee030d8 Mon Sep 17 00:00:00 2001
 From: ALi <159044754+tshadofr@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 03:42:29 +0300
-Subject: [PATCH 14/19] =?UTF-8?q?=EF=BB=BFLeila:=20the=20preload=20builds?=
- =?UTF-8?q?=20only=20the=20pipelines=20runs=20drew=20with=20while=20loadin?=
- =?UTF-8?q?g?=
+Subject: [PATCH 014/156] =?UTF-8?q?=EF=BB=BFLeila:=20the=20preload=20build?=
+ =?UTF-8?q?s=20only=20the=20pipelines=20runs=20drew=20with=20while=20loadi?=
+ =?UTF-8?q?ng?=
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
@@ -19,7 +19,7 @@ VICTORY_PRELOAD_ALL=1: all of them, as before.
  1 file changed, 6 insertions(+), 1 deletion(-)
 
 diff --git a/apps/victory/src/main.rs b/apps/victory/src/main.rs
-index b7ee76f..8c11981 100644
+index b7ee76fd..8c11981f 100644
 --- a/apps/victory/src/main.rs
 +++ b/apps/victory/src/main.rs
 @@ -492,7 +492,12 @@ fn main() -> Result<()> {

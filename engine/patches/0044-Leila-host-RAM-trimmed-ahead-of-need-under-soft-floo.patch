@@ -1,0 +1,435 @@
+From 86c116fa88c141c498e6a058dbef9b0b4c9e59d2 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 17:45:36 +0000
+Subject: [PATCH 044/156] Leila: host RAM trimmed ahead of need under soft
+ floors, idle title windows capped, the biggest of the longest idle let go
+ first
+
+- Under a soft floor of free memory (VICTORY_RAM_SOFT_FLOOR_MB, 3072) or of commit (VICTORY_COMMIT_SOFT_FLOOR_MB, 6144) the sweep runs the commit-pressure release once a second, at most 768 MB a time, logged: windows of title memory idle 2 s, host copies of textures idle 5 to 10 s, so a texture drawn a moment ago stays. 0 turns a floor off, VICTORY_RAM_TRIM=0 both.
+- Idle windows of title memory over VICTORY_SHADOW_CAP_MB (5120, 0: no cap) go, the longest idle first, down to the cap, whatever the idle time says of free memory (5 s at most). In a log their bytes grew from 4.7 to 6.6 GB in 100 s of a world load with their count steady, on a PC with 240 MB free.
+- Host copies of textures let go under pressure, and slot eviction, take the longest idle band (5 s) first and the biggest copy first within a band: a few big copies free the need with fewer slots made again.
+
+Needs the compile-admission and commit-relief patches (memguard.rs).
+
+Tests: new unit tests (the windows over the cap, the idle time of a soft trim, the order of the copies let go).
+---
+ crates/victory-gpu/src/host.rs     |   3 +
+ crates/victory-gpu/src/memguard.rs | 160 ++++++++++++++++++++++++++++-
+ crates/victory-gpu/src/resource.rs |  60 +++++++++--
+ crates/victory-gpu/src/shadow.rs   |  47 ++++++++-
+ 4 files changed, 255 insertions(+), 15 deletions(-)
+
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 698d6a41..e4f4e37b 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -454,6 +454,9 @@ fn sweep() {
+     #[cfg(feature = "diagnostics")]
+     crate::book::check();
+     crate::residency::refresh();
++    // Free memory under its soft floor: let go ahead of need, not only when
++    // a compile is short of commit.
++    crate::memguard::trim_ahead();
+     if crate::residency::pressured() {
+         trim_spare_chunks();
+     }
+diff --git a/crates/victory-gpu/src/memguard.rs b/crates/victory-gpu/src/memguard.rs
+index 89bad2d4..9ce499c3 100644
+--- a/crates/victory-gpu/src/memguard.rs
++++ b/crates/victory-gpu/src/memguard.rs
+@@ -291,6 +291,15 @@ pub(crate) fn relief_epoch() -> u64 {
+     RELIEF_EPOCH.load(Ordering::Relaxed)
+ }
+ 
++/// Whether the host copies of textures asked for are for a trim ahead of need.
++static TEXTURE_SOFT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// Whether the host copies of textures asked for are for a soft trim; call
++/// after [`take_texture_relief`].
++pub(crate) fn take_texture_relief_soft() -> bool {
++    TEXTURE_SOFT.swap(false, Ordering::Relaxed)
++}
++
+ /// Whether the sweep is asked to let go of host copies of textures now.
+ pub(crate) fn relief_asked() -> bool {
+     TEXTURE_RELIEF.load(Ordering::Relaxed) > 0
+@@ -335,6 +344,15 @@ fn trimmed(what: &'static str, count: u64, bytes: u64, asked: u64) {
+ /// go: asked for, not counted). A response a moment after another returns 0:
+ /// the caller looks at the figures again anyway.
+ pub(crate) fn relieve(short: u64) -> u64 {
++    relieve_as(short, false)
++}
++
++/// [`relieve`], for a trim ahead of need (`soft`: free memory is under its
++/// soft floor, no compile waits): gentler. It asks for no more than
++/// `SOFT_MOST`, takes copies of windows idle for `SOFT_SHADOW_IDLE_MS`, and
++/// asks the sweep for host copies of textures idle for at least
++/// `SOFT_TEXTURE_IDLE_MS` (`crate::resource::relief_idle_ms`).
++fn relieve_as(short: u64, soft: bool) -> u64 {
+     if !relief_on() {
+         return 0;
+     }
+@@ -346,7 +364,7 @@ pub(crate) fn relieve(short: u64) -> u64 {
+     {
+         return 0;
+     }
+-    let asked = relief_target(short);
++    let asked = if soft { relief_target(short).min(SOFT_MOST) } else { relief_target(short) };
+     let left = std::cell::Cell::new(asked);
+     let mut total = 0u64;
+     let mut take = |what: &'static str, bytes: u64| {
+@@ -361,13 +379,20 @@ pub(crate) fn relieve(short: u64) -> u64 {
+         take("texture staging buffers", crate::texture::let_go_pressed());
+     }
+     if left.get() > 0 {
+-        take("copies of windows of title memory", crate::shadow::let_go_pressed(left.get()));
++        let (idle_ms, frames) = if soft { (SOFT_SHADOW_IDLE_MS, 4) } else { (250, 1) };
++        take("copies of windows of title memory", crate::shadow::let_go_pressed(left.get(), idle_ms, frames));
+     }
+     let left = left.get();
+     if left > 0 {
+         // The sweep of the thread that submits takes these (at its next
+         // look, which this makes come at once).
+-        TEXTURE_RELIEF.fetch_max(left, Ordering::Relaxed);
++        let before = TEXTURE_RELIEF.fetch_max(left, Ordering::Relaxed);
++        // A hard response is never made gentler by a soft one asked before it.
++        if !soft {
++            TEXTURE_SOFT.store(false, Ordering::Relaxed);
++        } else if before == 0 {
++            TEXTURE_SOFT.store(true, Ordering::Relaxed);
++        }
+     }
+     if total > 0 {
+         RELIEF_TOTAL.fetch_add(total, Ordering::Relaxed);
+@@ -385,6 +410,107 @@ pub(crate) fn relieve(short: u64) -> u64 {
+     total
+ }
+ 
++// Trimming ahead of need.
++//
++// The relief above waits for a compile to be short of commit. The title
++// itself takes 26 to 29 GB of a 31 GB PC, and during a world load free
++// physical memory fell to 240 MB with 4 to 5 GB of host copies of title
++// memory and 2.5 GB of host copies of textures idle behind it, so the
++// system trimmed the process's working set instead. Here the same release
++// runs when free physical memory, or commit, is under a soft floor, from the
++// submitting thread's sweep, at most once a second.
++
++/// The soft floors named by `VICTORY_RAM_SOFT_FLOOR_MB` (default 3072) and
++/// `VICTORY_COMMIT_SOFT_FLOOR_MB` (default 6144); 0 turns a check off, and
++/// `VICTORY_RAM_TRIM=0` both.
++pub(crate) fn soft_floors_of(physical_mb: Option<&str>, commit_mb: Option<&str>) -> Floors {
++    let mb = |v: Option<&str>, default: u64| {
++        v.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default).min(1 << 20).saturating_mul(1 << 20)
++    };
++    Floors { physical: mb(physical_mb, 3072), commit: mb(commit_mb, 6144) }
++}
++
++/// The most one trim ahead of need asks for.
++const SOFT_MOST: u64 = 768 << 20;
++/// How long a copy of a window of title memory has been idle to go in a trim
++/// ahead of need (milliseconds).
++const SOFT_SHADOW_IDLE_MS: u64 = 2_000;
++/// The least idle time of a host copy of a texture in a trim ahead of need.
++pub(crate) const SOFT_TEXTURE_IDLE_MS: u64 = 5_000;
++/// The least between two trims ahead of need (milliseconds).
++const SOFT_GAP_MS: u64 = 1_000;
++
++/// The bytes under the soft floors: the greater of the physical and the
++/// commit shortfall. 0 where nothing is short or the figures are unknown.
++pub(crate) fn soft_shortfall(figures: Option<Figures>, soft: Floors) -> u64 {
++    let Some(f) = figures else {
++        return 0;
++    };
++    let under = |floor: u64, free: u64| if floor > 0 { floor.saturating_sub(free) } else { 0 };
++    under(soft.physical, f.free_physical).max(under(soft.commit, f.free_commit))
++}
++
++/// Whether a trim ahead of need may run at `now` (milliseconds), the last
++/// one having run at `last` (0: none yet).
++pub(crate) fn soft_gap_over(last: u64, now: u64) -> bool {
++    last == 0 || now >= last.saturating_add(SOFT_GAP_MS)
++}
++
++fn soft_floors() -> Floors {
++    static FLOORS: std::sync::OnceLock<Floors> = std::sync::OnceLock::new();
++    *FLOORS.get_or_init(|| {
++        if std::env::var_os("VICTORY_RAM_TRIM").is_some_and(|v| v == "0") {
++            return Floors { physical: 0, commit: 0 };
++        }
++        let floors = soft_floors_of(
++            std::env::var("VICTORY_RAM_SOFT_FLOOR_MB").ok().as_deref(),
++            std::env::var("VICTORY_COMMIT_SOFT_FLOOR_MB").ok().as_deref(),
++        );
++        tracing::info!(
++            physical_mb = floors.physical >> 20,
++            commit_mb = floors.commit >> 20,
++            "memory trim ahead of need: under these soft floors of free memory the layer lets go of what it can make again, at most once a second (VICTORY_RAM_SOFT_FLOOR_MB, VICTORY_COMMIT_SOFT_FLOOR_MB; 0 turns a check off, VICTORY_RAM_TRIM=0 both)"
++        );
++        floors
++    })
++}
++
++/// Called from the submitting thread's sweep: if free physical memory or
++/// commit is under its soft floor, runs the release of [`relieve`] for the
++/// bytes short (and a margin, at most `SOFT_MOST`), at most once a second;
++/// each trim is said in the log as `relieve`'s are. The host copies of
++/// textures are asked of the sweep that follows. Returns the bytes let go on
++/// this thread.
++pub(crate) fn trim_ahead() -> u64 {
++    let floors = soft_floors();
++    if floors.physical == 0 && floors.commit == 0 {
++        return 0;
++    }
++    static LAST: AtomicU64 = AtomicU64::new(0);
++    let now = crate::host::coarse_ms().max(1);
++    let last = LAST.load(Ordering::Relaxed);
++    if !soft_gap_over(last, now) || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
++        return 0;
++    }
++    let figures = figures_now();
++    let short = soft_shortfall(figures, floors);
++    if short == 0 {
++        return 0;
++    }
++    static SAID: AtomicU64 = AtomicU64::new(0);
++    let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
++    if n == 1 || n.is_power_of_two() || n.is_multiple_of(60) {
++        tracing::info!(
++            so_far = n,
++            short_mb = short >> 20,
++            free_physical_mb = figures.map_or(0, |f| f.free_physical >> 20),
++            free_commit_mb = figures.map_or(0, |f| f.free_commit >> 20),
++            "memory trim ahead of need: free memory is under its soft floor"
++        );
++    }
++    relieve_as(short, true)
++}
++
+ thread_local! {
+     /// Set while a pipeline a draw has asked for is made on this thread.
+     static NEEDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+@@ -505,6 +631,34 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn the_soft_floors_have_defaults_and_zero_is_off() {
++        assert_eq!(super::soft_floors_of(None, None), Floors { physical: 3 * GB, commit: 6 * GB });
++        assert_eq!(super::soft_floors_of(Some(" 2048 "), Some("0")), Floors { physical: 2 * GB, commit: 0 });
++        assert_eq!(super::soft_floors_of(Some("lots"), Some("")), super::soft_floors_of(None, None));
++        assert_eq!(super::soft_floors_of(Some("0"), Some("0")), Floors { physical: 0, commit: 0 });
++    }
++
++    /// The log of 2026-11-29: 240 MB free, 4 to 5 GB of copies behind it.
++    #[test]
++    fn a_trim_ahead_is_asked_when_free_memory_is_under_the_soft_floor() {
++        let soft = super::soft_floors_of(None, None);
++        assert_eq!(super::soft_shortfall(figures(240 * MB, 40 * GB), soft), 3 * GB - 240 * MB);
++        assert_eq!(super::soft_shortfall(figures(3 * GB, 40 * GB), soft), 0, "on the floor: nothing");
++        assert_eq!(super::soft_shortfall(figures(8 * GB, 5 * GB), soft), GB, "commit counts too");
++        assert_eq!(super::soft_shortfall(figures(240 * MB, 40 * GB), Floors { physical: 0, commit: 0 }), 0);
++        assert_eq!(super::soft_shortfall(None, soft), 0);
++        // The response is bounded whatever is short.
++        assert_eq!(super::relief_target(3 * GB).min(super::SOFT_MOST), super::SOFT_MOST);
++    }
++
++    #[test]
++    fn trims_ahead_of_need_are_at_least_a_second_apart() {
++        assert!(super::soft_gap_over(0, 5));
++        assert!(!super::soft_gap_over(1_000, 1_999));
++        assert!(super::soft_gap_over(1_000, 2_000));
++    }
++
+     #[test]
+     fn the_response_is_bounded_by_what_is_short_and_a_margin() {
+         assert_eq!(super::relief_target(0), 256 * MB, "a margin even for a little");
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index 2aa8ee4b..cd00812d 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -2437,6 +2437,7 @@ pub(crate) fn let_go_idle() {
+     // The PC's commit ran short (`crate::memguard`): how many bytes of host
+     // copies are asked for, taken whatever the switch below says.
+     let relief = crate::memguard::take_texture_relief();
++    let relief_soft = relief > 0 && crate::memguard::take_texture_relief_soft();
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
+         return;
+@@ -2465,20 +2466,22 @@ pub(crate) fn let_go_idle() {
+     // by its next use). Not below a second: a thread that asked for a copy
+     // and has not recorded its use is protected by that time alone.
+     let slot_idle_ms = idle_ms;
+-    let (idle_ms, most) = if relief > 0 { (idle_ms.clamp(1_000, 1_500), most.min(relief)) } else { (idle_ms, most) };
++    let (idle_ms, most) = if relief > 0 { (relief_idle_ms(idle_ms, relief_soft), most.min(relief)) } else { (idle_ms, most) };
+     // For the trail (`crate::host::trail`): how many went, their bytes,
+     // and the first one.
+     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+     let all = textures();
+     // With a limit, the longest idle first.
+-    let mut by_age: Vec<(u64, usize)> = Vec::new();
++    let mut by_age: Vec<((u64, std::cmp::Reverse<u64>, u64), usize)> = Vec::new();
+     if most != u64::MAX {
+         for &at in all.iter() {
+             // SAFETY: as below.
+             let r = unsafe { &*(at as *const Resource) };
+             let used = r.host.used.load(Relaxed);
+             if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+-                by_age.push((used & 0xffff_ffff, at));
++                // (Without waiting for a copy's lock: its size only orders.)
++                let bytes = r.host.made.try_lock().ok().and_then(|m| m.as_ref().map(|(h, _)| h.bytes)).unwrap_or(0);
++                by_age.push((idle_key(used & 0xffff_ffff, bytes), at));
+             }
+         }
+         by_age.sort_unstable();
+@@ -2654,11 +2657,33 @@ fn frame_at(ring: &std::collections::VecDeque<(u64, u64)>, at_ms: u64) -> Option
+     ring.iter().rev().find(|&&(_, ms)| ms <= at_ms).map(|&(frame, _)| frame)
+ }
+ 
+-/// The addresses of the oldest of `copies` (address, last use, bytes),
+-/// sorted, whose bytes first cover `need`.
++/// The idle time host copies of textures need to go in a response of
++/// `crate::memguard`: short of commit, a second to a second and a half; for
++/// a trim ahead of need (`soft`), five to ten seconds, so a texture drawn a
++/// moment ago stays.
++#[cfg_attr(not(windows), allow(dead_code))]
++fn relief_idle_ms(idle_ms: u64, soft: bool) -> u64 {
++    if soft { idle_ms.clamp(crate::memguard::SOFT_TEXTURE_IDLE_MS, 10_000) } else { idle_ms.clamp(1_000, 1_500) }
++}
++
++/// Tenths of a second per idle band of [`oldest_covering`]: 5 s.
++#[cfg_attr(not(windows), allow(dead_code))]
++const IDLE_BAND: u64 = 50;
++
++/// The order host copies go in when some must: the longest idle band first,
++/// the biggest first within a band, then the longest idle.
++#[cfg_attr(not(windows), allow(dead_code))]
++fn idle_key(used: u64, bytes: u64) -> (u64, std::cmp::Reverse<u64>, u64) {
++    (used / IDLE_BAND, std::cmp::Reverse(bytes), used)
++}
++
++/// The addresses of the copies (address, last use in tenths of a second,
++/// bytes), sorted, whose bytes first cover `need`, taken longest idle first
++/// and, among those idle about as long (the same [`IDLE_BAND`]), the biggest
++/// first: a few big copies free the need with fewer slots made again.
+ #[cfg_attr(not(windows), allow(dead_code))]
+ fn oldest_covering(mut copies: Vec<(usize, u64, u64)>, need: u64) -> Vec<usize> {
+-    copies.sort_by_key(|&(_, used, _)| used);
++    copies.sort_by_key(|&(at, used, bytes)| (idle_key(used, bytes), at));
+     let mut sum = 0u64;
+     let mut out: Vec<usize> = copies
+         .into_iter()
+@@ -4047,13 +4072,34 @@ mod tests {
+     /// answer is sorted by address.
+     #[test]
+     fn the_oldest_copies_covering_the_need_go() {
+-        let copies = vec![(0x300, 30, 10), (0x100, 10, 10), (0x200, 20, 10), (0x400, 40, 10)];
++        let copies = vec![(0x300, 300, 10), (0x100, 100, 10), (0x200, 200, 10), (0x400, 400, 10)];
+         assert_eq!(oldest_covering(copies.clone(), 15), vec![0x100, 0x200]);
+         assert_eq!(oldest_covering(copies.clone(), 10), vec![0x100]);
+         assert_eq!(oldest_covering(copies.clone(), 0), Vec::<usize>::new());
+         assert_eq!(oldest_covering(copies, 1000), vec![0x100, 0x200, 0x300, 0x400]);
+     }
+ 
++    /// Among copies idle about as long the biggest goes first; an older band
++    /// still goes before a bigger copy of a newer one.
++    #[test]
++    fn a_soft_trim_waits_longer_for_a_texture_to_be_idle() {
++        assert_eq!(relief_idle_ms(300_000, false), 1_500);
++        assert_eq!(relief_idle_ms(2_000, false), 1_500);
++        assert_eq!(relief_idle_ms(300_000, true), 10_000);
++        assert_eq!(relief_idle_ms(2_000, true), 5_000);
++        assert_eq!(relief_idle_ms(7_000, true), 7_000);
++    }
++
++    #[test]
++    fn the_biggest_of_the_longest_idle_goes_first() {
++        // 0x100 is in the oldest band (0..50), the rest in the next (50..100).
++        let copies = vec![(0x100, 10, 1), (0x200, 60, 5), (0x300, 70, 50), (0x400, 55, 20)];
++        assert_eq!(oldest_covering(copies.clone(), 1), vec![0x100]);
++        assert_eq!(oldest_covering(copies.clone(), 2), vec![0x100, 0x300]);
++        assert_eq!(oldest_covering(copies.clone(), 51), vec![0x100, 0x300]);
++        assert_eq!(oldest_covering(copies, 52), vec![0x100, 0x300, 0x400]);
++    }
++
+     /// A slot's table stamp is the frame plus one in 31 bits: "seen since
+     /// the cutoff" holds for a frame after it, also across the wrap, and
+     /// never for a slot never seen.
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index a0e1da02..b2d9fcd9 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -3322,6 +3322,14 @@ mod parts_tests {
+ mod stale_tests {
+     use super::*;
+ 
++    #[test]
++    fn windows_over_their_cap_are_the_bytes_to_let_go() {
++        const GB: u64 = 1 << 30;
++        assert_eq!(windows_over_cap(6 * GB, 5 * GB), GB);
++        assert_eq!(windows_over_cap(4 * GB, 5 * GB), 0);
++        assert_eq!(windows_over_cap(40 * GB, 0), 0, "0: no cap");
++    }
++
+     #[test]
+     fn pages_never_taken_are_stale_written_or_not() {
+         let base = 0x100;
+@@ -3413,24 +3421,53 @@ pub(crate) fn let_go_idle() {
+         return;
+     }
+     let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+-    let_go_from(map, idle_ms, 4, u64::MAX);
++    const IDLE_FRAMES: u64 = 4;
++    // Bounded: over `VICTORY_SHADOW_CAP_MB` (default 5120, 0: no cap) of
++    // windows, the idle ones go, the longest idle first, down to the cap,
++    // whatever the idle time says of free memory (5 s at most). In the log
++    // of 2026-11-29 their bytes grew from 4.7 to 6.6 GB in 100 s of a world
++    // load with their count steady, on a PC with 240 MB free.
++    let over = windows_over_cap(map.values().map(|s| s.len).sum(), shadow_cap());
++    if over > 0 {
++        let_go_from(map, idle_ms.min(5_000), IDLE_FRAMES, over);
++        return;
++    }
++    let_go_from(map, idle_ms, IDLE_FRAMES, u64::MAX);
++}
++
++/// `VICTORY_SHADOW_CAP_MB` as bytes (0: none).
++fn shadow_cap() -> u64 {
++    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *CAP.get_or_init(|| {
++        std::env::var("VICTORY_SHADOW_CAP_MB")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .unwrap_or(5120)
++            .min(1 << 20)
++            << 20
++    })
++}
++
++/// The bytes of windows over `cap` (0: no cap).
++fn windows_over_cap(total: u64, cap: u64) -> u64 {
++    if cap == 0 { 0 } else { total.saturating_sub(cap) }
+ }
+ 
+ /// [`let_go_idle`] for the PC's commit running short (`crate::memguard`),
+-/// from any thread: the copies nothing names and nothing asked for in 250 ms
+-/// and one frame go, the longest idle first, until `most` bytes have gone
++/// from any thread: the copies nothing names and nothing asked for in
++/// `idle_ms` and `idle_frames` frames (250 ms and one, short of commit) go, the longest idle first, until `most` bytes have gone
+ /// (the last one may go over). The table is not waited for: a thread that
+ /// holds it is left alone. Freed as any let go is, behind the submissions
+ /// running ([`crate::host::retire`]): what the card may still read stays.
+ /// The bytes let go.
+-pub(crate) fn let_go_pressed(most: u64) -> u64 {
++pub(crate) fn let_go_pressed(most: u64, idle_ms: u64, idle_frames: u64) -> u64 {
+     let Ok(map) = LOOSE.try_write() else {
+         return 0;
+     };
+     if map.is_empty() {
+         return 0;
+     }
+-    let_go_from(map, 250, 1, most)
++    let_go_from(map, idle_ms, idle_frames, most)
+ }
+ 
+ /// What [`let_go_idle`] and [`let_go_pressed`] share, with the table held

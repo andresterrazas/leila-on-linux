@@ -1,0 +1,245 @@
+From d1a5809652ba1b626694ad33efbe53c14cc6bbaf Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 17:45:35 +0000
+Subject: [PATCH 041/156] Leila: Alt+Enter toggles borderless fullscreen
+
+The title's window procedure (or the default one) blocks on Alt+Enter, and DXGI's own switch is off (DXGI_MWA_NO_ALT_ENTER), so nothing switched the window. The window procedure now handles it: Alt+Enter makes the window borderless over the monitor it is on (what VICTORY_FULLSCREEN does at start, but for the monitor the window is on), and again puts back the style and the place it had. The swap chain stays as it is; the presenter follows the window. The key, its repeat and its character (which would beep) never reach the title, and holding the key does not toggle twice. VICTORY_FULLSCREEN itself now goes through the same code.
+
+Tests: new unit tests in lifecycle (the borderless styles; a window toggled by Alt+Enter goes borderless and back to its old rectangle and style, the title seeing none of the key messages).
+---
+ crates/victory-hle/src/modules/lifecycle.rs | 193 +++++++++++++++++++-
+ 1 file changed, 188 insertions(+), 5 deletions(-)
+
+diff --git a/crates/victory-hle/src/modules/lifecycle.rs b/crates/victory-hle/src/modules/lifecycle.rs
+index 4c7e6bc3..6abfea21 100644
+--- a/crates/victory-hle/src/modules/lifecycle.rs
++++ b/crates/victory-hle/src/modules/lifecycle.rs
+@@ -17,6 +17,7 @@ use std::time::Duration;
+ use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+ use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+ use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
++use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
+ use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
+ use windows_sys::core::{PCSTR, PCWSTR, w};
+ 
+@@ -115,15 +116,91 @@ fn fullscreen(hwnd: HWND) {
+         let (width, height) = std::env::var("VICTORY_FULLSCREEN_RES")
+             .ok().as_deref().and_then(parse_window_limit)
+             .unwrap_or_else(|| (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN)));
++        enter_borderless(hwnd, RECT { left: 0, top: 0, right: width, bottom: height });
++    }
++}
++
++/// The style and ex-style of a borderless window made from `style` and `ex`.
++fn borderless_styles(style: u32, ex: u32) -> (u32, u32) {
++    (
++        (style & !wm::WS_OVERLAPPEDWINDOW) | wm::WS_POPUP,
++        ex & !(wm::WS_EX_CLIENTEDGE | wm::WS_EX_WINDOWEDGE | wm::WS_EX_DLGMODALFRAME | wm::WS_EX_STATICEDGE),
++    )
++}
++
++/// What a window was before it went borderless: Alt+Enter puts it back.
++#[derive(Clone, Copy)]
++struct Windowed {
++    style: u32,
++    ex: u32,
++    rect: RECT,
++}
++
++/// Each window that is borderless, by handle, with its windowed state.
++static BORDERLESS: Mutex<Vec<(usize, Windowed)>> = Mutex::new(Vec::new());
++
++fn borderless() -> MutexGuard<'static, Vec<(usize, Windowed)>> {
++    BORDERLESS.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++/// Makes `hwnd` borderless over `area` (screen coordinates), keeping what it
++/// was to go back to.
++///
++/// # Safety
++/// `hwnd` is a window of the calling thread.
++unsafe fn enter_borderless(hwnd: HWND, area: RECT) {
++    // SAFETY: per the contract.
++    unsafe {
+         let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
+         let ex = wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32;
+-        wm::SetWindowLongW(hwnd, wm::GWL_STYLE, ((style & !wm::WS_OVERLAPPEDWINDOW) | wm::WS_POPUP) as i32);
+-        wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, (ex & !(wm::WS_EX_CLIENTEDGE | wm::WS_EX_WINDOWEDGE | wm::WS_EX_DLGMODALFRAME | wm::WS_EX_STATICEDGE)) as i32);
+-        wm::SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, width, height,
++        let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
++        wm::GetWindowRect(hwnd, &mut rect);
++        {
++            let mut list = borderless();
++            if !list.iter().any(|&(h, _)| h == hwnd as usize) {
++                list.push((hwnd as usize, Windowed { style, ex, rect }));
++            }
++        }
++        let (style, ex) = borderless_styles(style, ex);
++        wm::SetWindowLongW(hwnd, wm::GWL_STYLE, style as i32);
++        wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, ex as i32);
++        wm::SetWindowPos(hwnd, std::ptr::null_mut(), area.left, area.top, area.right - area.left, area.bottom - area.top,
+             wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE);
+     }
+ }
+ 
++/// Alt+Enter: borderless over the monitor the window is on, or back to what
++/// it was. The swap chain stays as it is; the presenter follows the window.
++///
++/// # Safety
++/// `hwnd` is a window of the calling thread.
++unsafe fn toggle_fullscreen(hwnd: HWND) {
++    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
++    // SAFETY: per the contract.
++    unsafe {
++        let saved = {
++            let mut list = borderless();
++            list.iter().position(|&(h, _)| h == hwnd as usize).map(|i| list.remove(i).1)
++        };
++        if let Some(w) = saved {
++            wm::SetWindowLongW(hwnd, wm::GWL_STYLE, w.style as i32);
++            wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, w.ex as i32);
++            wm::SetWindowPos(hwnd, std::ptr::null_mut(), w.rect.left, w.rect.top, w.rect.right - w.rect.left, w.rect.bottom - w.rect.top,
++                wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE);
++            return;
++        }
++        let mut info: MONITORINFO = std::mem::zeroed();
++        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
++        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
++        let area = if GetMonitorInfoW(monitor, &mut info) != 0 {
++            info.rcMonitor
++        } else {
++            RECT { left: 0, top: 0, right: wm::GetSystemMetrics(wm::SM_CXSCREEN), bottom: wm::GetSystemMetrics(wm::SM_CYSCREEN) }
++        };
++        enter_borderless(hwnd, area);
++    }
++}
++
+ fn english_input() {
+     use windows_sys::Win32::UI::Input::KeyboardAndMouse as kb;
+     if !enabled("VICTORY_IME_ENGLISH") {
+@@ -397,11 +474,33 @@ extern "system" fn window_proc(
+         };
+         return 1;
+     }
++    // Alt+Enter: the title's procedure (or the default one) blocks on it, and
++    // DXGI's own switch is off (`DXGI_MWA_NO_ALT_ENTER`), so the window
++    // switches itself and nothing of the key reaches the title. The
++    // repeat and the character (which would beep) go the same way.
++    if (message == wm::WM_SYSKEYDOWN || message == wm::WM_SYSKEYUP) && wparam == usize::from(VK_RETURN)
++        || message == wm::WM_SYSCHAR && wparam == usize::from(b'\r')
++    {
++        // SAFETY: the window this procedure was called for, on its thread.
++        unsafe {
++            if wm::GetParent(hwnd).is_null() {
++                // Bit 30: the key was already down (auto-repeat).
++                if message == wm::WM_SYSKEYDOWN && lparam & (1 << 30) == 0 {
++                    toggle_fullscreen(hwnd);
++                }
++                return 0;
++            }
++        }
++    }
+     if message == wm::WM_SETFOCUS {
+         english_input();
+     }
+     match message {
+-        wm::WM_KILLFOCUS | wm::WM_NCDESTROY => capture_mouse(hwnd, false),
++        wm::WM_KILLFOCUS => capture_mouse(hwnd, false),
++        wm::WM_NCDESTROY => {
++            borderless().retain(|&(h, _)| h != hwnd as usize);
++            capture_mouse(hwnd, false);
++        }
+         wm::WM_ACTIVATE => capture_mouse(hwnd, wparam & 0xffff != wm::WA_INACTIVE as usize),
+         wm::WM_SETFOCUS | wm::WM_MOVE | wm::WM_SIZE => capture_mouse(hwnd, true),
+         _ => {}
+@@ -795,4 +894,88 @@ mod tests {
+         let seen = COMMANDS.with(|c| c.borrow().clone());
+         assert_eq!(seen, [wm::SC_MINIMIZE as usize]);
+     }
+-}
++
++    thread_local! {
++        /// The key messages `key_recording` received.
++        static KEYS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
++    }
++
++    /// Stands in for a title's procedure: notes the key messages.
++    extern "system" fn key_recording(
++        hwnd: HWND,
++        message: u32,
++        wparam: WPARAM,
++        lparam: LPARAM,
++    ) -> LRESULT {
++        if matches!(message, wm::WM_SYSKEYDOWN | wm::WM_SYSKEYUP | wm::WM_SYSCHAR) {
++            KEYS.with(|k| k.borrow_mut().push(message));
++            return 0;
++        }
++        // SAFETY: the system's default procedure, called as the system would.
++        unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) }
++    }
++
++    #[test]
++    fn borderless_styles_drop_the_frame() {
++        let (style, ex) = borderless_styles(wm::WS_OVERLAPPEDWINDOW | wm::WS_VISIBLE, wm::WS_EX_WINDOWEDGE | wm::WS_EX_TOPMOST);
++        assert_eq!(style, wm::WS_POPUP | wm::WS_VISIBLE);
++        assert_eq!(ex, wm::WS_EX_TOPMOST);
++    }
++
++    #[test]
++    fn alt_enter_toggles_borderless_and_never_reaches_the_title() {
++        let null = std::ptr::null_mut();
++        let hwnd = CreateWindowExW(
++            0,
++            w!("STATIC"),
++            w!("alt-enter"),
++            wm::WS_OVERLAPPEDWINDOW,
++            20,
++            30,
++            200,
++            100,
++            null,
++            null,
++            null,
++            std::ptr::null(),
++        );
++        assert!(!hwnd.is_null());
++        // SAFETY: our window, owned by this thread, so each message is
++        // handled before SendMessageW returns. `key_recording` stands in for
++        // the title's procedure and the original is put back before the
++        // window is destroyed.
++        unsafe {
++            let title = wm::GetPropW(hwnd, TITLE_PROC);
++            wm::SetPropW(hwnd, TITLE_PROC, key_recording as *const () as *mut c_void);
++            let popup = || wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32 & wm::WS_POPUP != 0;
++            let was_popup = popup();
++            let alt: LPARAM = 1 << 29;
++            let enter = usize::from(VK_RETURN);
++            let key = |message: u32, wparam: usize, lparam: LPARAM| wm::SendMessageW(hwnd, message, wparam, lparam);
++            assert!(!borderless().iter().any(|&(h, _)| h == hwnd as usize));
++            let mut before = RECT { left: 0, top: 0, right: 0, bottom: 0 };
++            wm::GetWindowRect(hwnd, &mut before);
++
++            key(wm::WM_SYSKEYDOWN, enter, alt | 1);
++            key(wm::WM_SYSKEYDOWN, enter, alt | 1 | (1 << 30)); // held: no second toggle
++            key(wm::WM_SYSCHAR, 13, alt | 1);
++            key(wm::WM_SYSKEYUP, enter, alt | 1 | (1 << 30) | (1 << 31));
++            assert!(popup());
++            assert!(borderless().iter().any(|&(h, _)| h == hwnd as usize));
++
++            key(wm::WM_SYSKEYDOWN, enter, alt | 1);
++            key(wm::WM_SYSKEYUP, enter, alt | 1 | (1 << 30) | (1 << 31));
++            assert_eq!(popup(), was_popup);
++            let mut after = RECT { left: 0, top: 0, right: 0, bottom: 0 };
++            wm::GetWindowRect(hwnd, &mut after);
++            assert_eq!(
++                (after.left, after.top, after.right, after.bottom),
++                (before.left, before.top, before.right, before.bottom)
++            );
++
++            wm::SetPropW(hwnd, TITLE_PROC, title);
++            wm::DestroyWindow(hwnd);
++        }
++        assert!(KEYS.with(|k| k.borrow().is_empty()), "the title saw Alt+Enter");
++    }
++}
+\ No newline at end of file

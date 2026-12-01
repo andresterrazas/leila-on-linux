@@ -1,8 +1,8 @@
-From 84f9f199611bb2ee8ef05d07d8aee742a4c29f37 Mon Sep 17 00:00:00 2001
+From 974088330f132c021169e68ee301b7abf2e2ecc2 Mon Sep 17 00:00:00 2001
 From: ALi <159044754+tshadofr@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 04:43:04 +0300
-Subject: [PATCH 05/19] Leila: four more 64-thread LDS programs taken wave-wide
- on 32-lane cards
+Subject: [PATCH 005/156] Leila: four more 64-thread LDS programs taken
+ wave-wide on 32-lane cards
 
 The programs of pipelines 5e3dd99e0f067aee, ae0deeafe219c15c,
 a10179ab7eda0dc3 and 57f1b81de55c2842, refused on RTX runs of 1.0.2.1 with
@@ -15,7 +15,7 @@ Tests: cargo test -p victory-shader, 295 passed, 0 failed.
  1 file changed, 12 insertions(+), 2 deletions(-)
 
 diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
-index 3c9967b..f58a9b4 100644
+index 3c9967b5..f58a9b48 100644
 --- a/crates/victory-shader/src/emit/mod.rs
 +++ b/crates/victory-shader/src/emit/mod.rs
 @@ -600,6 +600,10 @@ fn emit_once(

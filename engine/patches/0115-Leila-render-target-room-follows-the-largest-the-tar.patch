@@ -1,0 +1,319 @@
+From fc92e1d50754a43f94d090a305805d13791db0b8 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 22:00:13 +0000
+Subject: [PATCH 115/156] Leila: render-target room follows the largest the
+ targets have held, not a fixed 3,072 MB guess
+ (VICTORY_CARD_ROOM_FOR_TARGETS_MB=n: as before)
+
+The room kept for render targets was a fixed 3,072 MB less what they hold,
+given up 20 s after they stopped growing and kept again at each regrowth.
+Real targets are about 1.9 GB at 1440p, so 1.2 to 2.8 GB of phantom room
+counted as used at all the gates (the room test, the first-upload cap, the
+block gate, eviction), and textures picked by index waited and drew the
+stand-in.
+
+Now the guess holds only until the world's targets are made and have held
+their size for VICTORY_TARGETS_STABLE_MS (5000); after that the room kept is
+the largest they have held plus VICTORY_TARGETS_MARGIN_MB (256) less what
+they hold now, with no clock to give it up on. The room test, the
+first-upload gates, the block gate and slot eviction share one figure
+(held). An explicit VICTORY_CARD_ROOM_FOR_TARGETS_MB keeps the old fixed
+behaviour with its settle.
+---
+ crates/victory-gpu/src/resource.rs | 220 +++++++++++++++++++++++++++--
+ 1 file changed, 207 insertions(+), 13 deletions(-)
+
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index e92cc61c..5387af3e 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -2093,7 +2093,7 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64, neve
+             let cap = first_upload_cap_now(budget);
+ 
+             // What the card holds: the heaps' free blocks are resident too.
+-            let held = used.saturating_add(crate::shadow::card_room_kept()).saturating_add(targets_room_kept());
++            let held = held(used);
+             first_upload_over_cap_with(held, reserve, free_blocks, cap, small, small_upload_extra_bytes(reserve), credit)
+         }) {
+         FirstUpload::CardCap
+@@ -2104,7 +2104,7 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64, neve
+             // the room frame generation keeps for itself; a small one (a
+             // face) goes on to the smaller floor of
+             // `VICTORY_FRAMEGEN_FLOOR_MB`.
+-            let held = used.saturating_add(crate::shadow::card_room_kept()).saturating_add(targets_room_kept());
++            let held = held(used);
+             first_upload_over_hard_limit_with(
+                 held,
+                 free_blocks,
+@@ -2492,7 +2492,7 @@ pub(crate) fn first_upload_reasons() -> [u64; 8] {
+ #[cfg(windows)]
+ fn weighed(budget: u64, used: u64) -> u64 {
+     let free = crate::pool::texture_room();
+-    let by_use = used.saturating_sub(free) + crate::shadow::card_room_kept() + targets_room_kept();
++    let by_use = held(used.saturating_sub(free));
+     if crate::pool::gate() && !block_room(Some([budget, used, 0, 0])) {
+         by_use.max(blocks_full(room_line(budget), free))
+     } else {
+@@ -2547,7 +2547,7 @@ pub(crate) fn block_room(memory: Option<[u64; 4]>) -> bool {
+ /// more block, within `line`.
+ #[cfg(any(windows, test))]
+ fn block_fits(used: u64, kept: u64, line: u64) -> bool {
+-    used + kept + POOL_BLOCK <= line
++    held_for(used, kept, 0).saturating_add(POOL_BLOCK) <= line
+ }
+ 
+ /// Whether `len` more bytes of title memory by address (an arena of 64
+@@ -2581,18 +2581,102 @@ pub(crate) fn targets_to_come() -> u64 {
+     targets_most().saturating_sub(targets_now())
+ }
+ 
+-/// `VICTORY_CARD_ROOM_FOR_TARGETS_MB` in bytes (3,072 MB; 0: none).
++/// `VICTORY_CARD_ROOM_FOR_TARGETS_MB` in bytes when set (0..=8192; 0: none):
++/// the old fixed figure, kept as it was (with [`targets_kept`]'s settle).
+ #[cfg(windows)]
+-fn targets_most() -> u64 {
+-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+-    *MOST.get_or_init(|| {
++fn targets_fixed() -> Option<u64> {
++    static FIXED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
++    *FIXED.get_or_init(|| {
+         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
+             .ok()
+             .and_then(|v| v.trim().parse::<u64>().ok())
+-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
++            .map(|mb| mb.min(8192) << 20)
+     })
+ }
+ 
++/// The start-up guess of what the render targets come to, 3,072 MB: the room
++/// kept for them until the world's own have shown their size.
++#[cfg(any(windows, test))]
++const TARGETS_GUESS: u64 = 3072 << 20;
++
++/// `VICTORY_TARGETS_MARGIN_MB` (default 256, 0..=2048) in bytes: what is kept
++/// over the largest the render targets have held.
++#[cfg(windows)]
++fn targets_margin() -> u64 {
++    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *MB.get_or_init(|| env_mb("VICTORY_TARGETS_MARGIN_MB", 256, 2048)) << 20
++}
++
++/// What the render targets come to, for the room kept for them: with
++/// `VICTORY_CARD_ROOM_FOR_TARGETS_MB` set (`fixed`) that; else, before the
++/// targets have `settled` (the world's are made and held their size for
++/// `VICTORY_TARGETS_STABLE_MS`, 5,000), the start-up guess (or more, if they
++/// have held more already); after it the largest they have held (`peak`)
++/// with `margin`. The guess was 1.2 to 2.8 GB over what they held in play,
++/// and kept textures waiting for room that was never used.
++#[cfg(any(windows, test))]
++fn targets_most_for(fixed: Option<u64>, peak: u64, margin: u64, guess: u64, settled: bool) -> u64 {
++    if let Some(fixed) = fixed {
++        return fixed;
++    }
++    let seen = peak.saturating_add(margin);
++    if settled { seen } else { seen.max(guess) }
++}
++
++/// Whether the render targets have settled: they hold `world_floor` bytes or
++/// more (the world's own are made) and have not grown by 64 MiB for
++/// `stable_ms` (`still_ms` so far). Once settled, always (a growth after it
++/// raises the peak and with it the room kept, as it should).
++#[cfg(any(windows, test))]
++fn targets_settled(already: bool, targets: u64, world_floor: u64, still_ms: u64, stable_ms: u64) -> bool {
++    already || (targets >= world_floor && still_ms >= stable_ms)
++}
++
++/// What the render targets come to ([`targets_most_for`]) now, in bytes. Also
++/// keeps the record it needs: the largest the targets have held, when they
++/// last grew by 64 MiB ([`targets_seen`]), and whether they have settled.
++#[cfg(windows)]
++fn targets_most() -> u64 {
++    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
++    static PEAK: AtomicU64 = AtomicU64::new(0);
++    static SETTLED: AtomicBool = AtomicBool::new(false);
++    static GREW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++    static STABLE_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    if let Some(fixed) = targets_fixed() {
++        return fixed;
++    }
++    let stable_ms = *STABLE_MS.get_or_init(|| env_mb("VICTORY_TARGETS_STABLE_MS", 5000, 600_000));
++    let targets = targets_now();
++    let peak = PEAK.fetch_max(targets, Relaxed).max(targets);
++    let now = crate::host::now_ms();
++    let (last, since) = targets_seen(GREW[0].load(Relaxed), GREW[1].load(Relaxed), targets, now);
++    GREW[0].store(last, Relaxed);
++    GREW[1].store(since, Relaxed);
++    let settled = targets_settled(SETTLED.load(Relaxed), targets, TARGETS_GUESS / 4, now.saturating_sub(since), stable_ms);
++    SETTLED.store(settled, Relaxed);
++    targets_most_for(None, peak, targets_margin(), TARGETS_GUESS, settled)
++}
++
++/// What the card's use is weighed with besides the use itself, the one
++/// figure the room test ([`room`], through [`weighed`]), the first-upload
++/// gates ([`room_for_first_upload`]) and slot eviction ([`slot_evict`]) all
++/// use, and the block gate ([`block_room`]) too (with the render targets
++/// still to come, which is the same figure unless
++/// `VICTORY_CARD_ROOM_FOR_TARGETS_MB` is set): `used` and what is kept for
++/// card copies of title buffers and for render targets. One figure, so that
++/// admission and eviction cannot disagree about whether the card is full.
++#[cfg(windows)]
++fn held(used: u64) -> u64 {
++    held_for(used, crate::shadow::card_room_kept(), targets_room_kept())
++}
++
++/// [`held`]'s sum: `used` bytes in use, `buffers` kept for card copies of
++/// title buffers, `targets` kept for render targets.
++#[cfg(any(windows, test))]
++fn held_for(used: u64, buffers: u64, targets: u64) -> u64 {
++    used.saturating_add(buffers).saturating_add(targets)
++}
++
+ /// Every host texture's bytes less those of the copies the title fills.
+ #[cfg(windows)]
+ fn targets_now() -> u64 {
+@@ -2602,8 +2686,11 @@ fn targets_now() -> u64 {
+ 
+ /// The bytes of the card's memory the texture queue leaves free for
+ /// render targets and other host copies the host itself writes that are
+-/// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (3,072; 0: none, as
+-/// before) less what such copies hold now.
++/// not made yet: [`targets_most_for`] less what such copies hold now (the
++/// largest they have held and `VICTORY_TARGETS_MARGIN_MB`, 256, once they
++/// have settled, the 3,072 MB guess before). With
++/// `VICTORY_CARD_ROOM_FOR_TARGETS_MB` set (0: none) the rest of this is as it
++/// was: that figure less what they hold now, given up on settling.
+ ///
+ /// Measured (runs 193, 197, 198): 652 MB of them before the world, 2,255
+ /// to 2,352 MB right after its first frame, 2,800 to 3,100 MB two minutes
+@@ -2630,7 +2717,12 @@ fn targets_now() -> u64 {
+ #[cfg(windows)]
+ pub(crate) fn targets_room_kept() -> u64 {
+     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+-    let most = targets_most();
++    // Without the switch: what the targets have held at most (and a margin)
++    // less what they hold now ([`targets_most_for`]), nothing given up on a
++    // clock, so nothing phantom kept for 20 seconds after they settle.
++    let Some(most) = targets_fixed() else {
++        return targets_to_come();
++    };
+     static SETTLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+     let settle = *SETTLE.get_or_init(|| {
+         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS")
+@@ -3443,7 +3535,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
+     // Of them, the bytes of slots only shaders pick by index
+     // (`VICTORY_EVICT_FOR_REFUSED`).
+     let wanted_indexed = if extra.for_uploads { UPLOAD_WANTED_INDEXED.load(Relaxed) } else { 0 };
+-    let held = used.saturating_add(crate::shadow::card_room_kept()).saturating_add(targets_room_kept());
++    let held = held(used);
+     let limit = first_upload_cap_now(budget);
+ 
+     let (need, need_wanted) = evict_need(plan, wanted, held, limit, cap);
+@@ -7034,6 +7126,108 @@ float4 lit() : SV_Target { return 1.0; }
+         assert_eq!(targets_seen(last, since, 2400 * MIB, 30_000), (2400 * MIB, 30_000));
+     }
+ 
++    /// Before the targets settle the start-up guess is kept; after, the
++    /// largest they have held and the margin; the switch keeps the old figure.
++    #[test]
++    fn room_for_targets_follows_their_peak() {
++        const MIB: u64 = 1 << 20;
++        let (guess, margin) = (TARGETS_GUESS, 256 * MIB);
++        assert_eq!(guess, 3072 * MIB);
++        // Start-up: the guess, whatever the targets hold.
++        assert_eq!(targets_most_for(None, 652 * MIB, margin, guess, false), guess);
++        // Before settling but already past the guess: what was seen.
++        assert_eq!(targets_most_for(None, 3000 * MIB, margin, guess, false), 3256 * MIB);
++        // Settled at 1.9 GB: peak and margin, 2,176 MB: 896 MB less than the guess.
++        let most = targets_most_for(None, 1900 * MIB, margin, guess, true);
++        assert_eq!(most, 2156 * MIB);
++        assert!(most < guess - 800 * MIB);
++        // What is kept is that less what they hold: only the margin at the peak.
++        assert_eq!(most.saturating_sub(1900 * MIB), margin);
++        // A fall keeps the peak (a scene's targets come back), a growth raises it.
++        assert_eq!(targets_most_for(None, 1900 * MIB, margin, guess, true).saturating_sub(1200 * MIB), 956 * MIB);
++        assert_eq!(targets_most_for(None, 2100 * MIB, margin, guess, true), 2356 * MIB);
++        // No margin: the peak itself.
++        assert_eq!(targets_most_for(None, 1900 * MIB, 0, guess, true), 1900 * MIB);
++        // The switch: the old fixed figure, settled or not (0: none).
++        assert_eq!(targets_most_for(Some(2048 * MIB), 1900 * MIB, margin, guess, true), 2048 * MIB);
++        assert_eq!(targets_most_for(Some(0), 1900 * MIB, margin, guess, false), 0);
++    }
++
++    /// The targets settle once the world's are made and have held their size.
++    #[test]
++    fn targets_settle_after_the_world_and_a_still_spell() {
++        const MIB: u64 = 1 << 20;
++        let floor = TARGETS_GUESS / 4;
++        // Before the world (652 MB): never, however long.
++        assert!(!targets_settled(false, 652 * MIB, floor, 600_000, 5_000));
++        // The world's, still growing.
++        assert!(!targets_settled(false, 1900 * MIB, floor, 1_000, 5_000));
++        // The world's, still for the spell.
++        assert!(targets_settled(false, 1900 * MIB, floor, 5_000, 5_000));
++        // Once settled, settled: a fall or a growth does not undo it.
++        assert!(targets_settled(true, 100 * MIB, floor, 0, 5_000));
++    }
++
++    /// The room test, the first-upload cap, the block gate and eviction weigh
++    /// the same figure: as it grows, the block gate refuses first, then the
++    /// room test, then the first-upload cap, and never the other way round.
++    #[test]
++    fn the_gates_weigh_one_figure() {
++        const MIB: u64 = 1 << 20;
++        let line = 9500 * MIB;
++        let mut last = (true, true, true);
++        for used in (7000..=10_500).step_by(7).map(|mb| mb * MIB) {
++            let held = held_for(used, 300 * MIB, 256 * MIB);
++            let block = block_fits(used, 300 * MIB + 256 * MIB, line);
++            let room = held < line;
++            let first = !first_upload_over_cap_with(held, 0, 0, line, false, 0, false);
++            assert!(!block || room, "a block is made where the room test refuses at {used}");
++            assert!(!room || first, "the room test admits where the first-upload cap refuses at {used}");
++            // Monotone: once a gate says no it says no for more.
++            assert!(!(block && !last.0) && !(room && !last.1) && !(first && !last.2));
++            last = (block, room, first);
++        }
++        // Eviction starts from the same line: under it nothing goes, at it
++        // (held: `weighed` with the same terms) eviction is on.
++        let high = line - 1;
++        let low = high - 95 * MIB;
++        assert_eq!(slot_plan_bytes(false, held_for(8000 * MIB, 300 * MIB, 256 * MIB), high, low, 256 * MIB), (false, 0));
++        assert!(slot_plan_bytes(false, held_for(9000 * MIB, 300 * MIB, 256 * MIB), high, low, 256 * MIB).0);
++    }
++
++    /// Whatever the gates let through, host copies stop under the budget less
++    /// what the frame generation reserve and the free room keep.
++    #[test]
++    fn textures_cannot_pass_the_budget() {
++        const MIB: u64 = 1 << 20;
++        let keep = 512 * MIB;
++        for budget_mb in [6000u64, 8000, 10_290, 12_000] {
++            let budget = budget_mb * MIB;
++            for reserve_mb in [512u64, 1024, 1536, 2048] {
++                let reserve = reserve_mb * MIB;
++                for framegen in [false, true] {
++                    let line = line_for(budget);
++                    let cap = first_upload_cap_kept(line, budget, framegen, 256 * MIB, reserve, keep);
++                    let bound = budget - if framegen { reserve.max(keep) } else { keep };
++                    assert!(cap <= bound, "cap {cap} over {bound} at budget {budget_mb} reserve {reserve_mb}");
++                    // Replaying uploads of 8 MiB (not small) against both gates.
++                    let bytes = 8 * MIB;
++                    let mut held = budget / 2;
++                    for _ in 0..4000 {
++                        let over_cap = first_upload_over_cap_with(held, bytes, 0, cap, false, 0, false);
++                        let over_hard = first_upload_over_hard_limit_with(held, 0, budget, framegen, reserve, None, bytes, false, false);
++                        if over_cap || over_hard {
++                            break;
++                        }
++                        held += bytes;
++                    }
++                    assert!(held <= bound, "held {held} over {bound} at budget {budget_mb} reserve {reserve_mb} framegen {framegen}");
++                    assert!(held <= budget);
++                }
++            }
++        }
++    }
++
+     /// A placed texture viewed from a later level has a host copy of that
+     /// and the smaller levels; a view from an earlier one gets another.
+     #[cfg(windows)]

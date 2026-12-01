@@ -1,0 +1,447 @@
+From d1617d9ede5cce6eafe0ba266a1e8e1ded195a82 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 01:14:10 +0000
+Subject: [PATCH 083/156] Leila: the ray-tracing counters know a program by its
+ kind, not by its printed name
+
+The `rt frame` line counted resolves and CS_RayMiss by looking for their names
+in a pipeline's printed name, which has only the stage and a hash, so those
+counts were always zero although the passes ran. A compute shader now has
+`rt: Option<RtKind>`, set when its container is first seen by the same byte
+search the pipeline code does for a name (Resolve, Miss, MissVolumetrics,
+ActivateRays, Other; the builder is known by its pipeline). `rtlog::dispatched`
+takes the pipeline and counts direct and indirect dispatches apart for each
+kind, plus the groups the direct resolves asked for and the records the
+indirect ones may run.
+
+The first note of the reflections' miss stand-in is logged at once, not ten
+seconds after.
+---
+ crates/victory-gpu/src/ambient.rs  |  25 ++++--
+ crates/victory-gpu/src/draw.rs     |   4 +-
+ crates/victory-gpu/src/pipeline.rs | 124 +++++++++++++++++++++++++++
+ crates/victory-gpu/src/rtlog.rs    | 130 +++++++++++++++++++++++++----
+ 4 files changed, 259 insertions(+), 24 deletions(-)
+
+diff --git a/crates/victory-gpu/src/ambient.rs b/crates/victory-gpu/src/ambient.rs
+index 4091e911..d2d65baa 100644
+--- a/crates/victory-gpu/src/ambient.rs
++++ b/crates/victory-gpu/src/ambient.rs
+@@ -641,6 +641,12 @@ static SAID_MISS: Said = Said {
+     layers: AtomicU64::new(0),
+ };
+ 
++/// Whether the line of the miss program's notes is due: the first note
++/// (`since` is none) is, then one every ten seconds.
++fn note_due(since: Option<std::time::Instant>, now: std::time::Instant) -> bool {
++    since.is_none_or(|since| now.duration_since(since).as_secs_f32() >= 10.0)
++}
++
+ /// What came of a dispatch of the miss program, counted for the line.
+ #[derive(Clone, Copy, PartialEq, Debug)]
+ pub(crate) enum MissNote {
+@@ -676,13 +682,12 @@ pub(crate) fn note_miss(note: MissNote) {
+     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+     let now = std::time::Instant::now();
+-    let Some(since) = *last else {
+-        *last = Some(now);
+-        return;
+-    };
+-    if now.duration_since(since).as_secs_f32() < 10.0 {
++    // The first one is said at once (a run of a few seconds shows that the
++    // stand-in ran), the rest every ten seconds.
++    if !note_due(*last, now) {
+         return;
+     }
++    let since = last.unwrap_or(now);
+     *last = Some(now);
+     let layers = s.layers.swap(0, Relaxed);
+     let named: Vec<&str> = [(1, "opaque"), (2, "alpha"), (4, "water"), (8, "other")]
+@@ -1055,6 +1060,16 @@ mod tests {
+         assert_eq!(scrub([0.2, -0.5, 0.9]), [0.2, 0.0, 0.9]);
+     }
+ 
++    #[test]
++    fn the_first_note_of_the_miss_program_is_said_at_once_and_then_every_ten_seconds() {
++        use std::time::{Duration, Instant};
++        let now = Instant::now();
++        assert!(note_due(None, now));
++        assert!(!note_due(Some(now), now));
++        assert!(!note_due(Some(now), now + Duration::from_secs(9)));
++        assert!(note_due(Some(now), now + Duration::from_secs(10)));
++    }
++
+     /// The passes compile with the system's compiler and the host takes them.
+     #[test]
+     fn the_passes_build() {
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 745b3d44..0f2d7c77 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -4215,7 +4215,7 @@ impl State {
+                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
+             }
+         }
+-        crate::rtlog::dispatched(&p.name, crate::pipeline::is_builder(self.pipeline as This));
++        crate::rtlog::dispatched(p, crate::pipeline::is_builder(self.pipeline as This), crate::rtlog::How::Direct([x, y, z]));
+         // SAFETY: an open list with everything set.
+         unsafe { list.list.Dispatch(x, y, z) };
+         self.note_ran("dispatch");
+@@ -5835,7 +5835,7 @@ impl State {
+             return false;
+         }
+         if kind == DISPATCH {
+-            crate::rtlog::dispatched(&p.name, crate::pipeline::is_builder(self.pipeline as This));
++            crate::rtlog::dispatched(p, crate::pipeline::is_builder(self.pipeline as This), crate::rtlog::How::Indirect(max));
+         }
+         // Indirect rectangles (the title's tiled lighting, 256
+         // indirect draws a frame, makes their corners from the vertex
+diff --git a/crates/victory-gpu/src/pipeline.rs b/crates/victory-gpu/src/pipeline.rs
+index ab90d55b..f299598f 100644
+--- a/crates/victory-gpu/src/pipeline.rs
++++ b/crates/victory-gpu/src/pipeline.rs
+@@ -67,10 +67,98 @@ pub(crate) struct Shader {
+     /// A pixel program's part in a mirror's view ([`crate::mirror`]).
+     #[cfg(windows)]
+     pub(crate) mirror: Option<crate::mirror::Part>,
++    /// A compute program's part in the title's ray tracing, by its name in
++    /// the container ([`rt_kind`]; the structure builder has no name and is
++    /// known by its pipeline, `of_builder`).
++    pub(crate) rt: Option<RtKind>,
+     #[cfg(windows)]
+     translated: OnceLock<Option<Translated>>,
+ }
+ 
++/// What a ray-tracing program of the title does, as its container's name
++/// says (`CS_RaytracingResolve`, `CS_RayMiss_<hash>`, ...).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum RtKind {
++    /// `CS_RaytracingResolve`: shades what the rays hit.
++    Resolve,
++    /// `CS_RayMiss_<hash>`: what a ray that hit nothing sees.
++    Miss,
++    /// `CS_RayMiss_Volumetrics_..`: the same for the air's volume.
++    MissVolumetrics,
++    /// `CS_ScreenProbes_ActivateRays`: which of the screen probes' rays run.
++    ActivateRays,
++    /// The structure builder's programs (no name: known by the pipeline).
++    Builder,
++    /// Another program named for ray tracing (`CS_Raytracing..`).
++    Other,
++}
++
++impl RtKind {
++    /// How many kinds there are.
++    pub(crate) const COUNT: usize = 6;
++    /// Every kind, in the order of [`RtKind::index`].
++    pub(crate) const ALL: [RtKind; RtKind::COUNT] = [
++        RtKind::Resolve,
++        RtKind::Miss,
++        RtKind::MissVolumetrics,
++        RtKind::ActivateRays,
++        RtKind::Builder,
++        RtKind::Other,
++    ];
++
++    pub(crate) fn index(self) -> usize {
++        self as usize
++    }
++
++    /// As the frame line says it.
++    pub(crate) fn label(self) -> &'static str {
++        match self {
++            RtKind::Resolve => "resolve",
++            RtKind::Miss => "CS_RayMiss",
++            RtKind::MissVolumetrics => "CS_RayMiss_Volumetrics",
++            RtKind::ActivateRays => "ActivateRays",
++            RtKind::Builder => "builder",
++            RtKind::Other => "other ray-tracing",
++        }
++    }
++}
++
++/// The ray-tracing program a shader container is, by the names in it: one
++/// pass over the bytes, the same search the pipeline code does for a name
++/// (`make::named`). A container with several names is the first of
++/// resolve, miss, volumetrics' miss, activate, other.
++pub(crate) fn rt_kind(container: &[u8]) -> Option<RtKind> {
++    let mut best: Option<RtKind> = None;
++    let mut from = 0;
++    while let Some(off) = container[from..].iter().position(|&b| b == b'C') {
++        let at = from + off;
++        from = at + 1;
++        let rest = &container[at..];
++        let found = if rest.starts_with(b"CS_RaytracingResolve") {
++            RtKind::Resolve
++        } else if rest.starts_with(b"CS_RayMiss_Volumetrics") {
++            RtKind::MissVolumetrics
++        } else if rest.starts_with(b"CS_RayMiss") {
++            RtKind::Miss
++        } else if rest.starts_with(b"CS_ScreenProbes_ActivateRays") {
++            RtKind::ActivateRays
++        } else if rest.starts_with(b"CS_Raytracing") || rest.starts_with(b"CS_RayTracing") {
++            RtKind::Other
++        } else {
++            continue;
++        };
++        // (The order of the enum is the order of the preference, builder
++        // aside, which no name gives.)
++        if best.is_none_or(|b| found.index() < b.index()) {
++            best = Some(found);
++        }
++        if found == RtKind::Resolve {
++            break;
++        }
++    }
++    best
++}
++
+ impl std::fmt::Debug for Shader {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         write!(f, "{} {}", self.stage, self.hash)
+@@ -121,6 +209,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
+                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+                 #[cfg(windows)]
+                 mirror: (stage == "pixel").then(|| crate::mirror::part(bytes)).flatten(),
++                rt: (stage == "compute").then(|| rt_kind(bytes)).flatten(),
+                 #[cfg(windows)]
+                 translated: OnceLock::new(),
+             })
+@@ -840,6 +929,41 @@ mod tests {
+     use super::*;
+     use crate::object::{S_OK, slot};
+ 
++    #[test]
++    fn a_container_that_holds_the_resolves_name_is_a_resolve() {
++        let mut bytes = vec![0x44, 0x58, 0x42, 0x43, 0, 1, 2];
++        bytes.extend_from_slice(b"water:CS_RaytracingResolve_12ab34cd");
++        bytes.extend_from_slice(&[9, 9, 9]);
++        assert_eq!(rt_kind(&bytes), Some(RtKind::Resolve));
++        // And the shader made from it says so, and no other stage does.
++        assert_eq!(shader("compute", &bytes).rt, Some(RtKind::Resolve));
++        // (Another container: they are shared by their bytes alone.)
++        bytes.push(1);
++        assert_eq!(shader("pixel", &bytes).rt, None);
++    }
++
++    #[test]
++    fn the_other_ray_tracing_programs_are_told_apart_by_their_names() {
++        assert_eq!(rt_kind(b"..CS_RayMiss_de6b91a6_Wrapped.."), Some(RtKind::Miss));
++        assert_eq!(rt_kind(b"..CS_RayMiss_Volumetrics_3c5d8c00.."), Some(RtKind::MissVolumetrics));
++        assert_eq!(rt_kind(b"x:CS_ScreenProbes_ActivateRays"), Some(RtKind::ActivateRays));
++        assert_eq!(rt_kind(b"CS_RaytracingSomethingNew"), Some(RtKind::Other));
++        // Not ray tracing: other names, a name cut short, nothing.
++        assert_eq!(rt_kind(b"CS_ScreenProbes_TemporalResolve"), None);
++        assert_eq!(rt_kind(b"CS_Ray"), None);
++        assert_eq!(rt_kind(b"CCCCCCS_"), None);
++        assert_eq!(rt_kind(b""), None);
++    }
++
++    #[test]
++    fn a_container_with_several_names_is_the_first_kind() {
++        assert_eq!(rt_kind(b"CS_RayMiss_00000000 CS_RaytracingResolve"), Some(RtKind::Resolve));
++        assert_eq!(rt_kind(b"CS_RaytracingX CS_RayMiss_Volumetrics_1"), Some(RtKind::MissVolumetrics));
++        for (i, kind) in RtKind::ALL.into_iter().enumerate() {
++            assert_eq!(kind.index(), i);
++        }
++    }
++
+     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {
+         pipeline(p)
+             .shaders
+diff --git a/crates/victory-gpu/src/rtlog.rs b/crates/victory-gpu/src/rtlog.rs
+index 4976fb0d..c5f090db 100644
+--- a/crates/victory-gpu/src/rtlog.rs
++++ b/crates/victory-gpu/src/rtlog.rs
+@@ -45,8 +45,12 @@
+ //! **The log** (a line a frame, and the lines of the events below: the first
+ //! ones all, then one in so many):
+ //!
+-//! - `rt frame N`: the builder's, the resolve and the `CS_RayMiss`
+-//!   dispatches, the size asks and what became of them, the copies of
++//! - `rt frame N`: the dispatches of the builder's programs, of the resolves,
++//!   of `CS_RayMiss` (and its volumetrics' form), of the screen probes'
++//!   `ActivateRays` and of other programs named for ray tracing, each as
++//!   direct+indirect (told by the program's kind in its container, not by
++//!   its printed name, which has only the stage and a hash), the groups the
++//!   direct resolves asked for, the size asks and what became of them, the copies of
+ //!   structures, the time of the title's thread recording and of the
+ //!   submitting thread landing, the overlaps found, and the ray-tracing
+ //!   methods of the device and of lists that the title called and the layer
+@@ -73,6 +77,8 @@ use std::sync::{Mutex, OnceLock};
+ use std::time::Instant;
+ 
+ use crate::host::HostList;
++use crate::pipeline::RtKind;
++use crate::pipeline::host::HostPipeline;
+ 
+ /// Frames a placed structure counts as live: the title frees such memory
+ /// some frames after it was placed, and an address given again later is not
+@@ -355,9 +361,14 @@ fn ledger() -> std::sync::MutexGuard<'static, Option<Ledger>> {
+ }
+ 
+ // Counters of the frame being counted (the frame line takes them).
+-static BUILDER: AtomicU64 = AtomicU64::new(0);
+-static RESOLVE: AtomicU64 = AtomicU64::new(0);
+-static MISS: AtomicU64 = AtomicU64::new(0);
++/// Dispatches by kind of program: direct (`Dispatch`) and indirect
++/// (`ExecuteIndirect`), counted apart.
++static DIRECT: [AtomicU64; RtKind::COUNT] = [const { AtomicU64::new(0) }; RtKind::COUNT];
++static INDIRECT: [AtomicU64; RtKind::COUNT] = [const { AtomicU64::new(0) }; RtKind::COUNT];
++/// The groups the direct dispatches of resolves asked for, and the records
++/// the indirect ones may run (their group counts are in the title's buffer).
++static RESOLVE_GROUPS: AtomicU64 = AtomicU64::new(0);
++static RESOLVE_RECORDS: AtomicU64 = AtomicU64::new(0);
+ static ASKS: AtomicU64 = AtomicU64::new(0);
+ static LANDED: AtomicU64 = AtomicU64::new(0);
+ static RAISED: AtomicU64 = AtomicU64::new(0);
+@@ -391,23 +402,62 @@ fn count(counter: &AtomicU64, total: usize) -> u64 {
+     counter.fetch_add(1, Relaxed);
+     TOTALS[total].fetch_add(1, Relaxed) + 1
+ }
+-/// A dispatch (`builder`: of the builder's program), by the program's name:
++/// How a dispatch was made.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum How {
++    /// `Dispatch` with these groups.
++    Direct([u32; 3]),
++    /// `ExecuteIndirect`, with at most this many records.
++    Indirect(u32),
++}
++
++/// What a dispatch is, for the count: the builder's programs are known by
++/// their pipeline (`builder`), the others by the name in the container
++/// (`rt`, [`crate::pipeline::Shader::rt`]).
++fn kind_of(builder: bool, rt: Option<RtKind>) -> Option<RtKind> {
++    if builder { Some(RtKind::Builder) } else { rt }
++}
++
++/// A dispatch of pipeline `p` (`builder`: it is one of the builder's):
+ /// counted for the frame line, which is made when the title's frame has
+-/// moved on.
+-pub(crate) fn dispatched(name: &str, builder: bool) {
++/// moved on. The kind is the shader's own ([`RtKind`]), not a match on the
++/// pipeline's printed name, which says only the stage and the hash.
++pub(crate) fn dispatched(p: &HostPipeline, builder: bool, how: How) {
+     if !log_on() {
+         return;
+     }
+     tick(crate::frame::current());
+-    if builder {
+-        BUILDER.fetch_add(1, Relaxed);
+-    } else if name.contains("CS_RaytracingResolve") {
+-        RESOLVE.fetch_add(1, Relaxed);
+-    } else if name.contains("CS_RayMiss") {
+-        MISS.fetch_add(1, Relaxed);
++    count_dispatch(kind_of(builder, p.stages.first().and_then(|s| s.shader.rt)), how);
++}
++
++fn count_dispatch(kind: Option<RtKind>, how: How) {
++    let Some(kind) = kind else { return };
++    match how {
++        How::Direct([x, y, z]) => {
++            DIRECT[kind.index()].fetch_add(1, Relaxed);
++            if kind == RtKind::Resolve {
++                RESOLVE_GROUPS.fetch_add(u64::from(x) * u64::from(y) * u64::from(z), Relaxed);
++            }
++        }
++        How::Indirect(records) => {
++            INDIRECT[kind.index()].fetch_add(1, Relaxed);
++            if kind == RtKind::Resolve {
++                RESOLVE_RECORDS.fetch_add(u64::from(records), Relaxed);
++            }
++        }
+     }
+ }
+ 
++/// The dispatches of a frame by kind, as the frame line says them: `direct +
++/// indirect` for each kind that ran.
++fn kinds_text(direct: &[u64; RtKind::COUNT], indirect: &[u64; RtKind::COUNT]) -> String {
++    RtKind::ALL
++        .iter()
++        .map(|k| format!("{} {}+{}", k.label(), direct[k.index()], indirect[k.index()]))
++        .collect::<Vec<_>>()
++        .join(", ")
++}
++
+ /// The time the title's thread took in [`crate::memory::ready`] of a builder
+ /// dispatch.
+ pub(crate) fn record_time(started: Instant) {
+@@ -468,7 +518,10 @@ fn tick(frame: u64) {
+         return;
+     }
+     let take = |c: &AtomicU64| c.swap(0, Relaxed);
+-    let (builder, resolve, miss) = (take(&BUILDER), take(&RESOLVE), take(&MISS));
++    let direct: [u64; RtKind::COUNT] = std::array::from_fn(|i| take(&DIRECT[i]));
++    let indirect: [u64; RtKind::COUNT] = std::array::from_fn(|i| take(&INDIRECT[i]));
++    let (groups, records) = (take(&RESOLVE_GROUPS), take(&RESOLVE_RECORDS));
++    let dispatches: u64 = direct.iter().chain(indirect.iter()).sum();
+     let (asks, landed, raised, copies) = (take(&ASKS), take(&LANDED), take(&RAISED), take(&COPIES));
+     let (before, short, overlaps, no_header) =
+         (take(&BEFORE_LANDED), take(&UNDERSIZED), take(&OVERLAPS), take(&NO_HEADER));
+@@ -486,12 +539,13 @@ fn tick(frame: u64) {
+     }
+     // A frame with nothing in it is not said, after the first few.
+     static EMPTY: AtomicU64 = AtomicU64::new(0);
+-    let quiet = builder + resolve + miss + asks + landed + copies + overlaps == 0 && methods.is_empty();
++    let quiet = dispatches + asks + landed + copies + overlaps == 0 && methods.is_empty();
+     if quiet && EMPTY.fetch_add(1, Relaxed) >= 20 {
+         return;
+     }
++    let kinds = kinds_text(&direct, &indirect);
+     tracing::info!(
+-        "rt frame {}: builder {builder}, resolve {resolve}, CS_RayMiss {miss} dispatches; size asks {asks} (and {off} whose slot is not in a small title buffer), landed {landed} (raised {raised}, header not usable {no_header}); \
++        "rt frame {}: dispatches (direct+indirect): {kinds}; resolves asked {groups} groups direct and up to {records} records indirect; size asks {asks} (and {off} whose slot is not in a small title buffer), landed {landed} (raised {raised}, header not usable {no_header}); \
+          structure copies {copies} (read before landed {before}, needing more than they took {short}); overlaps {overlaps}; \
+          structure memory: title thread {:.2} ms recording, submit thread {:.2} ms landing (headers {:.2} ms of it); \
+          ray-tracing methods called that we do not have:{}",
+@@ -968,6 +1022,48 @@ mod tests {
+         assert!(q.by_base.len() <= MOST_PLACED);
+     }
+ 
++    #[test]
++    fn a_dispatch_is_of_the_builder_by_its_pipeline_and_of_the_rest_by_its_shader() {
++        assert_eq!(kind_of(true, None), Some(RtKind::Builder));
++        assert_eq!(kind_of(true, Some(RtKind::Resolve)), Some(RtKind::Builder));
++        assert_eq!(kind_of(false, Some(RtKind::Resolve)), Some(RtKind::Resolve));
++        assert_eq!(kind_of(false, None), None);
++    }
++
++    #[test]
++    fn direct_and_indirect_dispatches_are_counted_apart() {
++        // (The counters are the run's: only the differences are looked at.)
++        let read = || {
++            let all = |a: &[AtomicU64; RtKind::COUNT]| std::array::from_fn::<u64, { RtKind::COUNT }, _>(|i| a[i].load(Relaxed));
++            (all(&DIRECT), all(&INDIRECT), RESOLVE_GROUPS.load(Relaxed), RESOLVE_RECORDS.load(Relaxed))
++        };
++        let before = read();
++        count_dispatch(Some(RtKind::Resolve), How::Direct([4, 3, 2]));
++        count_dispatch(Some(RtKind::Resolve), How::Indirect(7));
++        count_dispatch(Some(RtKind::Miss), How::Direct([1, 1, 1]));
++        count_dispatch(None, How::Direct([9, 9, 9]));
++        let after = read();
++        let resolve = RtKind::Resolve.index();
++        assert!(after.0[resolve] > before.0[resolve] && after.1[resolve] > before.1[resolve]);
++        assert!(after.0[RtKind::Miss.index()] > before.0[RtKind::Miss.index()]);
++        assert!(after.1[RtKind::Miss.index()] == before.1[RtKind::Miss.index()]);
++        // 24 groups from the direct resolve, 7 records from the indirect one;
++        // the miss adds none to either.
++        assert!(after.2 >= before.2 + 24 && after.3 >= before.3 + 7);
++    }
++
++    #[test]
++    fn the_frame_line_says_each_kind_as_direct_plus_indirect() {
++        let mut direct = [0u64; RtKind::COUNT];
++        let mut indirect = [0u64; RtKind::COUNT];
++        direct[RtKind::Resolve.index()] = 287;
++        indirect[RtKind::Builder.index()] = 5;
++        let text = kinds_text(&direct, &indirect);
++        assert!(text.contains("resolve 287+0"), "{text}");
++        assert!(text.contains("builder 0+5"), "{text}");
++        assert!(text.contains("CS_RayMiss 0+0"), "{text}");
++    }
++
+     #[test]
+     fn the_first_lines_are_all_said_and_then_one_in_so_many() {
+         assert!(said(1, 3, 10) && said(3, 3, 10));

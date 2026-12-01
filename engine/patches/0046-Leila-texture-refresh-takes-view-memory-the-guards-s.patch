@@ -1,0 +1,175 @@
+From c2d1d8fe8754ec9bdeaeeef86aecdb06c05ad924 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 17:45:36 +0000
+Subject: [PATCH 046/156] Leila: texture refresh takes view memory the guards
+ saw no write to from the bits, nothing asked or collected
+ (VICTORY_TEXTURE_QUIET=0)
+
+A texture checked a thousand times a frame asked the write watch, under the same bits, for a list of pages it then compared. For view memory the guards saw no write to since the last look, the bits already say so: Staging's check now asks watch::unwritten_since first, which answers from the bits alone when no page was written after the last asking (and the range is no view, was asked ahead, or has a page written: not known, and the caller asks as before). VICTORY_TEXTURE_QUIET=0 asks as before.
+
+Tests: new unit test in watch (a view nothing wrote to is told unwritten from the bits with the number of the asking writes would give; a page the journal names as written after it, a write through the view, and memory that is no view are not).
+---
+ crates/victory-gpu/src/texture.rs | 28 +++++++---
+ crates/victory-gpu/src/watch.rs   | 93 +++++++++++++++++++++++++++++++
+ 2 files changed, 114 insertions(+), 7 deletions(-)
+
+diff --git a/crates/victory-gpu/src/texture.rs b/crates/victory-gpu/src/texture.rs
+index 7334f7e8..9a9ee55a 100644
+--- a/crates/victory-gpu/src/texture.rs
++++ b/crates/victory-gpu/src/texture.rs
+@@ -1465,7 +1465,20 @@ impl Staging {
+         if alone && !exact && last.hash.is_some() {
+             return 0;
+         }
+-        if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
++        static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        let guard_on = *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"));
++        // View memory the guards saw no write to since the last look (the
++        // bits say so, nothing is collected or asked): what the two askings
++        // below answer then, without the first one's wait for the range and
++        // question to the kernel, which a view refuses. `VICTORY_TEXTURE_QUIET=0`:
++        // asked as before.
++        static QUIET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        let quiet = if !alone && guard_on && last.asked != 0 && *QUIET.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_QUIET").is_none_or(|v| v != "0")) {
++            waited(1, || crate::watch::unwritten_since(start, start + size, last.asked))
++        } else {
++            None
++        };
++        if quiet.is_none() && !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
+             if !exact && last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
+                 return 0;
+             }
+@@ -1490,15 +1503,16 @@ impl Staging {
+         // the hash, which is taken every eighth frame only, by the
+         // texture's address, so the textures take turns.
+         // `VICTORY_TEXTURE_GUARD=0` hashes at every check, as before.
+-        static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+         // The guard saw no write: a change the hash finds came another way.
+         let mut blind = false;
+-        if !alone
+-            && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
+-            && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
+-        {
++        let asked = match quiet {
++            Some(now) => Some((now, true)),
++            None if !alone && guard_on => waited(1, || crate::watch::writes(start, start + size, true))
++                .map(|(now, written)| (now, last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked))),
++            None => None,
++        };
++        if let Some((now, unwritten)) = asked {
+             const HASH_EVERY: u64 = 8;
+-            let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
+             last.asked = now;
+             let frame = crate::frame::current();
+             let turn = frame
+diff --git a/crates/victory-gpu/src/watch.rs b/crates/victory-gpu/src/watch.rs
+index 763311a3..0a4f3643 100644
+--- a/crates/victory-gpu/src/watch.rs
++++ b/crates/victory-gpu/src/watch.rs
+@@ -1464,6 +1464,38 @@ fn published(start: usize, end: usize) -> bool {
+     light() && PUBLISHED.all(first, last) && !BESIDE.any(first, last)
+ }
+ 
++/// What [`writes`]`(start, end, true)` answers from the bits alone (the
++/// range is view memory read-only since an asking noted it, no asking ahead
++/// holds it) when no page of it was written after the asking `since`: the
++/// asking's number, as `writes` gives it. `None` in every other case (a page
++/// written, memory that is no view, the range asked ahead): the caller asks
++/// as before. Nothing is collected: a texture checked a thousand times a
++/// frame asked, under the same bits, for a list of pages it then compared.
++pub(crate) fn unwritten_since(start: usize, end: usize, since: u64) -> Option<u64> {
++    if !published(start, end) {
++        return None;
++    }
++    // As `writes` does, before it looks at the bits.
++    if soft().is_none() {
++        materialize(start, end.saturating_sub(start));
++        if !published(start, end) {
++            return None;
++        }
++    }
++    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
++    let j = journal();
++    // (Asked ahead, `writes` answers from the journal whatever the bits say.)
++    if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) || j.written.range(first..last).any(|(_, &w)| w > since) {
++        return None;
++    }
++    #[cfg(feature = "diagnostics")]
++    {
++        tally(2, 1);
++        crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
++    }
++    Some(next_asking())
++}
++
+ /// Since the last frame line: what asking about title memory was. Kernel
+ /// askings and the KiB they walked; view ranges answered by their bits, by
+ /// the guards whole clean, and block by block; blocks made read-only; blocks
+@@ -3322,6 +3354,67 @@ mod tests {
+     };
+     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+ 
++    /// A view the guards saw no write to is told so from the bits, with the
++    /// number of the asking `writes` would give; a write, a page written
++    /// after the asking asked about, or memory that is no view, is not.
++    #[test]
++    fn a_view_nothing_wrote_to_is_told_unwritten_from_the_bits() {
++        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
++        if !light() {
++            return;
++        }
++        // SAFETY: a pagefile section of two blocks, mapped read-write.
++        let view = unsafe {
++            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (2 * BLOCK) as u32, std::ptr::null());
++            assert!(!section.is_null());
++            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * BLOCK)
++        };
++        let at = view.Value as usize;
++        assert_ne!(at, 0);
++        let end = at + 2 * BLOCK;
++        let (first, last) = (at / PAGE, end.div_ceil(PAGE));
++        // Not asked about yet: not known.
++        assert_eq!(unwritten_since(at, end, u64::MAX), None);
++        let (asked, _) = writes(at, end, true).expect("a view");
++        // As `writes` finds it, and what it names was written before `since`.
++        let (again, found) = writes(at, end, true).expect("a view");
++        assert!(found.iter().all(|&(_, w)| w <= asked.max(again)));
++        let quiet = unwritten_since(at, end, again).expect("read-only since it was asked about");
++        assert!(quiet > again);
++        // A page the journal names as written after `since` is not quiet.
++        let stamp = {
++            let mut j = journal_mut();
++            let now = next_asking();
++            j.note(first, WHOLE, now);
++            now
++        };
++        assert_eq!(unwritten_since(at, end, stamp - 1), None);
++        assert!(unwritten_since(at, end, stamp).is_some());
++        assert!(j_written(first) == Some(stamp) && last > first);
++        // A write through the view opens its block: not known any more.
++        // SAFETY: inside our view; the guard's fault handler opens the block.
++        unsafe { (at as *mut u8).write_volatile(1) };
++        assert_eq!(unwritten_since(at, end, u64::MAX), None);
++        let (now, found) = writes(at, end, true).expect("a view");
++        assert!(found.contains(&(first, now)));
++        assert_eq!(unwritten_since(at, end, now - 1), None);
++        // Memory that is no view.
++        // SAFETY: a fresh write-watched allocation, freed below.
++        let p = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
++        assert_ne!(p, 0);
++        writes(p, p + PAGE, true);
++        assert_eq!(unwritten_since(p, p + PAGE, u64::MAX), None);
++        // SAFETY: ours, freed once.
++        unsafe { VirtualFree(p as _, 0, MEM_RELEASE) };
++        title_memory_unmapping(at, 2 * BLOCK);
++        // SAFETY: our view.
++        unsafe { UnmapViewOfFile(view) };
++    }
++
++    fn j_written(page: usize) -> Option<u64> {
++        journal().written.get(&page).copied()
++    }
++
+     #[test]
+     fn written_pages_are_reported_to_every_asker() {
+         // SAFETY: a fresh write-watched allocation, freed at the end.

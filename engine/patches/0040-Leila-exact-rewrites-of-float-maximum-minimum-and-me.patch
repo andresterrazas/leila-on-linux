@@ -1,0 +1,743 @@
+From be2651fa19e48fe5bd729b28747d0a7547af7781 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 17:45:35 +0000
+Subject: [PATCH 040/156] Leila: exact rewrites of float maximum, minimum and
+ median on any host (VICTORY_MINMAX_NONZERO, VICTORY_MED3_CLAMP)
+
+- VICTORY_MINMAX_NONZERO: a maximum or minimum with a constant whose magnitude bits are not all zero skips the test for two zeros and its select. That test is made on the bits, so it is false for any other operand and the select picks FMax's own result: exact by construction, on every host (a denormal or NaN constant counts).
+- VICTORY_MED3_CLAMP: the median of a value and two constants is min(max(x, lo), hi) (a NaN value gives lo, as the general form does) where both constants are normal numbers or infinities. Bounds that are zero are left to the general form: a host's maximum of -0 and +0 is its own, and WARP's depends on the order of the operands.
+
+Each switch is on unless =0, and is in the translation fingerprint automatically (build.rs lists the VICTORY_* names of the crate's source; a test checks both are listed). The shader cache goes cold. max_min and med3 moved from lower.rs to lower/minmax.rs, a new file (lower.rs shrinks by 59 lines).
+
+Tests (valu_tests/cost_checks.rs, with a test-only census::counting): each program is translated with no rewrite, each alone and all on, and run on the card and on WARP over denormals, signed zeros, NaNs and infinities in every operand: every store is bit-identical, and the programs the rewrites apply to write fewer instructions (max(x, 1.0) 19 to 13; med3 with bounds -1 and 2 20 to 14; a run of five 60 to 53). Programs they must leave alone (a zero bound, a denormal bound, a NaN bound, two variables) come out the same.
+---
+ .../victory-shader/src/emit/bitcode/census.rs |  20 ++
+ crates/victory-shader/src/emit/cost.rs        |  99 ++++++
+ crates/victory-shader/src/emit/lower.rs       |  60 +---
+ .../victory-shader/src/emit/lower/minmax.rs   | 133 +++++++
+ crates/victory-shader/src/emit/mod.rs         |   1 +
+ crates/victory-shader/src/emit/valu_tests.rs  |   2 +
+ .../src/emit/valu_tests/cost_checks.rs        | 326 ++++++++++++++++++
+ 7 files changed, 582 insertions(+), 59 deletions(-)
+ create mode 100644 crates/victory-shader/src/emit/cost.rs
+ create mode 100644 crates/victory-shader/src/emit/lower/minmax.rs
+ create mode 100644 crates/victory-shader/src/emit/valu_tests/cost_checks.rs
+
+diff --git a/crates/victory-shader/src/emit/bitcode/census.rs b/crates/victory-shader/src/emit/bitcode/census.rs
+index 03eeccfd..57365710 100644
+--- a/crates/victory-shader/src/emit/bitcode/census.rs
++++ b/crates/victory-shader/src/emit/bitcode/census.rs
+@@ -57,8 +57,28 @@ fn fnv(bytes: &[u8]) -> u64 {
+     })
+ }
+ 
++#[cfg(test)]
++thread_local! {
++    /// Tests only: whether this thread counts the modules it writes.
++    static COUNTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// Tests only: runs `f` with this thread counting the modules it writes
++/// (see [`take`]), as `VICTORY_SHADER_CENSUS` does for the whole process.
++#[cfg(test)]
++pub(crate) fn counting<R>(f: impl FnOnce() -> R) -> R {
++    let old = COUNTING.replace(true);
++    let r = f();
++    COUNTING.set(old);
++    r
++}
++
+ /// Whether modules are counted (`VICTORY_SHADER_CENSUS` set).
+ pub fn enabled() -> bool {
++    #[cfg(test)]
++    if COUNTING.get() {
++        return true;
++    }
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+     *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_CENSUS").is_some())
+ }
+diff --git a/crates/victory-shader/src/emit/cost.rs b/crates/victory-shader/src/emit/cost.rs
+new file mode 100644
+index 00000000..c33602b3
+--- /dev/null
++++ b/crates/victory-shader/src/emit/cost.rs
+@@ -0,0 +1,99 @@
++//! Switches of the rewrites that make translated shaders cheaper on any
++//! host (the `VICTORY_RDNA_FLOAT` rewrites of [`super::rdna`] are the ones
++//! that apply only on the console's own kind of hardware). Each rewrite is
++//! exact (the program stores the same bits with it as without) and on unless
++//! its switch is `0`; every switch is read by the translation, so each is part of [`super::translation_fingerprint`]
++//! (`build.rs` lists the `VICTORY_*` names in this crate's source).
++//!
++//! | Switch | Rewrite |
++//! |--------|---------|
++//! | `VICTORY_MINMAX_NONZERO` | the test for two zeros in a maximum or minimum is left out where one operand is a constant that is not zero |
++//! | `VICTORY_MED3_CLAMP` | the median of a value and two constants is a clamp |
++//!
++//! Rewrites that would leave out denormal flushes of values that cannot be
++//! denormals are not here: the float lowering (`lower/minmax.rs`) does not
++//! flush denormals, so there is nothing for them to leave out.
++
++use std::sync::OnceLock;
++
++/// One rewrite of this module's table.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum Rewrite {
++    MinMaxNonzero = 1,
++    Med3Clamp = 2,
++}
++
++/// Every rewrite.
++#[cfg(test)]
++pub(crate) const ALL: u32 = 3;
++
++/// The switches, by rewrite.
++const SWITCHES: [(Rewrite, &str); 2] = [
++    (Rewrite::MinMaxNonzero, "VICTORY_MINMAX_NONZERO"),
++    (Rewrite::Med3Clamp, "VICTORY_MED3_CLAMP"),
++];
++
++/// The rewrites on, as a set of [`Rewrite`] bits, by the environment.
++fn from_environment() -> u32 {
++    SWITCHES
++        .iter()
++        .filter(|(_, name)| std::env::var_os(name).is_none_or(|v| v != "0"))
++        .fold(0, |set, (r, _)| set | *r as u32)
++}
++
++/// Whether `r` is on.
++pub(crate) fn on(r: Rewrite) -> bool {
++    #[cfg(test)]
++    if let Some(set) = FOR_TEST.get() {
++        return set & r as u32 != 0;
++    }
++    static SET: OnceLock<u32> = OnceLock::new();
++    *SET.get_or_init(from_environment) & r as u32 != 0
++}
++
++#[cfg(test)]
++thread_local! {
++    /// Tests only: the rewrites on for this thread.
++    static FOR_TEST: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
++}
++
++/// Tests only: runs `f` with exactly the rewrites in `set` on, on this
++/// thread (a translation runs on the thread that asks for it).
++#[cfg(test)]
++pub(crate) fn with<R>(set: u32, f: impl FnOnce() -> R) -> R {
++    let old = FOR_TEST.replace(Some(set));
++    let r = f();
++    FOR_TEST.set(old);
++    r
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// Each switch is among the `VICTORY_*` names `build.rs` finds, so its
++    /// value joins the translation fingerprint and the shader cache's key.
++    #[test]
++    fn every_rewrite_has_a_switch_in_the_fingerprint() {
++        for (r, name) in SWITCHES {
++            assert!(
++                env!("VICTORY_SHADER_SWITCHES").split(',').any(|n| n == name),
++                "{r:?}: {name}"
++            );
++        }
++        let all = SWITCHES.iter().fold(0, |s, (r, _)| s | *r as u32);
++        assert_eq!(all, ALL);
++    }
++
++    #[test]
++    fn the_rewrites_are_on_unless_a_switch_says_0() {
++        // (the tests run without the switches set)
++        assert_eq!(from_environment(), ALL);
++        with(Rewrite::Med3Clamp as u32, || {
++            assert!(on(Rewrite::Med3Clamp));
++            assert!(!on(Rewrite::MinMaxNonzero));
++        });
++        with(0, || assert!(!on(Rewrite::Med3Clamp)));
++        with(ALL, || assert!(on(Rewrite::MinMaxNonzero)));
++    }
++}
+\ No newline at end of file
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 5dff52dc..7b895fb4 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -32,6 +32,7 @@ mod paired_fp32;
+ pub(super) use paired::{accesses_lds, supports_paired_lds};
+ 
+ mod memory;
++mod minmax;
+ 
+ type Why = &'static str;
+ 
+@@ -4751,28 +4752,6 @@ impl<'a> Lower<'a> {
+         )
+     }
+ 
+-    /// The hardware's maximum (`max`) or minimum of two floats: as DXIL's
+-    /// FMax/FMin, but -0 orders below +0 (RDNA2 ISA, `v_max_f32`), where
+-    /// the compare and select DXIL specifies gives either zero.
+-    fn max_min(&mut self, max: bool, a: V, b: V) -> V {
+-        let c = self.cur;
+-        let r = self.binary(if max { 35 } else { 36 }, a, b);
+-        if host_rdna() & super::rdna::MAX_MIN != 0 {
+-            return r;
+-        }
+-        let (ia, ib) = (self.as_int(a), self.as_int(b));
+-        let either = self.s.m.bin(c, Bin::Or, ia, ib);
+-        let magnitude = self.s.m.i32(0x7FFF_FFFF);
+-        let either = self.s.m.bin(c, Bin::And, either, magnitude);
+-        let zero = self.s.m.i32(0);
+-        let zeros = self.s.m.cmp(c, pred::EQ, either, zero);
+-        // Of two zeros, +0 unless both are -0 (max), -0 unless neither (min).
+-        let op = if max { Bin::And } else { Bin::Or };
+-        let sign = self.s.m.bin(c, op, ia, ib);
+-        let signed = self.as_float(sign);
+-        self.s.m.select(c, zeros, signed, r)
+-    }
+-
+     fn fmad(&mut self, a: V, b: V, c: V) -> V {
+         self.s.op(
+             self.cur,
+@@ -4888,43 +4867,6 @@ impl<'a> Lower<'a> {
+         self.s.m.cmp(c, pred::IUGT, abs, inf)
+     }
+ 
+-    /// The median of three. With a NaN among them the hardware gives the
+-    /// minimum of the three instead (the host's minimum skips NaNs, so that
+-    /// is the smallest number among them).
+-    fn med3(&mut self, a: V, b: V, third: V) -> V {
+-        let c = self.cur;
+-        // Between two constants in order: the lower one for a NaN either way.
+-        if host_rdna() & super::rdna::MED3 != 0 {
+-            let k = [a, b, third].map(|x| self.s.m.float_k(x));
+-            let ordered = match k {
+-                [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
+-                [Some(x), None, Some(y)] => Some((b, a, third, x, y)),
+-                [Some(x), Some(y), None] => Some((third, a, b, x, y)),
+-                _ => None,
+-            };
+-            if let Some((v, p, q, x, y)) = ordered
+-                && !x.is_nan()
+-                && !y.is_nan()
+-                && x != y
+-            {
+-                let (low, high) = if x < y { (p, q) } else { (q, p) };
+-                let t = self.binary(35, v, low);
+-                return self.binary(36, t, high);
+-            }
+-        }
+-        let lo = self.binary(36, a, b);
+-        let hi = self.binary(35, a, b);
+-        let t = self.binary(36, hi, third);
+-        let median = self.binary(35, lo, t);
+-        let least = self.binary(36, lo, third);
+-        let nan_a = self.is_nan_f32(a);
+-        let nan_b = self.is_nan_f32(b);
+-        let nan_3 = self.is_nan_f32(third);
+-        let nan_ab = self.s.m.bin(c, Bin::Or, nan_a, nan_b);
+-        let nan = self.s.m.bin(c, Bin::Or, nan_ab, nan_3);
+-        self.s.m.select(c, nan, least, median)
+-    }
+-
+     /// `a - floor(a)`, which on the hardware never reaches 1.0: where it
+     /// would round to it (a tiny negative `a`), the result is `below_one`,
+     /// the largest value under 1.0 in the operation's width. Hosts differ
+diff --git a/crates/victory-shader/src/emit/lower/minmax.rs b/crates/victory-shader/src/emit/lower/minmax.rs
+new file mode 100644
+index 00000000..ee4975b1
+--- /dev/null
++++ b/crates/victory-shader/src/emit/lower/minmax.rs
+@@ -0,0 +1,133 @@
++//! The hardware's maximum, minimum and median of floats (`v_max_f32`,
++//! `v_min_f32`, `v_max3_f32`, `v_min3_f32`, `v_med3_f32`): DXIL's
++//! `FMax`/`FMin` with -0 ordered below +0 and a NaN taking the median to the
++//! least. Two exact rewrites of `emit::cost` make them cheaper on any host
++//! where the operands say so (`VICTORY_MINMAX_NONZERO`,
++//! `VICTORY_MED3_CLAMP`). Moved here from
++//! `lower.rs`, which is near the policy's size cap.
++//!
++//! This tree reads denormals as the host does and flushes none (`MODE` is not
++//! modelled), so rewrites that leave out flushes of values that cannot be
++//! denormals have nothing to work on here.
++
++use super::*;
++use crate::emit::bitcode::Module;
++use crate::emit::cost::{self, Rewrite};
++
++impl Lower<'_> {
++    /// The hardware's maximum (`max`) or minimum of two floats: as DXIL's
++    /// FMax/FMin, but -0 orders below +0 (RDNA2 ISA, `v_max_f32`), where
++    /// the compare and select DXIL specifies gives either zero.
++    ///
++    /// Where one operand is a constant whose magnitude bits are not all zero,
++    /// the two are never both zero, and the maximum is FMax's own
++    /// (`VICTORY_MINMAX_NONZERO`): the test for two zeros (made on the bits)
++    /// is false whatever the other operand is, so the select after it
++    /// decides nothing. A denormal or NaN constant counts: its bits are not
++    /// zero.
++    pub(super) fn max_min(&mut self, max: bool, a: V, b: V) -> V {
++        let c = self.cur;
++        let r = self.binary(if max { 35 } else { 36 }, a, b);
++        if host_rdna() & super::super::rdna::MAX_MIN != 0 {
++            return r;
++        }
++        let nonzero = |m: &Module, v: V| m.float_k(v).is_some_and(|k| k.to_bits() & 0x7FFF_FFFF != 0);
++        if cost::on(Rewrite::MinMaxNonzero) && (nonzero(&self.s.m, a) || nonzero(&self.s.m, b)) {
++            return r;
++        }
++        let (ia, ib) = (self.as_int(a), self.as_int(b));
++        let either = self.s.m.bin(c, Bin::Or, ia, ib);
++        let magnitude = self.s.m.i32(0x7FFF_FFFF);
++        let either = self.s.m.bin(c, Bin::And, either, magnitude);
++        let zero = self.s.m.i32(0);
++        let zeros = self.s.m.cmp(c, pred::EQ, either, zero);
++        // Of two zeros, +0 unless both are -0 (max), -0 unless neither (min).
++        let op = if max { Bin::And } else { Bin::Or };
++        let sign = self.s.m.bin(c, op, ia, ib);
++        let signed = self.as_float(sign);
++        self.s.m.select(c, zeros, signed, r)
++    }
++
++    /// The median of three. With a NaN among them the hardware gives the
++    /// minimum of the three instead (the host's minimum skips NaNs, so that
++    /// is the smallest number among them).
++    pub(super) fn med3(&mut self, a: V, b: V, third: V) -> V {
++        let c = self.cur;
++        // Between two constants in order: the lower one for a NaN either way.
++        if host_rdna() & super::super::rdna::MED3 != 0 {
++            let k = [a, b, third].map(|x| self.s.m.float_k(x));
++            let ordered = match k {
++                [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
++                [Some(x), None, Some(y)] => Some((b, a, third, x, y)),
++                [Some(x), Some(y), None] => Some((third, a, b, x, y)),
++                _ => None,
++            };
++            if let Some((v, p, q, x, y)) = ordered
++                && !x.is_nan()
++                && !y.is_nan()
++                && x != y
++            {
++                let (low, high) = if x < y { (p, q) } else { (q, p) };
++                let t = self.binary(35, v, low);
++                return self.binary(36, t, high);
++            }
++        }
++        if cost::on(Rewrite::Med3Clamp)
++            && let Some(r) = self.med3_clamp(a, b, third)
++        {
++            return r;
++        }
++        let lo = self.binary(36, a, b);
++        let hi = self.binary(35, a, b);
++        let t = self.binary(36, hi, third);
++        let median = self.binary(35, lo, t);
++        let least = self.binary(36, lo, third);
++        let nan_a = self.is_nan_f32(a);
++        let nan_b = self.is_nan_f32(b);
++        let nan_3 = self.is_nan_f32(third);
++        let nan_ab = self.s.m.bin(c, Bin::Or, nan_a, nan_b);
++        let nan = self.s.m.bin(c, Bin::Or, nan_ab, nan_3);
++        self.s.m.select(c, nan, least, median)
++    }
++
++    /// The median of one value `x` and two constants (the clamp of `x` to a
++    /// range), when two of the three operands are constants that are normal
++    /// numbers or infinities (`VICTORY_MED3_CLAMP`); `None` otherwise. With
++    /// `lo` the lesser and `hi` the greater of the constants, the median of
++    /// the three is `min(max(x, lo), hi)` for every `x` that is no NaN: the
++    /// median is the middle one of three values in one order, and the host's
++    /// maximum and minimum are selections of one of their operands. A NaN `x`
++    /// gives the least of the three, `lo`, as the general form does: the
++    /// maximum of a NaN and `lo` is `lo` (the host's maximum skips a NaN), and
++    /// `lo` is not above `hi`.
++    ///
++    /// Exact on every host, because no two values of the three can differ
++    /// only in a way a host decides on its own: a bound that is a zero is
++    /// left to the general form (`x` of the other zero's sign: a host's
++    /// maximum of -0 and +0 is its own, and WARP's depends on the order of
++    /// the operands, so the two forms came out apart there), and so is a
++    /// denormal bound (what a host makes of a denormal is its own too). This
++    /// is the clamp `rdna::MED3` writes on the console's own kind of
++    /// hardware, on any host: that form stays first, and takes the bounds
++    /// this one leaves.
++    fn med3_clamp(&mut self, a: V, b: V, third: V) -> Option<V> {
++        let k = [a, b, third].map(|v| self.s.m.float_k(v).map(f32::to_bits));
++        let (x, c1, c2) = match k {
++            [None, Some(p), Some(q)] => (a, p, q),
++            [Some(p), None, Some(q)] => (b, p, q),
++            [Some(p), Some(q), None] => (third, p, q),
++            _ => return None,
++        };
++        // (no NaN, no zero, no denormal: the exponent is not 0 and the value no NaN)
++        let odd = |k: u32| k & 0x7FFF_FFFF > 0x7F80_0000 || k & 0x7F80_0000 == 0;
++        if odd(c1) || odd(c2) {
++            return None;
++        }
++        // The order of the floats that are no NaN, as an integer's.
++        let key = |k: u32| if k & 0x8000_0000 != 0 { !k } else { k | 0x8000_0000 };
++        let (lo, hi) = if key(c1) <= key(c2) { (c1, c2) } else { (c2, c1) };
++        let (lo, hi) = (self.s.m.f32(lo), self.s.m.f32(hi));
++        let t = self.binary(35, x, lo);
++        Some(self.binary(36, t, hi))
++    }
++}
+\ No newline at end of file
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index 0bc93f68..4677a21b 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -82,6 +82,7 @@
+ 
+ mod bitcode;
+ mod container;
++mod cost;
+ #[cfg(all(test, windows))]
+ mod cube_lod_tests;
+ #[cfg(all(test, windows))]
+diff --git a/crates/victory-shader/src/emit/valu_tests.rs b/crates/victory-shader/src/emit/valu_tests.rs
+index 468846d8..8a9768ba 100644
+--- a/crates/victory-shader/src/emit/valu_tests.rs
++++ b/crates/victory-shader/src/emit/valu_tests.rs
+@@ -2504,3 +2504,5 @@ fn typed_non_d16_table_load_preserves_integer_bits() {
+         }
+     }
+ }
++
++mod cost_checks;
+diff --git a/crates/victory-shader/src/emit/valu_tests/cost_checks.rs b/crates/victory-shader/src/emit/valu_tests/cost_checks.rs
+new file mode 100644
+index 00000000..e5cb8c2d
+--- /dev/null
++++ b/crates/victory-shader/src/emit/valu_tests/cost_checks.rs
+@@ -0,0 +1,326 @@
++//! The rewrites of `emit::cost` on the host: each
++//! program is translated with every rewrite off, with one on, and with all on,
++//! then run with the same inputs (denormals, zeros of both signs, NaNs,
++//! infinities and ordinary numbers in every operand) on the card and on WARP;
++//! every translation must store the same bits. The rewrites must also have work
++//! in the programs here: they write fewer instructions (by the census,
++//! `emit::census`).
++
++use super::*;
++use crate::emit::census::{self, Census, KINDS};
++use crate::emit::cost::{self, Rewrite};
++
++const NONZERO: u32 = Rewrite::MinMaxNonzero as u32;
++const CLAMP: u32 = Rewrite::Med3Clamp as u32;
++
++/// `body` translated with exactly the rewrites of `set` on, and the counts
++/// of what was written.
++fn built(set: u32, body: &[u32]) -> (HostShader, Census) {
++    cost::with(set, || {
++        census::counting(|| {
++            let shader = build_valu_cs(body);
++            let counts = census::take(&shader.dxil).expect("the module was counted");
++            (shader, counts)
++        })
++    })
++}
++
++fn count(c: &Census, kind: &str) -> u32 {
++    c.counts[KINDS.iter().position(|k| *k == kind).expect("a kind")]
++}
++
++/// What `shader` stores for each case, on each host.
++fn stored(shader: &HostShader, cases: &[[u32; 4]]) -> Vec<(String, u32)> {
++    let mut out = Vec::new();
++    run_cases(shader, cases, |backend, i, _, got| {
++        out.push((format!("{backend} case {i}"), got))
++    });
++    out
++}
++
++/// Floats of every kind: zeros of both signs, the denormals at the ends of
++/// their range, the smallest and largest normals, NaNs of both signs and
++/// quiet or not, infinities, and ordinary numbers either side of 0 and 1.
++const FLOATS: [u32; 20] = [
++    0x0000_0000, // +0
++    0x8000_0000, // -0
++    0x0000_0001, // the smallest denormal
++    0x8000_0001,
++    0x007F_FFFF, // the largest denormal
++    0x807F_FFFF,
++    0x0080_0000, // the smallest normal
++    0x3F80_0000, // 1.0
++    0xBF80_0000, // -1.0
++    0x3F00_0000, // 0.5
++    0xBF00_0000, // -0.5
++    0x4020_0000, // 2.5
++    0xC0A0_0000, // -5.0
++    0x3F7F_FFFF, // below 1.0
++    0x7F7F_FFFF, // the largest finite
++    0x7F80_0000, // +inf
++    0xFF80_0000, // -inf
++    0x7FC0_0000, // a quiet NaN
++    0xFFC0_0001, // a negative quiet NaN
++    0x7F80_0001, // a signalling NaN
++];
++
++/// The floats of `FLOATS` that two operands take, and three (one of each
++/// kind: the runs of cases would take long otherwise).
++const PAIR_FLOATS: [usize; 14] = [0, 1, 2, 3, 4, 6, 7, 8, 9, 12, 15, 16, 17, 18];
++const TRIPLE_FLOATS: [usize; 7] = [0, 1, 2, 7, 8, 12, 17];
++
++/// `FLOATS` in `n` operands, every combination (the rest of the four root
++/// constants 0); two operands take the floats of `PAIR_FLOATS`, three those of
++/// `TRIPLE_FLOATS`.
++fn cases(n: usize) -> Vec<[u32; 4]> {
++    let pick = |of: &[usize]| of.iter().map(|&i| FLOATS[i]).collect::<Vec<u32>>();
++    let floats = match n {
++        1 => FLOATS.to_vec(),
++        2 => pick(&PAIR_FLOATS),
++        _ => pick(&TRIPLE_FLOATS),
++    };
++    let mut out = vec![[0u32; 4]];
++    for k in 0..n {
++        out = out
++            .iter()
++            .flat_map(|c| {
++                floats.iter().map(move |&f| {
++                    let mut c = *c;
++                    c[k] = f;
++                    c
++                })
++            })
++            .collect();
++    }
++    out
++}
++
++/// Every rewrite alone (up to two operands; three take long to run) and all
++/// together store what none does. Those named by `fewer` write fewer
++/// instructions, alone and (if ewer is not 0) together; the others no
++/// more. Returns the counts with none and with all.
++fn agree(what: &str, body: &[u32], operands: usize, fewer: u32) -> (Census, Census) {
++    let cases = cases(operands);
++    let (none, none_counts) = built(0, body);
++    let want = stored(&none, &cases);
++    let mut all_counts = none_counts.clone();
++    let alone: &[u32] = if operands <= 2 {
++        &[NONZERO, CLAMP]
++    } else {
++        &[]
++    };
++    for set in alone.iter().copied().chain([cost::ALL]) {
++        let (shader, counts) = built(set, body);
++        assert_eq!(
++            stored(&shader, &cases),
++            want,
++            "{what}: rewrites {set:#b} store other bits"
++        );
++        let (now, before) = (count(&counts, "total"), count(&none_counts, "total"));
++        if (set == cost::ALL && fewer != 0) || (set != cost::ALL && set & fewer != 0) {
++            assert!(
++                now < before,
++                "{what}: rewrites {set:#b} write {now} instructions, none write {before}"
++            );
++        } else {
++            assert!(
++                now <= before,
++                "{what}: rewrites {set:#b} write {now} instructions, none write {before}"
++            );
++        }
++        if set == cost::ALL {
++            all_counts = counts;
++        }
++    }
++    eprintln!(
++        "{what}: {} instructions with no rewrite, {} with all ({} selects, {} calls, {} bitcasts before; {}, {}, {} after)",
++        count(&none_counts, "total"),
++        count(&all_counts, "total"),
++        count(&none_counts, "select"),
++        count(&none_counts, "math_call"),
++        count(&none_counts, "bitcast"),
++        count(&all_counts, "select"),
++        count(&all_counts, "math_call"),
++        count(&all_counts, "bitcast"),
++    );
++    (none_counts, all_counts)
++}
++
++const V_MIN_F32: u16 = 0x10F;
++const V_MAX_F32: u16 = 0x110;
++const V_MAX3_F32: u16 = 0x154;
++const V_MED3_F32: u16 = 0x157;
++const V_MUL_F32: u16 = 0x108;
++const V_ADD_F32: u16 = 0x103;
++const V_FMA_F32: u16 = 0x14B;
++/// Inline constants 0, 1.0, -1.0, 2.0 and -2.0 as VOP3 sources.
++const ZERO: u16 = 128;
++const ONE: u16 = 242;
++const MINUS_ONE: u16 = 243;
++const TWO: u16 = 244;
++const LITERAL: u16 = 255;
++
++fn v(n: u8) -> u16 {
++    vgpr(n)
++}
++
++/// A maximum or minimum with a constant that is not zero is never one of
++/// two zeros, so it needs no test for two zeros; with a zero it still does.
++/// (The test is on the bits: a denormal or NaN constant is not zero to it.)
++#[test]
++fn a_maximum_with_a_constant_that_is_not_zero_leaves_out_the_test_for_two_zeros() {
++    for (what, op, a, b) in [
++        ("max(x, 1.0)", V_MAX_F32, v(1), ONE),
++        ("min(-1.0, x)", V_MIN_F32, MINUS_ONE, v(1)),
++        ("max(2.0, x)", V_MAX_F32, TWO, v(1)),
++    ] {
++        let body = vop3(op, 0, a, b, 0);
++        agree(what, &body, 1, NONZERO);
++    }
++    // a denormal or a NaN constant is no zero to the test, which is on the bits
++    for (what, bits) in [("a denormal constant", 0x0000_0001u32), ("a NaN constant", 0x7FC0_0000)] {
++        let mut body = Vec::new();
++        body.extend(vop3(V_MAX_F32, 0, v(1), LITERAL, 0));
++        body.push(bits);
++        agree(&format!("max(x, {what})"), &body, 1, NONZERO);
++    }
++    // a zero constant keeps the test
++    for (what, op) in [("max(x, 0)", V_MAX_F32), ("min(x, 0)", V_MIN_F32)] {
++        let body = vop3(op, 0, v(1), ZERO, 0);
++        agree(what, &body, 1, 0);
++    }
++}
++
++/// The median of a value and two constants is the clamp of the value; the
++/// constants may come in either order and either place. A bound that is a zero
++/// or a denormal is left as it was.
++#[test]
++fn the_median_of_a_value_and_two_constants_is_a_clamp() {
++    let (zero, one) = (ZERO, ONE);
++    for (what, a, b, c) in [
++        ("med3(x, -1, 2)", v(1), MINUS_ONE, TWO),
++        ("med3(2, x, -1)", TWO, v(1), MINUS_ONE),
++        ("med3(-1, 2, x)", MINUS_ONE, TWO, v(1)),
++        ("med3(x, 2, 1)", v(1), TWO, one),
++        ("med3(1, x, 2)", one, v(1), TWO),
++    ] {
++        let body = vop3(V_MED3_F32, 0, a, b, c);
++        let (none, all) = agree(what, &body, 1, CLAMP);
++        // (the general form's three tests for a NaN, its select and three of its five calls)
++        assert!(
++            count(&all, "total") + 6 <= count(&none, "total") && count(&all, "select") == 0,
++            "{what}: the median's own code is gone"
++        );
++    }
++    // a bound that is a zero or a denormal stays as it was: a host's maximum of -0 and +0 is
++    // its own, and the clamp could come out apart from the general form there
++    for (what, a, b, c) in [
++        ("med3(x, 0, 1)", v(1), zero, one),
++        ("med3(0, x, 1)", zero, v(1), one),
++        ("med3(x, 1, 0)", v(1), one, zero),
++    ] {
++        let body = vop3(V_MED3_F32, 0, a, b, c);
++        agree(what, &body, 1, 0);
++    }
++    let mut body = Vec::new();
++    body.extend(vop3(V_MED3_F32, 0, v(1), LITERAL, ONE));
++    body.push(0x8000_0000);
++    agree("med3(x, -0, 1)", &body, 1, 0);
++    for (what, bound) in [("a denormal", 0x0000_0001u32), ("a negative denormal", 0x8000_0001)] {
++        let mut body = Vec::new();
++        body.extend(vop3(V_MED3_F32, 0, v(1), LITERAL, ONE));
++        body.push(bound);
++        agree(&format!("med3(x, {what}, 1)"), &body, 1, 0);
++    }
++    let body = vop3(V_MED3_F32, 0, v(1), ONE, ONE);
++    agree("med3(x, 1, 1)", &body, 1, CLAMP);
++    // two variables and a constant stay as they were
++    let body = vop3(V_MED3_F32, 0, v(1), v(2), ONE);
++    agree("med3(x, y, 1)", &body, 2, 0);
++    // a constant that is a NaN stays as it was too
++    let mut body = Vec::new();
++    body.extend(vop3(V_MED3_F32, 0, v(1), LITERAL, ONE));
++    body.push(0x7FC0_0000);
++    agree("med3(x, NaN, 1)", &body, 1, 0);
++}
++
++/// A run of the instructions of a shader's colour math, as the programs
++/// have them: every rewrite together, over inputs of every kind.
++#[test]
++fn a_run_of_float_math_stores_the_same_bits_with_every_rewrite() {
++    let mut body = Vec::new();
++    body.extend(vop3(V_MAX_F32, 5, v(1), v(2), 0)); // v5 = max(x, y)
++    body.extend(vop3_mod(
++        V_MIN_F32,
++        6,
++        v(5),
++        v(3),
++        0,
++        0b001,
++        0b010,
++        0,
++        false,
++    )); // v6 = min(|v5|, -z)
++    body.extend(vop3(V_MED3_F32, 7, v(6), ZERO, ONE)); // v7 = clamp(v6, 0, 1)
++    body.extend(vop3(V_FMA_F32, 5, v(7), v(5), v(2))); // v5 = v7 * v5 + y
++    body.extend(vop3(V_MAX3_F32, 0, v(7), v(5), ONE)); // v0 = max3(v7, v5, 1)
++    agree(
++        "a run of float math",
++        &body,
++        3,
++        NONZERO | CLAMP,
++    );
++}
++
++/// What the rewrites are worth on single instructions and short runs, in
++/// instructions written (`cargo test -p victory-shader cost_report --
++/// --ignored --nocapture`).
++#[test]
++#[ignore = "prints a table"]
++fn cost_report() {
++    let none_all = |body: &[u32]| {
++        let (_, n) = built(0, body);
++        let (_, a) = built(cost::ALL, body);
++        (count(&n, "total"), count(&a, "total"))
++    };
++    let mut rows: Vec<(&str, Vec<u32>)> = Vec::new();
++    let one = |op, a, b, c| vop3(op, 0, a, b, c).to_vec();
++    rows.push(("v_add_f32 x, y", one(V_ADD_F32, v(1), v(2), 0)));
++    rows.push(("v_mul_f32 x, y", one(V_MUL_F32, v(1), v(2), 0)));
++    rows.push(("v_fma_f32 x, y, z", one(V_FMA_F32, v(1), v(2), v(3))));
++    rows.push(("v_max_f32 x, y", one(V_MAX_F32, v(1), v(2), 0)));
++    rows.push(("v_max_f32 x, 1.0", one(V_MAX_F32, v(1), ONE, 0)));
++    rows.push(("v_max_f32 x, 0.0", one(V_MAX_F32, v(1), ZERO, 0)));
++    rows.push(("v_max3_f32 x, y, z", one(V_MAX3_F32, v(1), v(2), v(3))));
++    rows.push(("v_med3_f32 x, y, z", one(V_MED3_F32, v(1), v(2), v(3))));
++    rows.push(("v_med3_f32 x, 0.0, 1.0", one(V_MED3_F32, v(1), ZERO, ONE)));
++    let mut run = Vec::new();
++    run.extend(vop3(V_MAX_F32, 5, v(1), v(2), 0));
++    run.extend(vop3(V_MIN_F32, 0, v(5), v(3), 0));
++    rows.push(("v_max_f32 then v_min_f32 of its result", run));
++    let mut run = Vec::new();
++    run.extend(vop3(V_MAX_F32, 5, v(1), v(2), 0));
++    run.extend(vop3_mod(
++        V_MIN_F32,
++        6,
++        v(5),
++        v(3),
++        0,
++        0b001,
++        0b010,
++        0,
++        false,
++    ));
++    run.extend(vop3(V_MED3_F32, 7, v(6), ZERO, ONE));
++    run.extend(vop3(V_FMA_F32, 5, v(7), v(5), v(2)));
++    run.extend(vop3(V_MAX3_F32, 0, v(7), v(5), ONE));
++    rows.push(("a run of five", run));
++    eprintln!(
++        "{:<42} {:>8} {:>8}",
++        "program (plus the program's own load and store)", "before", "after"
++    );
++    for (what, body) in rows {
++        let (n, a) = none_all(&body);
++        eprintln!("{what:<42} {n:>8} {a:>8}");
++    }
++}

@@ -1,8 +1,8 @@
-From 24a86c0e6e00ee537a0b5826c96391183678b9ba Mon Sep 17 00:00:00 2001
+From 790fdd537287e9882c2ca9a2da1c9a5362a76453 Mon Sep 17 00:00:00 2001
 From: ALi <159044754+tshadofr@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 05:12:13 +0300
-Subject: [PATCH 15/19] Leila: save probe (diagnostics, VICTORY_SAVE_PROBE=1):
- how the title reads its story saves
+Subject: [PATCH 015/156] Leila: save probe (diagnostics,
+ VICTORY_SAVE_PROBE=1): how the title reads its story saves
 
 Off unless VICTORY_SAVE_PROBE=1. Breakpoints on the title's code (the first byte
 of each point; the replaced instruction is done by the handler, nothing is
@@ -37,7 +37,7 @@ block data that decodes to JSON: {"CodeSaveBlocks":[...],
  create mode 100644 crates/victory-loader/src/save_probe.rs
 
 diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
-index e0df32b..4310436 100644
+index e0df32bf..4310436f 100644
 --- a/apps/victory/src/run.rs
 +++ b/apps/victory/src/run.rs
 @@ -339,6 +339,14 @@ pub fn run(
@@ -56,7 +56,7 @@ index e0df32b..4310436 100644
      // clock ticks at that interval (victory-gpu), and the title is given
      // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS
 diff --git a/crates/victory-hle/src/modules/xgamesave.rs b/crates/victory-hle/src/modules/xgamesave.rs
-index 6141c5d..d00643c 100644
+index 6141c5d9..d00643c7 100644
 --- a/crates/victory-hle/src/modules/xgamesave.rs
 +++ b/crates/victory-hle/src/modules/xgamesave.rs
 @@ -829,9 +829,31 @@ extern "system" fn read_blobs(
@@ -100,7 +100,7 @@ index 6141c5d..d00643c 100644
  }
  
 diff --git a/crates/victory-loader/src/crash.rs b/crates/victory-loader/src/crash.rs
-index f22dbab..0c83243 100644
+index f22dbabc..0c832435 100644
 --- a/crates/victory-loader/src/crash.rs
 +++ b/crates/victory-loader/src/crash.rs
 @@ -467,6 +467,36 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
@@ -141,7 +141,7 @@ index f22dbab..0c83243 100644
      // SAFETY: the system passes valid exception pointers.
      if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {
 diff --git a/crates/victory-loader/src/lib.rs b/crates/victory-loader/src/lib.rs
-index 5c80aa0..2a74a88 100644
+index 5c80aa0a..2a74a888 100644
 --- a/crates/victory-loader/src/lib.rs
 +++ b/crates/victory-loader/src/lib.rs
 @@ -38,6 +38,8 @@ mod threads;
@@ -155,7 +155,7 @@ index 5c80aa0..2a74a88 100644
  pub mod write_sites;
 diff --git a/crates/victory-loader/src/save_probe.rs b/crates/victory-loader/src/save_probe.rs
 new file mode 100644
-index 0000000..ab38fff
+index 00000000..ab38fff7
 --- /dev/null
 +++ b/crates/victory-loader/src/save_probe.rs
 @@ -0,0 +1,332 @@

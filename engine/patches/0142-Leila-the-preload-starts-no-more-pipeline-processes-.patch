@@ -1,0 +1,55 @@
+From 21603206677836f2335939756df98f5c50a9a1cf Mon Sep 17 00:00:00 2001
+From: ALi <159044754+tshadofr@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 01:39:55 +0300
+Subject: [PATCH 142/156] Leila: the preload starts no more pipeline processes
+ than the free memory holds
+
+---
+ apps/victory/src/warm.rs      | 3 ++-
+ crates/victory-gpu/src/lib.rs | 5 +++++
+ crates/victory-hle/src/lib.rs | 2 ++
+ 3 files changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/apps/victory/src/warm.rs b/apps/victory/src/warm.rs
+index 6d3ee9fa..2a2dd2fa 100644
+--- a/apps/victory/src/warm.rs
++++ b/apps/victory/src/warm.rs
+@@ -76,7 +76,8 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
+     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+     all.truncate(limit.unwrap_or(usize::MAX));
+     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+-    let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
++    let by_memory = victory_hle::available_ram().map(|free| ((free >> 20).saturating_sub(2048) / 1536).max(1) as usize);
++    let jobs = jobs.unwrap_or_else(|| (cores * 2 / 3).min(by_memory.unwrap_or(usize::MAX))).max(1);
+     println!(
+         "{} pipelines known, {} made before ({fingerprint}, on {card}), {} bad; {} to make, {jobs} processes",
+         keys.len(),
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index 7347ab98..6906f163 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -175,6 +175,11 @@ pub fn frame_phase() -> u32 {
+ pub fn frames_begun() -> u64 {
+     frame::current()
+ }
++
++#[cfg(windows)]
++pub fn available_ram() -> Option<u64> {
++    host::available_physical_ram()
++}
+ #[cfg(windows)]
+ pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+ #[cfg(windows)]
+diff --git a/crates/victory-hle/src/lib.rs b/crates/victory-hle/src/lib.rs
+index ad087c09..c2a9725f 100644
+--- a/crates/victory-hle/src/lib.rs
++++ b/crates/victory-hle/src/lib.rs
+@@ -19,6 +19,8 @@ pub use victory_gpu::frame_phase;
+ #[cfg(windows)]
+ pub use victory_gpu::{LeilaActions, LeilaAsk, LeilaStatus, install_leila_font, provide_leila_actions, set_leila_music_dir};
+ pub use victory_gpu::frames_begun;
++#[cfg(windows)]
++pub use victory_gpu::available_ram;
+ 
+ pub mod modules;
+ mod registry;

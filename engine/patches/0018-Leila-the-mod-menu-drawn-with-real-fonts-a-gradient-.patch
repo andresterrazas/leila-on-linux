@@ -1,7 +1,7 @@
-From 5421aa26a4362c0b138512f020f497833c2b74c0 Mon Sep 17 00:00:00 2001
+From fad8696912fb901a08c331d5572e133b20e16cb0 Mon Sep 17 00:00:00 2001
 From: ALi <159044754+tshadofr@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 06:23:19 +0300
-Subject: [PATCH 18/19] Leila: the mod menu drawn with real fonts, a gradient
+Subject: [PATCH 018/156] Leila: the mod menu drawn with real fonts, a gradient
  header and a glow on the line picked
 
 Text is Windows' own (Segoe UI, anti-aliased), drawn white on black into a
@@ -19,7 +19,7 @@ test writes a preview (VICTORY_LEILA_PREVIEW).
  1 file changed, 313 insertions(+), 118 deletions(-)
 
 diff --git a/crates/victory-gpu/src/host/leila.rs b/crates/victory-gpu/src/host/leila.rs
-index 25af78c..767fcc7 100644
+index 25af78cb..767fcc7e 100644
 --- a/crates/victory-gpu/src/host/leila.rs
 +++ b/crates/victory-gpu/src/host/leila.rs
 @@ -21,7 +21,6 @@ use windows::Win32::Graphics::Dxgi::Common::*;

@@ -1,0 +1,173 @@
+From 26f7a5e9154b21df13a51d2c902dd0cbbe7ab4cc Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 19:04:45 +0000
+Subject: [PATCH 099/156] Leila: slot eviction counts the card's use as the
+ texture queue does and starts from the queue's byte line
+ (VICTORY_SLOT_EVICT_KEPT=0: old behaviour)
+
+The texture queue (`room`) weighs the card by `weighed`: the use the system reports, less what lies free in the texture blocks, plus what is kept for card copies of title buffers not made yet and for render targets (and the blocks' own free part when no block can be made). Slot eviction (`slot_evict`) counted only the use less the free blocks and took its start line as a percent of the budget under `room_line`, clamped to at least 50, without the face headroom the queue keeps. So the queue could say "no room, new textures wait" while eviction saw the card under its line and never started: upstream issue 3829 (8 GB card) had the queue at 5,365 MB against its line of 5,272 MB while eviction saw 4,621 MB against 5,251 MB, and the textures waited, drawing black, with nothing making room. On 12 GB the same gap is the reserves (some 740 MB there) and the clamp.
+
+Now the count `slot_evict` plans on is `weighed` less what passes let go a moment ago, and the line is `effective_line` (the queue's own). Once the queue weighs the card at all (the automatic budget, host copies past the floor), `slot_plan_for_queue` starts eviction at the byte under that line, whatever percent it comes to, and stops five points of the budget under it. Below the floor or with VICTORY_TEXTURE_BUDGET_MB the percent plan stays, as before. The count the first-upload checks use (`held`) is unchanged, so the reserves are not counted twice. Lock rules of 0097 are untouched: this only changes the numbers the plan is made from.
+
+VICTORY_SLOT_EVICT_KEPT=0 plans as before (use less free blocks, line from `room_line`).
+
+Tests: slot_eviction_starts_where_the_queue_says_no_room (the figures of 3829), slot_eviction_can_open_room_at_the_exact_byte_line (equality boundary, the capped pass, the lower stop line, the unaligned percent plan).
+
+Ported from upstream VIctory-NVIDIA PR #3848 (Trillazill; commit 055615fb, #3829) and 2fb0d44d (tyr0nsur), adapted to this base: Leila's `weighed` already is the queue's count, so it takes the place of upstream's `queue_use`; eviction's own pending bytes are subtracted from it; stop gap is five points, as `slot_evict` had it, not six.
+---
+ crates/victory-gpu/src/resource.rs | 120 ++++++++++++++++++++++++++++-
+ 1 file changed, 116 insertions(+), 4 deletions(-)
+
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index 20e3b425..bc19c38b 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -3192,6 +3192,62 @@ fn slot_plan(evicting: bool, budget: u64, used: u64, high: u64, low: u64, cap: u
+     }
+ }
+ 
++/// `VICTORY_SLOT_EVICT_KEPT` (on by default; 0: as before): slot eviction
++/// counts the card's use as the texture queue does ([`weighed`]: what lies
++/// free in texture blocks less, what is kept for card copies of title
++/// buffers and for render targets more, and the card's own blocks when no
++/// block can be made), and starts from the byte line the queue stops at
++/// ([`effective_line`]) once the queue weighs the card at all.
++#[cfg(windows)]
++fn slot_evict_kept() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_EVICT_KEPT").is_none_or(|v| v != "0"))
++}
++
++/// [`slot_plan`] for `counted` bytes in use, counted as the queue counts
++/// them, against the queue's byte `line` (the queue says "no room" at
++/// `counted >= line`). Without `align` the lines are percents of `budget`
++/// held under the line's own percent, as before (`high`, `low` and `cap` are
++/// the settings of [`slot_evict_settings`]). With it (the automatic budget,
++/// past the floor of host copies, where the queue weighs the card by that
++/// line) eviction starts at the byte under the line, whatever the percent
++/// the line comes to (the 50 % minimum of the rounded policy can put it
++/// above the line once the face headroom is taken off), and stops five
++/// points of the budget under that, so that it does not let go and the queue
++/// make again at one line.
++#[cfg_attr(not(windows), allow(dead_code))]
++fn slot_plan_for_queue(
++    evicting: bool,
++    budget: u64,
++    counted: u64,
++    (high, low, cap): (u64, u64, u64),
++    line: u64,
++    align: bool,
++) -> (bool, u64) {
++    if align && line > 0 {
++        let percent = budget / 100;
++        let high = (percent * high).min(line - 1);
++        let low = (percent * low).min(high.saturating_sub(percent * 5));
++        return slot_plan_bytes(evicting, counted, high, low, cap);
++    }
++    let line_pct = (line * 100 / budget.max(1)).clamp(50, 97);
++    let high = high.min(line_pct);
++    let low = low.min(high.saturating_sub(5).max(40));
++    slot_plan(evicting, budget, counted, high, low, cap)
++}
++
++/// [`slot_plan`] with the lines in bytes.
++#[cfg_attr(not(windows), allow(dead_code))]
++fn slot_plan_bytes(evicting: bool, used: u64, high: u64, low: u64, cap: u64) -> (bool, u64) {
++    if !evicting && used <= high {
++        return (false, 0);
++    }
++    match used.saturating_sub(low) {
++        0 => (false, 0),
++        need => (true, need.min(cap)),
++    }
++}
++
+ /// The latest frame of `ring` (frame, milliseconds, oldest first) at or
+ /// before `at_ms`; `None` if the ring does not reach back that far.
+ #[cfg_attr(not(windows), allow(dead_code))]
+@@ -3307,9 +3363,6 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
+         frame_at(&ring, now_ms.saturating_sub(idle_ms))
+     };
+     static EVICTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+-    let line_pct = (room_line(budget) * 100 / budget.max(1)).clamp(50, 97);
+-    let high = high.min(line_pct);
+-    let low = low.min(high.saturating_sub(5).max(40));
+     // What passes let go a moment ago is not free yet (a piece rests for
+     // 2.5 s and the copy is retired behind the running submissions): the
+     // card is weighed as if it were, or the passes in between would let go of
+@@ -3317,8 +3370,25 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
+     static RECENT: std::sync::Mutex<std::collections::VecDeque<(u64, u64)>> =
+         std::sync::Mutex::new(std::collections::VecDeque::new());
+     let pending = settling(&mut RECENT.lock().unwrap_or_else(|e| e.into_inner()), now_ms);
++    let system_used = used;
+     let used = used.saturating_sub(crate::pool::texture_room()).saturating_sub(pending);
+-    let (on, plan) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, cap);
++    // Counted as the texture queue counts it (`room`) and from its byte line,
++    // or the queue says "no room, new textures wait" while eviction, short of
++    // what is kept for card copies and render targets (some 740 MB in upstream
++    // issue 3829: 5,365 MB against the queue's line of 5,272 MB, 4,621 MB
++    // against eviction's 5,251 MB), never starts, and the textures wait for
++    // good. `VICTORY_SLOT_EVICT_KEPT=0`: as before.
++    let (counted, line, align) = if slot_evict_kept() {
++        let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
++        (
++            weighed(budget, system_used).saturating_sub(pending),
++            effective_line(budget),
++            texture_budget_limit().is_none() && filled >= texture_floor_bytes(Some(budget)),
++        )
++    } else {
++        (used, room_line(budget), false)
++    };
++    let (on, plan) = slot_plan_for_queue(EVICTING.load(Relaxed), budget, counted, (high, low, cap), line, align);
+     EVICTING.store(on, Relaxed);
+     SLOT_STATE[0].store(u64::from(on), Relaxed);
+     // First uploads the room checks refused since the last pass
+@@ -4892,6 +4962,48 @@ mod tests {
+         assert_eq!(slot_plan(false, budget, 840, high, low, cap), (false, 0));
+     }
+ 
++    /// Upstream issue 3829's figures (RTX 4060 Ti 8 GB, budget 6,910 MB): the
++    /// queue said "no room" at 5,365 MB against its line of 5,272 MB while
++    /// eviction, without what is kept for card copies (115 MB) and render
++    /// targets (629 MB), saw 4,621 MB against its start line of 76 % and never
++    /// started. Counted as the queue counts it, it starts.
++    #[test]
++    fn slot_eviction_starts_where_the_queue_says_no_room() {
++        let mb = |v: u64| v << 20;
++        let (budget, used, free, kept) = (mb(6910), mb(5494), mb(873), mb(115 + 629));
++        let line = mb(5272);
++        let settings = (85, 75, mb(256));
++        let queue = used - free + kept;
++        assert_eq!(queue, mb(5365));
++        assert!(queue >= line, "the queue says no room");
++        let (on, _) = slot_plan_for_queue(false, budget, used - free, settings, line, false);
++        assert!(!on, "without what is kept, eviction stays off");
++        let (on, need) = slot_plan_for_queue(false, budget, queue, settings, line, true);
++        assert!(on, "counted as the queue counts it, eviction starts");
++        assert_eq!(need, mb(256), "capped at a pass's bytes");
++    }
++
++    /// The queue refuses at its byte line; with the face headroom taken off a
++    /// 50 % line the rounded percent plan (at least 50) would start above it.
++    /// Aligned, eviction starts at the byte under the line, stops five points
++    /// of the budget under that, and the percent plan stays for the rest.
++    #[test]
++    fn slot_eviction_can_open_room_at_the_exact_byte_line() {
++        let mb = |n: u64| n << 20;
++        let budget = mb(6910);
++        let line = budget / 2 - mb(256);
++        let settings = (85, 75, mb(256));
++        assert_eq!(slot_plan_for_queue(false, budget, line, settings, line, false), (false, 0));
++        assert_eq!(slot_plan_for_queue(false, budget, line - 1, settings, line, true), (false, 0));
++        assert_eq!(slot_plan_for_queue(false, budget, line, settings, line, true), (true, mb(256)));
++        let stop = line - 1 - budget / 100 * 5;
++        assert_eq!(slot_plan_for_queue(true, budget, stop + mb(32), settings, line, true), (true, mb(32)));
++        assert_eq!(slot_plan_for_queue(true, budget, stop, settings, line, true), (false, 0));
++        // Not aligned, the percents come under the line's own, as before.
++        let line = budget * 90 / 100;
++        assert_eq!(slot_plan_for_queue(false, budget, budget / 100 * 85 + 1, settings, line, false).0, true);
++    }
++
+     #[test]
+     fn the_frame_ring_says_the_frame_at_a_time_back() {
+         let ring: std::collections::VecDeque<(u64, u64)> = [(100, 1_000), (114, 2_000), (130, 3_000)].into();

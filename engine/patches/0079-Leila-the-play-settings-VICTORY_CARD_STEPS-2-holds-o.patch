@@ -1,0 +1,54 @@
+From 90241886172aebfd4c47ea7d261ed0c1a475ffe2 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 00:41:03 +0000
+Subject: [PATCH 079/156] Leila: the play settings' VICTORY_CARD_STEPS=2 holds
+ only while VICTORY_CARD_WRITES_KEPT is on
+
+The play settings (apps/victory/src/play.rs) start with `VICTORY_CARD_STEPS=2`. Stage 2 of the card steps does the copies of title memory on the card behind a flight, and before the previous patch it undid the words shaders stored through the views they pick (green cars). With `VICTORY_CARD_WRITES_KEPT` (on in the engine) the card's copies keep those words, verified in game: no green cars with `VICTORY_CARD_STEPS=2`, the lane's "waiting for flights" fell from 6 to 28 ms to 0.1 ms and fps from 17 to 20 up to 28 in open scenes. So 2 is the default only with that on: a start with `--set VICTORY_CARD_WRITES_KEPT=0` and no `VICTORY_CARD_STEPS` of its own (nothing in `--set`, nothing saved by the menu) gets 1, as before. A value named by the player is kept. The engine's own default for `VICTORY_CARD_STEPS` is not changed.
+
+Tests: card_steps_2_is_the_default_only_while_the_card_keeps_what_shaders_write.
+---
+ apps/victory/src/play.rs | 23 +++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
+diff --git a/apps/victory/src/play.rs b/apps/victory/src/play.rs
+index a2807e93..8b39e6ce 100644
+--- a/apps/victory/src/play.rs
++++ b/apps/victory/src/play.rs
+@@ -449,6 +449,15 @@ fn settings_for(
+     for (k, v) in o.more.iter().filter_map(|m| m.split_once('=')) {
+         s.insert(k.trim().to_owned(), v.trim().to_owned());
+     }
++    // Card steps 2 (the card's copies of title memory kept in step by the card's own
++    // copies) is the default only while the card's copies keep what shaders store
++    // through the views they pick (VICTORY_CARD_WRITES_KEPT, on in the engine): without
++    // it stage 2 undid those words (green cars). --set VICTORY_CARD_WRITES_KEPT=0 with no
++    // steps value named of its own therefore goes back to 1.
++    let named = |k: &str| o.more.iter().any(|m| m.split_once('=').is_some_and(|(n, _)| n.trim() == k)) || menu.iter().any(|(n, _)| n == k);
++    if s.get("VICTORY_CARD_WRITES_KEPT").is_some_and(|v| v == "0") && !named("VICTORY_CARD_STEPS") {
++        s.insert("VICTORY_CARD_STEPS".to_owned(), "1".to_owned());
++    }
+     if s.get("VICTORY_POOLS_BY_CPU").is_none_or(|v| v != "0") {
+         for (k, v) in pools_for(cpus) {
+             s.entry(k.to_owned()).or_insert_with(|| v.to_owned());
+@@ -1194,6 +1203,20 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn card_steps_2_is_the_default_only_while_the_card_keeps_what_shaders_write() {
++        let (s, _) = settings_for(&options(), &[], None, 8);
++        assert_eq!(s.get("VICTORY_CARD_STEPS").map(String::as_str), Some("2"));
++        let mut o = options();
++        o.more = vec!["VICTORY_CARD_WRITES_KEPT=0".to_owned()];
++        let (s, _) = settings_for(&o, &[], None, 8);
++        assert_eq!(s.get("VICTORY_CARD_STEPS").map(String::as_str), Some("1"));
++        // named by the player: kept
++        o.more.push("VICTORY_CARD_STEPS=2".to_owned());
++        let (s, _) = settings_for(&o, &[], None, 8);
++        assert_eq!(s.get("VICTORY_CARD_STEPS").map(String::as_str), Some("2"));
++    }
++
+     #[test]
+     fn the_miranda_settings_are_in_and_the_card_is_not_kept_awake() {
+         let (s, _) = settings_for(&options(), &[], None, 8);

@@ -1,0 +1,800 @@
+From c8b4b7da2f4f2e16da7fbd3953c0e183b48f0ee6 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 20:58:02 +0000
+Subject: [PATCH 054/156] Leila: the swap chain's Present on a thread of its
+ own (VICTORY_PRESENT_THREAD)
+
+The submitting thread (the line) spent 10.9 ms of a 50 ms frame in its present job on an RTX 5070 at 3840x2160 with DLSS and frame generation planned: 10.3 ms of it in the swap chain's Present call, the driver sleeping in it until the card has caught up, 0.7 ms in the rest of present_planes.
+
+VICTORY_PRESENT_THREAD (on, =0 presents in the line's thread as before): the Present call, Streamline's timing around it and present_ends go to a thread, victory-present. The copy to the back buffer, present_begins (the frame's markers, constants and tags, which read what this frame's upscalings noted), the menu, the panel and the frame meter stay in the line, which goes on preparing the next submissions while the thread stands in the call.
+
+Order: the next present job waits for the one before it before it asks for the back buffer, resizes or lets the swap chain go; the lists of the next frame are sent to the queue only after the present before them returned (a wait in Host::submit before it sends, on the line's thread only), so the present stays behind its frame's submissions and in front of the next frame's on the queue. A present counts as in flight in the line until it has returned, so the title is held back by it as before. A present that may tear and was refused is remembered and the next ones are made without. Not on the thread: FSR 3's swap chain, frames read back at once, anything that does not come from the line.
+
+A frame-rate line says what the thread spent, what the line waited for it and what came off the line's frame.
+
+Ported from the same change made in the other tree. Adapted: Leila's present_planes has no movie-plane flag, no swap chain retry state (so no Presentation wrapper), and a Leila menu page drawn in the line as the other panels are; the refused-present note is a static in the new function, so the Presenter's present_refused field goes. Left out: the entry in the launch-test switch table (that document is not in the engine tree).
+
+Tests: presents in order on one thread, never two at once, the line's sends held behind a present in the call and not those of other threads or of the thread itself, the in-flight count, the counts; a present handed over stays counted in the line until it returned.
+---
+ crates/victory-gpu/src/host.rs                |  91 +++-
+ crates/victory-gpu/src/queue.rs               |   3 +
+ crates/victory-gpu/src/queue/behind.rs        |  59 ++-
+ .../victory-gpu/src/queue/present_thread.rs   | 496 ++++++++++++++++++
+ 4 files changed, 633 insertions(+), 16 deletions(-)
+ create mode 100644 crates/victory-gpu/src/queue/present_thread.rs
+
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 1b4b3d2f..4359e2b4 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -6669,6 +6669,9 @@ impl Host {
+         crate::descriptor::make_waiting();
+         split.part(15);
+         let prepared = std::time::Instant::now();
++        // The line's lists of the next frame go to the queue behind the present before them,
++        // which a thread of ours may still be in the call of (`crate::queue::present_thread`).
++        crate::queue::present_thread::before_send();
+         stage.next("submit: sending");
+         // When it runs on the card, for the timeline.
+         #[cfg(feature = "diagnostics")]
+@@ -10481,6 +10484,52 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+ 
+ const BUFFERS: u32 = 2;
+ 
++/// Streamline's token of a frame, with the present that is handed to the thread that presents.
++struct Later(Option<crate::streamline::Presenting>);
++// SAFETY: the token is Streamline's pointer for the frame, used by calls that take it from any
++// thread; the thread that presents is the only one that uses it from the hand-over on, and the
++// line makes no call with the token of a frame before the present of the frame before returned
++// (`crate::queue::present_thread::wait_idle`).
++unsafe impl Send for Later {}
++
++impl Later {
++    /// (A method, so that a closure takes the whole of it, which is `Send`, not the field.)
++    fn into_inner(self) -> Option<crate::streamline::Presenting> {
++        self.0
++    }
++}
++
++/// The swap chain's `Present` of title frame `frame`, with frame generation's timing and markers
++/// around it. Whether a present that may tear was refused (it was made again without).
++fn chain_present(
++    chain: &IDXGISwapChain3,
++    tearing: bool,
++    frame: u64,
++    presenting: Option<crate::streamline::Presenting>,
++) -> bool {
++    let called = crate::streamline::present_called(&presenting);
++    // SAFETY: our swap chain's own call; one thread uses it at a time (the line waits for the
++    // one that presents before it touches the swap chain again).
++    let shown = unsafe { chain.Present(0, if tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }) };
++    let mut refused = false;
++    if shown.is_err() && tearing {
++        // A white window on an RTX 5070 at 1440p (2026-11-28): presents that may tear
++        // were not shown. The rest of the run presents at the next refresh.
++        tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
++        refused = true;
++        // SAFETY: as above.
++        let _ = unsafe { chain.Present(0, DXGI_PRESENT(0)) };
++    } else if shown.is_err() {
++        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++        if !SAID.swap(true, Ordering::Relaxed) {
++            tracing::warn!(code = %shown, frame, "a present was refused (logged once)");
++        }
++    }
++    crate::streamline::present_returned(called);
++    crate::streamline::present_ends(presenting);
++    refused
++}
++
+ struct Presenter {
+     swap_chain: IDXGISwapChain3,
+     width: u32,
+@@ -10507,8 +10556,6 @@ struct Presenter {
+     tearing: bool,
+     /// Presents ask for that; off for the rest of the run once one such present is refused.
+     presents_tearing: bool,
+-    /// A refused present was logged.
+-    present_refused: bool,
+ }
+ 
+ /// Whether the swap chain lets a frame be shown as soon as it is presented, not at the screen's
+@@ -11145,6 +11192,9 @@ impl Host {
+             format
+         };
+         let (width, height) = (desc.Width as u32, desc.Height);
++        // The present handed to the thread that presents has returned before the swap chain
++        // is touched again: its back buffer index moves when `Present` is called.
++        crate::queue::present_thread::wait_idle();
+         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+         if presenter.is_none() {
+             *presenter = match self.presenter(width, height, format) {
+@@ -11157,6 +11207,9 @@ impl Host {
+         }
+         let state_u32 = state;
+         let p = presenter.as_mut()?;
++        if crate::queue::present_thread::take_tearing_refused() {
++            p.presents_tearing = false;
++        }
+         if planes.is_some() && p.composer.is_none() {
+             match crate::compose::Composer::new(self, format) {
+                 Ok(c) => p.composer = Some(c),
+@@ -11413,20 +11466,28 @@ impl Host {
+                     size: [width, height],
+                 },
+             );
+-            let called = crate::streamline::present_called(&presenting);
+-            let shown = p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
+-            if shown.is_err() && p.presents_tearing {
+-                // A white window on an RTX 5070 at 1440p (2026-11-28): presents that may tear
+-                // were not shown. The rest of the run presents at the next refresh.
+-                tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
++            // The call itself (and what frame generation does around it) on the thread that
++            // presents, where the line is the one that asks, the copy was sent ahead behind the
++            // frame's submissions, and no frame generation of FidelityFX's takes the swap chain
++            // (`crate::queue::present_thread`): the line goes on with what it has to prepare
++            // meanwhile, and sends nothing behind the present before it has returned.
++            if slot.is_some() && crate::queue::present_thread::here() && !crate::streamline::fsr::live_swap_chain() {
++                let chain = p.swap_chain.clone();
++                let tearing = p.presents_tearing;
++                // (The frame's textures stay held until its present has returned, as Streamline's
++                // tags of them are valid until then.)
++                let held = (texture.clone(), overlay.map(|(over, _)| over.clone()));
++                let later = Later(presenting);
++                crate::queue::present_thread::hand(Box::new(move || {
++                    let _held = held;
++                    let _showing = crate::timeline::span("the host's Present, on its own thread");
++                    if chain_present(&chain, tearing, frame, later.into_inner()) {
++                        crate::queue::present_thread::tearing_refused();
++                    }
++                }));
++            } else if chain_present(&p.swap_chain, p.presents_tearing, frame, presenting) {
+                 p.presents_tearing = false;
+-                let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+-            } else if shown.is_err() && !p.present_refused {
+-                p.present_refused = true;
+-                tracing::warn!(code = %shown, frame, "a present was refused (logged once)");
+             }
+-            crate::streamline::present_returned(called);
+-            crate::streamline::present_ends(presenting);
+             showing.next("the frame meter");
+             p.panel.frame(p.meter.line_due());
+             p.menu.frame();
+@@ -11444,6 +11505,7 @@ impl Host {
+     /// sent has run (`victory upscaler-check`: before Streamline is shut
+     /// down; nothing presents afterwards).
+     pub(crate) fn drop_presenter(&self) {
++        crate::queue::present_thread::wait_idle();
+         settle_now(WHY_SYNC);
+         *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;
+     }
+@@ -11529,7 +11591,6 @@ impl Host {
+                 leila: leila::Leila::new(),
+                 tearing,
+                 presents_tearing: tearing,
+-                present_refused: false,
+             })
+         }
+     }
+diff --git a/crates/victory-gpu/src/queue.rs b/crates/victory-gpu/src/queue.rs
+index 9d93baf2..1b36bce2 100644
+--- a/crates/victory-gpu/src/queue.rs
++++ b/crates/victory-gpu/src/queue.rs
+@@ -11,6 +11,8 @@ use crate::resource::PAGEABLE_IIDS;
+ 
+ #[cfg(windows)]
+ mod behind;
++#[cfg(windows)]
++pub(crate) mod present_thread;
+ 
+ const QUEUE_IIDS: [Iid; 4] = [
+     guid(
+@@ -530,6 +532,7 @@ pub(crate) fn behind_line(frames: f64) {
+     if behind::on() {
+         crate::list::thin::line(frames);
+         behind::line(frames);
++        present_thread::line(frames);
+     }
+ }
+ 
+diff --git a/crates/victory-gpu/src/queue/behind.rs b/crates/victory-gpu/src/queue/behind.rs
+index 09b4046d..730f3bd3 100644
+--- a/crates/victory-gpu/src/queue/behind.rs
++++ b/crates/victory-gpu/src/queue/behind.rs
+@@ -257,6 +257,21 @@ impl<W: Work> Lane<W> {
+         }
+     }
+ 
++    /// A present was handed to the thread that presents: it counts as in the
++    /// line (for [`Lane::wait_presents`]) until it has returned. Called by the
++    /// line's own thread inside the present's job, before that job ends.
++    pub(super) fn hold_present(&self) {
++        self.lock().presents += 1;
++    }
++
++    /// The present handed over returned.
++    pub(super) fn release_present(&self) {
++        let mut state = self.lock();
++        state.presents = state.presents.saturating_sub(1);
++        drop(state);
++        self.moved.notify_all();
++    }
++
+     /// Waits until at most `most` submissions are in the line, or what is
+     /// left of it stands at something.
+     pub(super) fn wait_runs(&self, most: usize) {
+@@ -724,7 +739,8 @@ impl Work for Job {
+                         let st = if *ov_state == u32::MAX { ov.state.load(Relaxed) } else { *ov_state };
+                         (&ov.texture, st)
+                     });
+-                    super::show_planes(&texture.texture, state, over, shown);
++                    // (A present of this line may be handed to the thread that presents: `present_thread`.)
++                    super::present_thread::in_present_job(|| super::show_planes(&texture.texture, state, over, shown));
+                 }
+                 QUEUED.fetch_sub(1, Relaxed);
+                 // The lists behind it are the ones sent next: none is held
+@@ -866,6 +882,7 @@ fn started() -> bool {
+             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+             crate::cores::keep_on_fast_cores("victory-submit");
+             OURS.set(true);
++            super::present_thread::mark_line_thread();
+             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| LANE.serve()));
+             if ended.is_err() {
+                 // Nothing would ever be sent again, and the title's thread
+@@ -896,6 +913,16 @@ pub(super) fn queued() -> u64 {
+     QUEUED.load(Relaxed)
+ }
+ 
++/// A present was handed to the thread that presents ([`Lane::hold_present`]).
++pub(super) fn present_held() {
++    LANE.hold_present();
++}
++
++/// The present handed over returned ([`Lane::release_present`]).
++pub(super) fn present_released() {
++    LANE.release_present();
++}
++
+ /// Something a queue may stand at moved.
+ pub(super) fn wake() {
+     LANE.wake();
+@@ -1337,6 +1364,36 @@ mod tests {
+         assert_eq!((state.presents, state.runs, state.items.len()), (0, 0, 0));
+     }
+ 
++    /// A present handed to the thread that presents stays counted in the line
++    /// until it returned: the title is held back by it as by one the line made.
++    #[test]
++    fn a_present_handed_over_counts_until_it_returned() {
++        let lane: &'static Lane<T> = Box::leak(Box::new(Lane::new()));
++        let log: Log = Default::default();
++        lane.push(1, [T::Present("present", log.clone())]);
++        // The line's job hands the present over before it ends.
++        lane.hold_present();
++        look(lane);
++        assert_eq!(lane.lock().presents, 1, "done by the line, not returned yet");
++        let about: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
++        let waiting = std::thread::spawn(move || {
++            let began = Instant::now();
++            about.store(1, Relaxed);
++            lane.wait_presents(0);
++            began.elapsed()
++        });
++        while about.load(Relaxed) == 0 {
++            std::thread::yield_now();
++        }
++        std::thread::sleep(Duration::from_millis(30));
++        lane.release_present();
++        assert!(waiting.join().unwrap() >= Duration::from_millis(20), "the title waited for the return");
++        assert_eq!(lane.lock().presents, 0);
++        // (Once too often does not wrap.)
++        lane.release_present();
++        assert_eq!(lane.lock().presents, 0);
++    }
++
+     /// With the thread: a fence behind a submission is not reached before the
+     /// submission has been done, presents hold the title back a frame later,
+     /// and a drain comes back when everything was done.
+diff --git a/crates/victory-gpu/src/queue/present_thread.rs b/crates/victory-gpu/src/queue/present_thread.rs
+new file mode 100644
+index 00000000..05e100e9
+--- /dev/null
++++ b/crates/victory-gpu/src/queue/present_thread.rs
+@@ -0,0 +1,496 @@
++//! The swap chain's `Present` on a thread of our own (`VICTORY_PRESENT_THREAD`;
++//! on, `=0` presents in the line's thread as before).
++//!
++//! What the 10.9 ms of a frame the line (`victory-submit`) spent in its
++//! present job were (RTX 5070, 3840x2160, DLSS with frame generation planned,
++//! 2026-11-29, 367 frame-rate lines of one run): 10.3 ms of them the swap
++//! chain's `Present` call (Streamline's proxy of it; the driver sleeps in it
++//! until the card has caught up), 0.7 ms the rest of `Host::present_planes`
++//! (recording the copy to the back buffer, the menu, the panel, sending it).
++//! The line stood still for the first of them while the next submission was
++//! ready to be prepared.
++//!
++//! What goes to the thread, and what stays in the line:
++//!
++//! - In the line, as before, in the order of the title's calls: the copy to the
++//!   back buffer, sent to the queue behind every submission of the frame
++//!   (`execute_own`), Streamline's markers, constants and tags of the frame
++//!   (`present_begins`: they read what the upscalings of *this* frame noted,
++//!   which the line's next submissions would replace), the F1 menu, the F3
++//!   panel and the frame meter.
++//! - On the thread: the `Present` call itself (with its retry where one that
++//!   may tear was refused), Streamline's timing around it and `present_ends`
++//!   (the frame's last marker and the next one's first, frame generation's
++//!   state). They are in the order of the frames, and one frame's are all done
++//!   before the next frame's `present_begins`.
++//!
++//! The order the swap chain and the queue need is kept by two waits of the
++//! line's (neither is a wait for the card):
++//!
++//! - [`wait_idle`], where the next present job begins, before it asks the swap
++//!   chain for the back buffer (the index moves when `Present` is called), makes
++//!   its copy, resizes the swap chain or lets it go.
++//! - [`before_send`], where the line is about to send lists of the next frame
++//!   to the queue: they must come behind this frame's `Present` on the queue
++//!   (a `Present` called after them would be behind them on the card, and the
++//!   frame would be shown a frame late). Everything the line does before that
++//!   (choosing, joining, the host's work on the lists, the refreshes of copies)
++//!   goes on while the thread stands in the call.
++//!
++//! A present is also counted in the line until it has returned
++//! (`behind`'s `presents`), so the title is held back by it as it was: at most
++//! `frames_most` frames are in flight.
++//!
++//! Not on the thread: `VICTORY_PRESENT_THREAD=0`; a present that is read back at
++//! once (saved or listed frames: diagnostics); FSR 3 frame generation's swap
++//! chain (its context is used under its lock and is untried here); anything
++//! that does not come from the line.
++
++use std::cell::Cell;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
++use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
++use std::time::Instant;
++
++/// What the thread does for one present.
++pub(crate) type Task = Box<dyn FnOnce() + Send>;
++
++struct State {
++    task: Option<Task>,
++    /// A task was handed over and has not been finished.
++    busy: bool,
++    /// Whether the thread was started: `None` before the first task.
++    started: Option<bool>,
++}
++
++/// Since the last frame-rate line: handed over to the thread.
++const HANDED: usize = 0;
++/// Done in the caller's thread, for no thread could be made.
++const INLINE: usize = 1;
++/// Nanoseconds tasks took on the thread.
++const ON_THREAD: usize = 2;
++/// Nanoseconds the line waited at [`wait_idle`], and how many times it had to.
++const IDLE_NS: usize = 3;
++const IDLE_N: usize = 4;
++/// Nanoseconds the line waited at [`before_send`], and how many times it had to.
++const GATE_NS: usize = 5;
++const GATE_N: usize = 6;
++/// The longest a task took, in nanoseconds.
++const LONGEST: usize = 7;
++
++/// A thread that does one task at a time, in the order given.
++pub(super) struct Thread {
++    state: Mutex<State>,
++    /// A task was given.
++    work: Condvar,
++    /// A task was finished.
++    moved: Condvar,
++    /// Called as a task is handed over, and when it is finished: what counts
++    /// presents in flight.
++    held: fn(),
++    released: fn(),
++    /// Called by the thread when it begins.
++    setup: fn(),
++    stats: [AtomicU64; 8],
++}
++
++thread_local! {
++    /// This is the thread that presents: it never waits for itself.
++    static HERE: Cell<bool> = const { Cell::new(false) };
++    /// This is the line's thread (`victory-submit`): the one that sends the
++    /// frame's lists, which come behind the present before them.
++    static LINE: Cell<bool> = const { Cell::new(false) };
++    /// This is the line's thread, inside the job of a present: the one place a
++    /// present may be handed over from.
++    static IN_PRESENT_JOB: Cell<bool> = const { Cell::new(false) };
++}
++
++impl Thread {
++    pub(super) const fn new(held: fn(), released: fn(), setup: fn()) -> Self {
++        Thread {
++            state: Mutex::new(State { task: None, busy: false, started: None }),
++            work: Condvar::new(),
++            moved: Condvar::new(),
++            held,
++            released,
++            setup,
++            stats: [const { AtomicU64::new(0) }; 8],
++        }
++    }
++
++    fn lock(&self) -> MutexGuard<'_, State> {
++        self.state.lock().unwrap_or_else(|e| e.into_inner())
++    }
++
++    /// Waits until no task is under way. How long it waited, in nanoseconds.
++    /// (Not on the thread itself: it is the one that would be waited for.)
++    fn wait(&self, ns: usize, n: usize) -> u64 {
++        if HERE.get() {
++            return 0;
++        }
++        let mut state = self.lock();
++        if !state.busy {
++            return 0;
++        }
++        let began = Instant::now();
++        while state.busy {
++            state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
++        }
++        drop(state);
++        let waited = began.elapsed().as_nanos() as u64;
++        self.stats[ns].fetch_add(waited, Relaxed);
++        self.stats[n].fetch_add(1, Relaxed);
++        waited
++    }
++
++    /// Waits until the task handed over last has been done.
++    pub(super) fn wait_idle(&self) -> u64 {
++        self.wait(IDLE_NS, IDLE_N)
++    }
++
++    /// The line is about to send lists to the queue: on its thread, waits until
++    /// the present before them has returned (they come behind it).
++    pub(super) fn before_send(&self) -> u64 {
++        if !LINE.get() {
++            return 0;
++        }
++        self.wait(GATE_NS, GATE_N)
++    }
++
++    /// Gives `task` to the thread (after [`Thread::wait_idle`]: none is under
++    /// way; if one is, this waits for it, and the order is kept). With no
++    /// thread to be had, `task` is done here.
++    pub(super) fn hand(&'static self, task: Task) {
++        let mut state = self.lock();
++        while state.busy {
++            state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
++        }
++        if state.started.is_none() {
++            let made = std::thread::Builder::new().name("victory-present".into()).spawn(move || self.serve());
++            if let Err(e) = &made {
++                tracing::warn!(error = %e, "no thread to present on: the line presents (VICTORY_PRESENT_THREAD)");
++            }
++            state.started = Some(made.is_ok());
++        }
++        (self.held)();
++        if state.started == Some(false) {
++            drop(state);
++            self.stats[INLINE].fetch_add(1, Relaxed);
++            self.run(task);
++            (self.released)();
++            return;
++        }
++        self.stats[HANDED].fetch_add(1, Relaxed);
++        state.task = Some(task);
++        state.busy = true;
++        drop(state);
++        self.work.notify_one();
++    }
++
++    fn run(&self, task: Task) {
++        let began = Instant::now();
++        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
++        let took = began.elapsed().as_nanos() as u64;
++        self.stats[ON_THREAD].fetch_add(took, Relaxed);
++        self.stats[LONGEST].fetch_max(took, Relaxed);
++        if ended.is_err() {
++            // Nothing is shown from here on, and the line would stand at its next present for good.
++            crate::host::fail(format_args!("the thread that presents panicked"));
++        }
++    }
++
++    fn serve(&self) -> ! {
++        HERE.set(true);
++        (self.setup)();
++        loop {
++            let task = {
++                let mut state = self.lock();
++                loop {
++                    if let Some(task) = state.task.take() {
++                        break task;
++                    }
++                    state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
++                }
++            };
++            self.run(task);
++            // (The count first: the line that waits for the thread finds the title's present counted too.)
++            (self.released)();
++            self.lock().busy = false;
++            self.moved.notify_all();
++        }
++    }
++
++    /// Takes the counts since the last time, in the order of the constants.
++    fn take(&self) -> [u64; 8] {
++        std::array::from_fn(|i| self.stats[i].swap(0, Relaxed))
++    }
++}
++
++static PRESENT: Thread = Thread::new(super::behind::present_held, super::behind::present_released, || {
++    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
++    // SAFETY: this thread's own priority: the line waits for what it does.
++    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
++    crate::cores::keep_helper_on_fast_cores("victory-present");
++});
++
++/// `VICTORY_PRESENT_THREAD` (on; `=0`: presents in the line's thread).
++pub(crate) fn wanted() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = !std::env::var("VICTORY_PRESENT_THREAD").is_ok_and(|v| v.trim() == "0");
++        if on {
++            tracing::info!(
++                "presents are made by a thread of ours, behind the line's work on the next submissions (VICTORY_PRESENT_THREAD=0: the line's thread presents)"
++            );
++        }
++        on
++    })
++}
++
++/// The line's thread calls this when it begins.
++pub(super) fn mark_line_thread() {
++    LINE.set(true);
++}
++
++/// Runs `job` (a present of the line) so that [`here`] says yes in it.
++pub(super) fn in_present_job<T>(job: impl FnOnce() -> T) -> T {
++    IN_PRESENT_JOB.set(true);
++    let done = job();
++    IN_PRESENT_JOB.set(false);
++    done
++}
++
++/// Whether the present now made may be handed to the thread: it comes from
++/// the line, and the switch is on.
++pub(crate) fn here() -> bool {
++    IN_PRESENT_JOB.get() && wanted()
++}
++
++/// Waits until the present handed over last has returned.
++pub(crate) fn wait_idle() {
++    PRESENT.wait_idle();
++}
++
++/// Before the line sends lists to the queue: waits for the present before
++/// them to have returned (it must be behind it there).
++pub(crate) fn before_send() {
++    PRESENT.before_send();
++}
++
++/// Hands a present to the thread.
++pub(crate) fn hand(task: Task) {
++    PRESENT.hand(task);
++}
++
++/// A present that may tear was refused, on the thread: the next presents are made
++/// without ([`take_tearing_refused`]).
++static TEARING_REFUSED: AtomicBool = AtomicBool::new(false);
++
++pub(crate) fn tearing_refused() {
++    TEARING_REFUSED.store(true, Relaxed);
++}
++
++/// Whether one was, since the last call.
++pub(crate) fn take_tearing_refused() -> bool {
++    TEARING_REFUSED.swap(false, Relaxed)
++}
++
++/// For the frame-rate line.
++pub(super) fn line(frames: f64) {
++    let [handed, inline, on_thread, idle_ns, idle_n, gate_ns, gate_n, longest] = PRESENT.take();
++    if handed + inline == 0 {
++        return;
++    }
++    let ms = |ns: u64| ns as f64 / 1e6 / frames;
++    // What the line would have spent in them, less what it waited for them.
++    let saved = ms(on_thread) - ms(idle_ns) - ms(gate_ns);
++    tracing::info!(
++        "presents on a thread of ours per frame (VICTORY_PRESENT_THREAD): {:.1} handed over ({:.1} made by the line for want of a thread); \
++         that thread spent {:.2} ms in them (the present call, frame generation's markers around it; the longest {:.1} ms); the line \
++         waited {:.2} ms for the one before it ({:.1} times) before the next present, and {:.2} ms ({:.1} times) before sending lists \
++         behind a present; so {:.2} ms of the line's frame went to the thread",
++        handed as f64 / frames,
++        inline as f64 / frames,
++        ms(on_thread),
++        longest as f64 / 1e6,
++        ms(idle_ns),
++        idle_n as f64 / frames,
++        ms(gate_ns),
++        gate_n as f64 / frames,
++        saved.max(0.0),
++    );
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::Arc;
++    use std::time::Duration;
++
++    /// What a test thread saw: what happened, in order.
++    type Log = Arc<Mutex<Vec<String>>>;
++    type Gate = Arc<(Mutex<bool>, Condvar)>;
++
++    fn thread() -> &'static Thread {
++        Box::leak(Box::new(Thread::new(|| {}, || {}, || {})))
++    }
++
++    fn gate() -> Gate {
++        Arc::new((Mutex::new(false), Condvar::new()))
++    }
++
++    fn open(gate: &Gate) {
++        *gate.0.lock().unwrap() = true;
++        gate.1.notify_all();
++    }
++
++    fn standing(gate: Gate, log: &Log, what: &'static str) -> Task {
++        let log = log.clone();
++        Box::new(move || {
++            let mut open = gate.0.lock().unwrap();
++            while !*open {
++                open = gate.1.wait(open).unwrap();
++            }
++            log.lock().unwrap().push(what.into());
++        })
++    }
++
++    /// The thread does what it is given, in order, on a thread of its own,
++    /// one at a time; the line that waits for it finds the task done.
++    #[test]
++    fn presents_are_made_in_order_on_the_thread_and_waited_for() {
++        let present = thread();
++        let log: Log = Default::default();
++        let here = std::thread::current().id();
++        for n in 0..5 {
++            let told = log.clone();
++            present.hand(Box::new(move || {
++                assert_ne!(std::thread::current().id(), here, "not the line's thread");
++                assert!(HERE.get());
++                told.lock().unwrap().push(format!("present {n}"));
++            }));
++            present.wait_idle();
++            assert_eq!(log.lock().unwrap().len(), n + 1, "done when the wait returns");
++        }
++        assert_eq!(*log.lock().unwrap(), ["present 0", "present 1", "present 2", "present 3", "present 4"]);
++    }
++
++    /// A present handed over while the one before is under way waits for it:
++    /// never two at once, and the swap chain's order is the frames'.
++    #[test]
++    fn a_second_present_does_not_begin_before_the_first_returned() {
++        let present = thread();
++        let log: Log = Default::default();
++        let first = gate();
++        present.hand(standing(first.clone(), &log, "first returned"));
++        let about = Arc::new(AtomicBool::new(false));
++        let handing = {
++            let (log, about) = (log.clone(), about.clone());
++            std::thread::spawn(move || {
++                let began = Instant::now();
++                about.store(true, Relaxed);
++                present.hand({
++                    let log = log.clone();
++                    Box::new(move || log.lock().unwrap().push("second began".into()))
++                });
++                began.elapsed()
++            })
++        };
++        while !about.load(Relaxed) {
++            std::thread::yield_now();
++        }
++        std::thread::sleep(Duration::from_millis(30));
++        assert!(log.lock().unwrap().is_empty(), "the first is still in the call");
++        open(&first);
++        let waited = handing.join().unwrap();
++        present.wait_idle();
++        assert!(waited >= Duration::from_millis(20), "the second was handed over only when the first returned");
++        assert_eq!(*log.lock().unwrap(), ["first returned", "second began"]);
++    }
++
++    /// Lists are not sent behind a present that has not returned: the line's
++    /// thread waits; another thread is not held, nor is the present thread itself.
++    #[test]
++    fn the_line_sends_nothing_behind_a_present_that_has_not_returned() {
++        let present = thread();
++        let log: Log = Default::default();
++        let call = gate();
++        present.hand(standing(call.clone(), &log, "present returned"));
++        // Not the line's thread: goes on.
++        assert_eq!(present.before_send(), 0);
++        let about = Arc::new(AtomicBool::new(false));
++        let sending = {
++            let (log, about) = (log.clone(), about.clone());
++            std::thread::spawn(move || {
++                mark_line_thread();
++                about.store(true, Relaxed);
++                let waited = present.before_send();
++                log.lock().unwrap().push("sent".into());
++                waited
++            })
++        };
++        while !about.load(Relaxed) {
++            std::thread::yield_now();
++        }
++        std::thread::sleep(Duration::from_millis(30));
++        assert!(log.lock().unwrap().is_empty(), "the present is in the call, nothing was sent");
++        open(&call);
++        let waited = sending.join().unwrap();
++        assert!(waited > 0);
++        assert_eq!(*log.lock().unwrap(), ["present returned", "sent"]);
++        // Nothing under way: no wait.
++        let line = std::thread::spawn(move || {
++            mark_line_thread();
++            present.before_send()
++        });
++        assert_eq!(line.join().unwrap(), 0);
++        // A task that asks for the wait itself (the thread is the one waited for) is not left standing.
++        let log2: Log = Default::default();
++        present.hand({
++            let log2 = log2.clone();
++            Box::new(move || {
++                LINE.set(true);
++                present.before_send();
++                present.wait_idle();
++                log2.lock().unwrap().push("did not wait for itself".into());
++            })
++        });
++        present.wait_idle();
++        assert_eq!(*log2.lock().unwrap(), ["did not wait for itself"]);
++    }
++
++    /// A present counts as in flight from the hand-over to its return, once.
++    #[test]
++    fn a_present_is_in_flight_until_it_returned() {
++        static HELD: AtomicU64 = AtomicU64::new(0);
++        static RELEASED: AtomicU64 = AtomicU64::new(0);
++        let present: &'static Thread = Box::leak(Box::new(Thread::new(
++            || {
++                HELD.fetch_add(1, Relaxed);
++            },
++            || {
++                RELEASED.fetch_add(1, Relaxed);
++            },
++            || {},
++        )));
++        let log: Log = Default::default();
++        let call = gate();
++        present.hand(standing(call.clone(), &log, "returned"));
++        assert_eq!((HELD.load(Relaxed), RELEASED.load(Relaxed)), (1, 0), "in flight, still in the call");
++        open(&call);
++        present.wait_idle();
++        assert_eq!((HELD.load(Relaxed), RELEASED.load(Relaxed)), (1, 1));
++    }
++
++    /// The time the line waited and the time the thread worked are counted.
++    #[test]
++    fn what_the_line_waited_and_the_thread_worked_are_counted() {
++        let present = thread();
++        present.hand(Box::new(|| std::thread::sleep(Duration::from_millis(30))));
++        let waited = present.wait_idle();
++        assert!(waited > 0);
++        let [handed, inline, on_thread, idle_ns, idle_n, _, _, longest] = present.take();
++        assert_eq!((handed, inline, idle_n), (1, 0, 1));
++        assert!(on_thread >= 25_000_000 && longest >= 25_000_000 && idle_ns > 0);
++        assert_eq!(present.take(), [0; 8], "taken");
++    }
++}
+\ No newline at end of file

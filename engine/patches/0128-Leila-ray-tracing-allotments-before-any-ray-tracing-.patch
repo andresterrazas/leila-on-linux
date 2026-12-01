@@ -1,0 +1,312 @@
+From 5c4df8137ca3143a3b0e083073749a09db35031d Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 00:05:44 +0000
+Subject: [PATCH 128/156] Leila: ray-tracing allotments before any ray tracing
+ (rtbudget.rs: VICTORY_RT_LEVEL ladder, card/host ceilings, per-frame caps,
+ kept room in held(); all 0 while off)
+
+---
+ crates/victory-gpu/src/lib.rs      |   1 +
+ crates/victory-gpu/src/resource.rs |   2 +-
+ crates/victory-gpu/src/rtbudget.rs | 266 +++++++++++++++++++++++++++++
+ 3 files changed, 268 insertions(+), 1 deletion(-)
+ create mode 100644 crates/victory-gpu/src/rtbudget.rs
+
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index 94c8c28a..48131e90 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -106,6 +106,7 @@ pub mod shader_cache;
+ #[cfg(windows)]
+ mod memory;
+ #[cfg(windows)]
++mod rtbudget;
+ mod rtlog;
+ #[cfg(windows)]
+ mod pairmiss;
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index ddc7afe9..24c84c85 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -2785,7 +2785,7 @@ fn targets_most() -> u64 {
+ /// first upload refused for room asks eviction for it ([`slot_evict`]).
+ #[cfg(windows)]
+ fn held(used: u64) -> u64 {
+-    held_for(used, crate::shadow::card_room_kept(), targets_room_kept())
++    held_for(used, crate::shadow::card_room_kept(), targets_room_kept().saturating_add(crate::rtbudget::kept_now()))
+ }
+ 
+ /// [`held`]'s sum: `used` bytes in use, `buffers` kept for card copies of
+diff --git a/crates/victory-gpu/src/rtbudget.rs b/crates/victory-gpu/src/rtbudget.rs
+new file mode 100644
+index 00000000..fd216973
+--- /dev/null
++++ b/crates/victory-gpu/src/rtbudget.rs
+@@ -0,0 +1,266 @@
++//! The allotments hardware ray tracing is held to, before there is any of it:
++//! the card's memory it may take, the structure work it may be given in a
++//! frame, and the host memory it may hold. Nothing here builds a structure;
++//! the manager that will ([`set_live`]) reports into it, and the rest of the
++//! layer asks it.
++//!
++//! Why first: an unbounded ray-tracing switch once ended a run by taking the
++//! PC's memory, so a switch gets its ceilings before it gets a body.
++//!
++//! The per-frame caps of the full level are the figures of the upstream
++//! hardware ray tracing port (VIctory-NVIDIA PR #3706, `hwrt.rs`, by dyshay,
++//! GPL-3.0-or-later: 256 builds, 64 MiB of inputs, 2,048 refits a frame); the
++//! lower levels, the levels themselves and the way the card share joins
++//! `resource::held` are ours.
++//!
++//! `VICTORY_RT_LEVEL`: 0 (default) off, 1 shadows, 2 shadows and reflections,
++//! 3 full. `VICTORY_RT_VRAM_MB` and `VICTORY_RT_RAM_MB` set the ceilings
++//! outright (never above [`VRAM_HARD_MB`] and [`RAM_HARD_MB`]).
++
++#![allow(dead_code)]
++
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
++
++/// What is traced.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
++pub(crate) enum Level {
++    Off,
++    Shadows,
++    Reflections,
++    Full,
++}
++
++impl Level {
++    pub(crate) fn from_text(v: Option<&str>) -> Level {
++        match v.map(str::trim) {
++            Some("1") => Level::Shadows,
++            Some("2") => Level::Reflections,
++            Some("3") => Level::Full,
++            _ => Level::Off,
++        }
++    }
++
++    /// The share (percent) of the card's local budget its structures may
++    /// hold, before the ceiling: 4 % is some 430 MB of a 10.6 GB budget.
++    fn vram_percent(self) -> u64 {
++        match self {
++            Level::Off => 0,
++            Level::Shadows => 4,
++            Level::Reflections => 8,
++            Level::Full => 12,
++        }
++    }
++
++    /// The host memory (MiB) its staging, decoded inputs and readbacks may
++    /// hold.
++    fn ram_mb(self) -> u64 {
++        match self {
++            Level::Off => 0,
++            Level::Shadows => 256,
++            Level::Reflections => 512,
++            Level::Full => 768,
++        }
++    }
++}
++
++pub(crate) const VRAM_HARD_MB: u64 = 3072;
++pub(crate) const RAM_HARD_MB: u64 = 4096;
++const VRAM_LEAST: u64 = 192 << 20;
++
++/// The level this run asked for.
++pub(crate) fn level() -> Level {
++    static L: std::sync::OnceLock<Level> = std::sync::OnceLock::new();
++    *L.get_or_init(|| Level::from_text(std::env::var("VICTORY_RT_LEVEL").ok().as_deref()))
++}
++
++/// The card memory structures (bottom and top levels, scratch, instances) may
++/// hold at `level` for a card whose local budget is `local` bytes (0: not
++/// known). `fixed_mb` is `VICTORY_RT_VRAM_MB`. Whatever the level, never more
++/// than the hard ceiling nor than a fifth of the budget.
++pub(crate) fn vram_budget_for(level: Level, local: u64, fixed_mb: Option<u64>) -> u64 {
++    if level == Level::Off {
++        return 0;
++    }
++    let ceiling = if local == 0 { VRAM_HARD_MB << 20 } else { (VRAM_HARD_MB << 20).min(local / 5) };
++    match fixed_mb {
++        Some(mb) => (mb.min(VRAM_HARD_MB) << 20).min(ceiling),
++        None => (local / 100 * level.vram_percent()).clamp(VRAM_LEAST, ceiling.max(VRAM_LEAST)),
++    }
++}
++
++/// The host memory ray tracing may hold at `level` on a PC with `physical`
++/// bytes (0: not known): the level's figure, `fixed_mb` (`VICTORY_RT_RAM_MB`)
++/// in its place, never more than a thirty-second of the PC's memory nor the
++/// hard ceiling.
++pub(crate) fn ram_ceiling_for(level: Level, physical: u64, fixed_mb: Option<u64>) -> u64 {
++    if level == Level::Off {
++        return 0;
++    }
++    let mb = fixed_mb.unwrap_or(level.ram_mb()).min(RAM_HARD_MB);
++    let bytes = mb << 20;
++    if physical == 0 { bytes } else { bytes.min((physical / 32).max(64 << 20)) }
++}
++
++/// Structure bytes live now, as the manager last said.
++static LIVE: AtomicU64 = AtomicU64::new(0);
++/// The budget as the manager last looked at it.
++static BUDGET: AtomicU64 = AtomicU64::new(0);
++/// A manager is up (nothing is kept for ray tracing before it is).
++static ACTIVE: AtomicBool = AtomicBool::new(false);
++
++/// The manager's report: it is up, with `budget` bytes allowed and `live`
++/// held now.
++#[allow(dead_code)]
++pub(crate) fn set_live(budget: u64, live: u64) {
++    BUDGET.store(budget, Relaxed);
++    LIVE.store(live, Relaxed);
++    ACTIVE.store(true, Relaxed);
++}
++
++/// What the card's use is weighed with for ray tracing's sake: the share of
++/// its budget not yet built into (`held` adds it to the use, as it does the
++/// render targets' room still to come). The use itself already counts the
++/// structures live, so this is only the part to come; 0 while no manager is
++/// up.
++pub(crate) fn kept(active: bool, budget: u64, live: u64) -> u64 {
++    if active { budget.saturating_sub(live) } else { 0 }
++}
++
++pub(crate) fn kept_now() -> u64 {
++    kept(ACTIVE.load(Relaxed), BUDGET.load(Relaxed), LIVE.load(Relaxed))
++}
++
++/// What the structure work of one frame may be.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct Caps {
++    pub(crate) builds: u32,
++    pub(crate) bytes: u64,
++    pub(crate) refits: u32,
++}
++
++/// The caps of `level`; under host or card pressure (`short`) a quarter of
++/// the builds, bytes and refits, so the backlog drains slowly instead of the
++/// PC running out. At least one build a frame is always given, so nothing
++/// waits for ever.
++#[allow(dead_code)]
++pub(crate) fn caps_for(level: Level, short: bool) -> Caps {
++    let full = match level {
++        Level::Off => Caps { builds: 0, bytes: 0, refits: 0 },
++        Level::Shadows => Caps { builds: 128, bytes: 32 << 20, refits: 1024 },
++        Level::Reflections => Caps { builds: 192, bytes: 48 << 20, refits: 1536 },
++        Level::Full => Caps { builds: 256, bytes: 64 << 20, refits: 2048 },
++    };
++    if short && level != Level::Off {
++        Caps { builds: (full.builds / 4).max(1), bytes: full.bytes / 4, refits: full.refits / 4 }
++    } else {
++        full
++    }
++}
++
++/// What the frame has given so far.
++#[allow(dead_code)]
++#[derive(Debug)]
++pub(crate) struct Frame {
++    caps: Caps,
++    builds: u32,
++    bytes: u64,
++    refits: u32,
++}
++
++#[allow(dead_code)]
++impl Frame {
++    pub(crate) fn new(caps: Caps) -> Self {
++        Frame { caps, builds: 0, bytes: 0, refits: 0 }
++    }
++
++    /// Whether a build of `bytes` of inputs (or a refit) fits; counted if
++    /// it does. The first build of a frame always does.
++    pub(crate) fn admit(&mut self, refit: bool, bytes: u64) -> bool {
++        if refit {
++            if self.refits < self.caps.refits {
++                self.refits += 1;
++                return true;
++            }
++            return false;
++        }
++        let fits = self.builds == 0
++            || (self.builds < self.caps.builds && self.bytes.saturating_add(bytes) <= self.caps.bytes);
++        if fits {
++            self.builds += 1;
++            self.bytes = self.bytes.saturating_add(bytes);
++        }
++        fits
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const LOCAL: u64 = 10_600 << 20;
++
++    #[test]
++    fn off_holds_nothing() {
++        assert_eq!(Level::from_text(None), Level::Off);
++        assert_eq!(Level::from_text(Some("x")), Level::Off);
++        assert_eq!(vram_budget_for(Level::Off, LOCAL, Some(2048)), 0);
++        assert_eq!(ram_ceiling_for(Level::Off, 31 << 30, Some(2048)), 0);
++        assert_eq!(caps_for(Level::Off, false), Caps { builds: 0, bytes: 0, refits: 0 });
++        assert_eq!(kept(false, 1 << 30, 0), 0);
++    }
++
++    #[test]
++    fn the_ladder_grows_and_stays_under_a_fifth_of_the_budget() {
++        let s = vram_budget_for(Level::Shadows, LOCAL, None);
++        let r = vram_budget_for(Level::Reflections, LOCAL, None);
++        let f = vram_budget_for(Level::Full, LOCAL, None);
++        assert!(s < r && r < f);
++        assert!(f <= LOCAL / 5);
++        assert!((400 << 20..450 << 20).contains(&s), "{}", s >> 20);
++        assert!((1200 << 20..1300 << 20).contains(&f), "{}", f >> 20);
++    }
++
++    #[test]
++    fn a_fixed_figure_is_still_bounded() {
++        assert_eq!(vram_budget_for(Level::Full, LOCAL, Some(100_000)), LOCAL / 5);
++        assert_eq!(vram_budget_for(Level::Full, 0, Some(100_000)), VRAM_HARD_MB << 20);
++        assert_eq!(vram_budget_for(Level::Shadows, LOCAL, Some(300)), 300 << 20);
++        // a small card keeps the least, not nothing
++        assert_eq!(vram_budget_for(Level::Shadows, 4000 << 20, None), VRAM_LEAST);
++    }
++
++    #[test]
++    fn host_memory_never_passes_a_thirty_second_of_the_pc() {
++        assert_eq!(ram_ceiling_for(Level::Full, 31 << 30, None), 768 << 20);
++        assert_eq!(ram_ceiling_for(Level::Full, 8 << 30, None), 256 << 20);
++        assert_eq!(ram_ceiling_for(Level::Full, 0, Some(1 << 20)), RAM_HARD_MB << 20);
++        assert_eq!(ram_ceiling_for(Level::Full, 1 << 30, None), 64 << 20);
++    }
++
++    #[test]
++    fn only_the_part_not_built_into_is_kept() {
++        assert_eq!(kept(true, 1000, 400), 600);
++        assert_eq!(kept(true, 1000, 1500), 0);
++    }
++
++    #[test]
++    fn pressure_cuts_the_frame_to_a_quarter_never_to_nothing() {
++        let c = caps_for(Level::Full, true);
++        assert_eq!((c.builds, c.bytes, c.refits), (64, 16 << 20, 512));
++        assert_eq!(caps_for(Level::Shadows, true).builds, 32);
++        let mut f = Frame::new(Caps { builds: 4, bytes: 100, refits: 2 });
++        assert!(f.admit(false, 1_000_000), "the first build goes whatever its size");
++        assert!(!f.admit(false, 1), "and then none passes the byte cap");
++    }
++
++    #[test]
++    fn a_frame_counts_builds_bytes_and_refits_apart() {
++        let mut f = Frame::new(Caps { builds: 2, bytes: 100, refits: 1 });
++        assert!(f.admit(false, 60));
++        assert!(!f.admit(false, 60));
++        assert!(f.admit(false, 40));
++        assert!(!f.admit(false, 0));
++        assert!(f.admit(true, 0));
++        assert!(!f.admit(true, 0));
++    }
++}
+\ No newline at end of file

@@ -1,7 +1,7 @@
-From 988b37b6093d6e16d9af6dcd368e05c4092e05b3 Mon Sep 17 00:00:00 2001
+From 27105329c6e5e647e24a5a835584e7796cc86b29 Mon Sep 17 00:00:00 2001
 From: ALi <159044754+tshadofr@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 14:26:31 +0300
-Subject: [PATCH 21/25] Leila: no sky light for reflection rays that found
+Subject: [PATCH 021/156] Leila: no sky light for reflection rays that found
  nothing on opaque and transparent surfaces (white grain on floors), kept
  while the ray-tracing structures are built
 

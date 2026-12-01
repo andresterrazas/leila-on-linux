@@ -1,0 +1,690 @@
+From 5949a068c1fed7ae46ff3d2bc22ad1cb6495d3a5 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 01:18:59 +0000
+Subject: [PATCH 084/156] Leila: the overlap log reads the structure's header
+ back at its place, and says survived or clobbered
+
+The overlap check called a placement live for three frames, a guess, and every
+overlap it printed was of age 0. A placement now keeps the header dwords it
+expects (the header the structure had when the card's answer for it landed),
+and a frame or two after the copy was recorded the header at the place is read
+from the card's copy of title memory and judged: survived, clobbered, or not
+readable. The per-frame `rt placements` line says the counts, the overlaps
+found by the age of the placement lain over, the clobbered ones that had an
+overlap found, and how the dispatches taken for a copy of a structure match
+what the title read (a place as big as the header says, smaller, bigger). The
+overlap warning no longer claims anything is live: it says how old the other
+placement is. The copy matches are logged with the dispatch's root constants.
+Overlaps are found within eight frames, a horizon and not a belief.
+---
+ crates/victory-gpu/src/memory.rs |   2 +-
+ crates/victory-gpu/src/rtlog.rs  | 446 ++++++++++++++++++++++++++++---
+ 2 files changed, 404 insertions(+), 44 deletions(-)
+
+diff --git a/crates/victory-gpu/src/memory.rs b/crates/victory-gpu/src/memory.rs
+index 96f725b9..0d505998 100644
+--- a/crates/victory-gpu/src/memory.rs
++++ b/crates/victory-gpu/src/memory.rs
+@@ -1405,7 +1405,7 @@ fn ready_inside(
+         && let [from, to] = *written
+         && [from, to].iter().all(|&a| a >= 1 << 32 && crate::shadow::in_buffer(a, 1).is_none())
+     {
+-        crate::rtlog::copied(from, to);
++        crate::rtlog::copied(from, to, constants);
+     }
+     while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
+     m.stats.uses[usize::from(builds)] += 1;
+diff --git a/crates/victory-gpu/src/rtlog.rs b/crates/victory-gpu/src/rtlog.rs
+index c5f090db..29e437c5 100644
+--- a/crates/victory-gpu/src/rtlog.rs
++++ b/crates/victory-gpu/src/rtlog.rs
+@@ -63,7 +63,20 @@
+ //! - `rt copy`: the title put a structure in a place (the copy it records
+ //!   once it has read the slot): the place, the size it took, whether the
+ //!   answer had landed;
+-//! - `rt overlap`: a structure placed over another that is still live;
++//! - `rt overlap`: a structure placed over the bytes of another placement
++//!   within [`HORIZON_FRAMES`], with how many frames old that one is (no
++//!   belief about when the title frees memory is in it);
++//! - `rt placements frame N` (a line a frame that has any): the overlaps
++//!   found by age, and the headers read back at the places the title copied
++//!   structures to, [`CHECK_AFTER`] frames after the copy: `survived` (the
++//!   header the structure had is there) or `clobbered` (another is, or
++//!   none), the clobbered ones that had an overlap found, and how the
++//!   dispatches taken for a copy of a structure (32 threads, two written
++//!   addresses) match what the title read: a place as big as the
++//!   structure's own header says, smaller or bigger. `rt placement
++//!   clobbered`, `rt placement survived` and `rt copy match` say the first
++//!   of each, with the header dwords (flags, nodes less one, elements) and
++//!   the dispatch's root constants;
+ //! - `rt memory`: the kind of title memory a structure lies in (type,
+ //!   protection, size of the allocation), and `rt buffer`: a buffer the title
+ //!   made in the state a structure is read in.
+@@ -80,10 +93,19 @@ use crate::host::HostList;
+ use crate::pipeline::RtKind;
+ use crate::pipeline::host::HostPipeline;
+ 
+-/// Frames a placed structure counts as live: the title frees such memory
+-/// some frames after it was placed, and an address given again later is not
+-/// an overlap.
+-const LIVE_FRAMES: u64 = 3;
++/// Frames a placement is kept to look for overlaps with. It is a horizon, not
++/// a belief about when the title frees the memory: the overlap lines say how
++/// old the other placement is, and whether a structure was really written
++/// over is read from the card ([`check_survival`]).
++const HORIZON_FRAMES: u64 = 8;
++/// A placement's header is read this many frames after the copy was
++/// recorded: the lists that run the copy have landed by then.
++const CHECK_AFTER: u64 = 2;
++/// A placement that has no header to expect after so many frames is not
++/// checked.
++const CHECK_GIVE_UP: u64 = 8;
++/// Placements read from the card in one check, at most.
++const MOST_CHECKED: usize = 512;
+ /// Placed structures held, at most.
+ const MOST_PLACED: usize = 1 << 15;
+ /// Structures whose ask is followed, at most.
+@@ -249,6 +271,44 @@ struct Placed {
+     frame: u64,
+     /// The structure it was copied from.
+     source: u64,
++    /// The header the structure has where it was copied from, which the
++    /// copy should leave at the new place: known when the card's answer
++    /// for the source has landed.
++    expected: Option<Header>,
++    /// Whether it lay over another placement (or one over it) when found.
++    overlapped: bool,
++    /// Whether its header is still to be read back ([`Placements::due`]).
++    unchecked: bool,
++}
++
++/// What the header at a placement is, a frame or two after the copy.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Verdict {
++    /// The header the source had.
++    Survived,
++    /// Another header, or none (zeros, another structure's, a part of one).
++    Clobbered,
++    /// The card's copy of that memory could not be read.
++    Unread,
++}
++
++/// The verdict on the header found at a placement.
++pub(crate) fn judge(expected: Header, found: Option<Header>) -> Verdict {
++    match found {
++        None => Verdict::Unread,
++        Some(found) if found == expected => Verdict::Survived,
++        Some(_) => Verdict::Clobbered,
++    }
++}
++
++/// A placement whose header is to be read back.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(crate) struct Due {
++    pub(crate) base: u64,
++    pub(crate) source: u64,
++    pub(crate) frame: u64,
++    pub(crate) expected: Header,
++    pub(crate) overlapped: bool,
+ }
+ 
+ impl Placed {
+@@ -278,19 +338,71 @@ pub(crate) struct Placements {
+ 
+ impl Placements {
+     /// Structure `source` is copied to `base`, in a place of `size` bytes, at
+-    /// `frame`: the live structures it overlaps.
+-    pub(crate) fn place(&mut self, base: u64, size: u64, frame: u64, source: u64) -> Vec<Overlap> {
++    /// `frame`: the placements within the horizon it overlaps. `expected`:
++    /// the header the copy should leave at `base`, if it is known.
++    pub(crate) fn place(&mut self, base: u64, size: u64, frame: u64, source: u64, expected: Option<Header>) -> Vec<Overlap> {
+         self.prune(frame);
+-        self.by_base.insert(base, Placed { size, needed: 0, frame, source });
+-        self.overlaps(base, frame)
++        self.by_base.insert(base, Placed { size, needed: 0, frame, source, expected, overlapped: false, unchecked: true });
++        let found = self.overlaps(base, frame);
++        self.mark(&found);
++        found
+     }
+ 
+-    /// What `base`'s structure needs is now known: the live structures it
+-    /// overlaps, if it needs more than its place.
++    /// What `base`'s structure needs is now known: the placements within the
++    /// horizon it overlaps, if it needs more than its place.
+     pub(crate) fn grow(&mut self, base: u64, needed: u64, frame: u64) -> Vec<Overlap> {
+         let Some(placed) = self.by_base.get_mut(&base) else { return Vec::new() };
+         placed.needed = needed;
+-        self.overlaps(base, frame)
++        let found = self.overlaps(base, frame);
++        self.mark(&found);
++        found
++    }
++
++    fn mark(&mut self, found: &[Overlap]) {
++        for o in found {
++            for at in [o.base, o.other] {
++                if let Some(p) = self.by_base.get_mut(&at) {
++                    p.overlapped = true;
++                }
++            }
++        }
++    }
++
++    /// The header of the structure copied from `source` to `base` is known
++    /// (the card's answer for it landed after the copy was recorded).
++    pub(crate) fn expect(&mut self, base: u64, source: u64, header: Header) {
++        if let Some(p) = self.by_base.get_mut(&base)
++            && p.source == source
++            && p.expected.is_none()
++        {
++            p.expected = Some(header);
++        }
++    }
++
++    /// The placements to read back at `now`: at least `after` frames old and
++    /// with a header to expect, at most `most` of them (the rest the next
++    /// time). Each is handed out once. Also how many were given up on for
++    /// want of a header, after [`CHECK_GIVE_UP`] frames.
++    pub(crate) fn due(&mut self, now: u64, after: u64, most: usize) -> (Vec<Due>, u64) {
++        let mut due = Vec::new();
++        let mut gave_up = 0;
++        for (&base, p) in self.by_base.iter_mut() {
++            if !p.unchecked || p.frame + after > now {
++                continue;
++            }
++            match p.expected {
++                Some(expected) if due.len() < most => {
++                    p.unchecked = false;
++                    due.push(Due { base, source: p.source, frame: p.frame, expected, overlapped: p.overlapped });
++                }
++                None if p.frame + CHECK_GIVE_UP <= now => {
++                    p.unchecked = false;
++                    gave_up += 1;
++                }
++                _ => {}
++            }
++        }
++        (due, gave_up)
+     }
+ 
+     #[cfg(test)]
+@@ -298,13 +410,13 @@ impl Placements {
+         self.by_base.contains_key(&base)
+     }
+ 
+-    fn live(placed: &Placed, now: u64) -> bool {
+-        placed.frame + LIVE_FRAMES >= now
++    fn within_horizon(placed: &Placed, now: u64) -> bool {
++        placed.frame + HORIZON_FRAMES >= now
+     }
+ 
+     fn prune(&mut self, frame: u64) {
+         if self.by_base.len() >= MOST_PLACED {
+-            self.by_base.retain(|_, p| Self::live(p, frame));
++            self.by_base.retain(|_, p| Self::within_horizon(p, frame));
+         }
+         // Still too many (a title that places more than that in a few
+         // frames): the oldest go.
+@@ -320,7 +432,7 @@ impl Placements {
+         let mut found = Vec::new();
+         let mut note = |other: u64, p: &Placed| {
+             let other_end = p.end(other);
+-            if other != base && other < end && base < other_end && Self::live(p, now) {
++            if other != base && other < end && base < other_end && Self::within_horizon(p, now) {
+                 found.push(Overlap { base, end, other, other_end, other_frame: p.frame, sources: [mine.source, p.source] });
+             }
+         };
+@@ -345,6 +457,8 @@ struct Track {
+     /// The frame the title had it copied in, where to, and the size in the
+     /// slot when it did.
+     copied: Option<(u64, u64, u32)>,
++    /// The structure's header when its answer landed (one that makes sense).
++    header: Option<Header>,
+ }
+ 
+ #[derive(Default)]
+@@ -392,7 +506,27 @@ const SHORT: usize = 5;
+ const OVERLAPPED: usize = 6;
+ const OFF_SEAT: usize = 7;
+ const REFUSED: usize = 8;
+-static TOTALS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
++const CLOBBERED_RUN: usize = 9;
++const SURVIVED_RUN: usize = 10;
++const MATCHED: usize = 11;
++static TOTALS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
++/// Of the frame: overlaps found by the age of the placement lain over (0, 1,
++/// 2, 3 or more frames).
++static OVERLAP_AGES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
++/// Of the frame: headers read back at placements (survived, clobbered, could
++/// not be read, clobbered ones that had an overlap found, placements given up
++/// on for want of a header to expect).
++static SURVIVED: AtomicU64 = AtomicU64::new(0);
++static CLOBBERED: AtomicU64 = AtomicU64::new(0);
++static UNREAD: AtomicU64 = AtomicU64::new(0);
++static CLOBBERED_OVERLAPPED: AtomicU64 = AtomicU64::new(0);
++static NO_EXPECTATION: AtomicU64 = AtomicU64::new(0);
++/// Of the frame: the dispatches taken for a copy of a structure (32 threads,
++/// two written addresses) that no size ask was seen for, and, of the others,
++/// those whose place is as big as the header says, smaller, bigger, or whose
++/// header is not known.
++static MATCH_UNTRACKED: AtomicU64 = AtomicU64::new(0);
++static MATCH_SIZE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+ /// Unimplemented methods called since the frame line: the device's and the
+ /// list's, by slot.
+ static METHODS: [[AtomicU64; 160]; 2] = [const { [const { AtomicU64::new(0) }; 160] }; 2];
+@@ -526,6 +660,11 @@ fn tick(frame: u64) {
+     let (before, short, overlaps, no_header) =
+         (take(&BEFORE_LANDED), take(&UNDERSIZED), take(&OVERLAPS), take(&NO_HEADER));
+     let off = take(&OFF);
++    let ages: [u64; 4] = std::array::from_fn(|i| take(&OVERLAP_AGES[i]));
++    let (survived, clobbered, unread) = (take(&SURVIVED), take(&CLOBBERED), take(&UNREAD));
++    let (in_overlap, no_expectation) = (take(&CLOBBERED_OVERLAPPED), take(&NO_EXPECTATION));
++    let untracked = take(&MATCH_UNTRACKED);
++    let sizes: [u64; 4] = std::array::from_fn(|i| take(&MATCH_SIZE[i]));
+     let (record, land, header) = (take(&RECORD_US), take(&LAND_US), take(&HEADER_US));
+     let mut methods = String::new();
+     for (which, row) in METHODS.iter().enumerate() {
+@@ -537,6 +676,26 @@ fn tick(frame: u64) {
+             }
+         }
+     }
++    let placements = ages.iter().sum::<u64>() + survived + clobbered + unread + no_expectation + untracked + sizes.iter().sum::<u64>();
++    if placements > 0 {
++        tracing::info!(
++            "rt placements frame {}: overlaps found {} (by the age in frames of the placement lain over: 0 {}, 1 {}, 2 {}, 3 or more {}); \
++             headers read back {CHECK_AFTER} frames after the copy: survived {survived}, clobbered {clobbered} (of them {in_overlap} in an overlap found), \
++             not readable {unread}, no header to expect {no_expectation}; \
++             dispatches taken for a copy of a structure: {} (no size ask seen for {untracked}; the place is as big as the header says {}, smaller {}, bigger {}, header not known {})",
++            frame.saturating_sub(1),
++            ages.iter().sum::<u64>(),
++            ages[0],
++            ages[1],
++            ages[2],
++            ages[3],
++            untracked + sizes.iter().sum::<u64>(),
++            sizes[0],
++            sizes[1],
++            sizes[2],
++            sizes[3],
++        );
++    }
+     // A frame with nothing in it is not said, after the first few.
+     static EMPTY: AtomicU64 = AtomicU64::new(0);
+     let quiet = dispatches + asks + landed + copies + overlaps == 0 && methods.is_empty();
+@@ -637,7 +796,7 @@ pub(crate) fn asked(list: &HostList, structure: u64, slot: u64, mode: u32, was:
+                 ledger.tracks.remove(&oldest);
+             }
+         }
+-        ledger.tracks.insert(structure, Track { asked: frame, slot, landed: None, copied: None });
++        ledger.tracks.insert(structure, Track { asked: frame, slot, landed: None, copied: None, header: None });
+     }
+     if said(n, 500, 25) {
+         tracing::info!(
+@@ -677,6 +836,7 @@ pub(crate) fn ask_off(slot: Option<u64>, constants: &[u32]) {
+ /// where the list's read-backs land, in the order the lists land and before
+ /// the title is told they are done.
+ pub(crate) fn landed(list: &HostList) {
++    check_survival();
+     let asks = list.take_size_asks();
+     if asks.is_empty() {
+         return;
+@@ -726,10 +886,19 @@ pub(crate) fn landed(list: &HostList) {
+         {
+             let mut guard = ledger();
+             let ledger = guard.get_or_insert_with(Ledger::default);
++            let sane = header.filter(|h| h.bytes().is_some());
+             if let Some(track) = ledger.tracks.get_mut(&ask.structure) {
+                 track.landed = Some(frame);
++                track.header = sane;
+                 copied = track.copied;
+             }
++            // The copy that was recorded before this landed should leave
++            // this header where it went.
++            if let Some((_, to, _)) = copied
++                && let Some(h) = sane
++            {
++                ledger.placed.expect(to, ask.structure, h);
++            }
+             // A copy recorded before the landing took the size that was
+             // there then.
+             if let Some((_, to, believed)) = copied
+@@ -778,8 +947,10 @@ pub(crate) fn landed(list: &HostList) {
+ 
+ /// The title had `from` copied to `to`: the size it read, when its answer
+ /// landed, and the overlap check (`memory::ready`, the program that copies a
+-/// structure).
+-pub(crate) fn copied(from: u64, to: u64) {
++/// structure). `constants`: the dispatch's root constants, said with the
++/// match: whether the program taken for a copy really copies a whole
++/// structure is not known from the program.
++pub(crate) fn copied(from: u64, to: u64, constants: &[u32]) {
+     if !log_on() {
+         return;
+     }
+@@ -788,6 +959,16 @@ pub(crate) fn copied(from: u64, to: u64) {
+     let mut guard = ledger();
+     let ledger = guard.get_or_insert_with(Ledger::default);
+     let Some(track) = ledger.tracks.get_mut(&from) else {
++        let seen = count(&MATCH_UNTRACKED, MATCHED);
++        if said(seen, 64, 200) {
++            tracing::info!(
++                frame,
++                from = format_args!("{from:#x}"),
++                to = format_args!("{to:#x}"),
++                constants = ?constants.iter().take(8).map(|c| format!("{c:#x}")).collect::<Vec<_>>(),
++                "rt copy match: a dispatch of 32 threads that writes two addresses, taken for a copy; no size ask was seen for the structure it reads"
++            );
++        }
+         if said(n, 50, 50) {
+             tracing::info!(
+                 frame,
+@@ -801,11 +982,36 @@ pub(crate) fn copied(from: u64, to: u64) {
+     let mut believed = [0u8; 4];
+     crate::host::copy_mapped(believed.as_mut_ptr(), track.slot as *const u8, 4, false);
+     let believed = u32::from_le_bytes(believed);
+-    let (landed, asked, slot) = (track.landed, track.asked, track.slot);
++    let (landed, asked, slot, header) = (track.landed, track.asked, track.slot, track.header);
+     track.copied = Some((frame, to, believed));
++    // Whether the place the title took is as big as the structure's own
++    // header says: a whole-structure copy to a place it read the size for.
++    let header_bytes = header.and_then(|h| h.bytes());
++    let size_class = match header_bytes {
++        Some(b) if b == u64::from(believed) => 0,
++        Some(b) if b > u64::from(believed) => 1,
++        Some(_) => 2,
++        None => 3,
++    };
++    MATCH_SIZE[size_class].fetch_add(1, Relaxed);
++    let matched = TOTALS[MATCHED].fetch_add(1, Relaxed) + 1;
++    if said(matched, 64, 200) {
++        let sizes = [u64::from(believed), header_bytes.unwrap_or(u64::MAX)];
++        tracing::info!(
++            frame,
++            from = format_args!("{from:#x}"),
++            to = format_args!("{to:#x}"),
++            constants = ?constants.iter().take(8).map(|c| format!("{c:#x}")).collect::<Vec<_>>(),
++            constants_equal_to_a_size = ?constants.iter().take(8).enumerate().filter(|&(_, &c)| sizes.contains(&u64::from(c))).map(|(i, _)| i).collect::<Vec<_>>(),
++            size_in_slot = format_args!("{believed:#x}"),
++            header_bytes = ?header_bytes.map(|b| format!("{b:#x}")),
++            "rt copy match: a dispatch of 32 threads that writes two addresses, taken for a copy ({})",
++            ["the place is as big as the header says", "the place is smaller than the header says", "the place is bigger than the header says", "the structure's header is not known yet"][size_class]
++        );
++    }
+     let early = landed.is_none();
+     let early_n = if early { count(&BEFORE_LANDED, READS_EARLY) } else { TOTALS[READS_EARLY].load(Relaxed) };
+-    let found = ledger.placed.place(to, u64::from(believed), frame, from);
++    let found = ledger.placed.place(to, u64::from(believed), frame, from, header);
+     drop(guard);
+     if (early && said(early_n, 100, 25)) || said(n, 100, 50) {
+         tracing::info!(
+@@ -823,24 +1029,104 @@ pub(crate) fn copied(from: u64, to: u64) {
+     say_overlaps(&found);
+ }
+ 
++/// The overlaps found, each with the age of the placement it lies over (the
++/// frames since that one was placed). Whether either was really written over
++/// is not said here: the headers read back are ([`check_survival`]).
+ fn say_overlaps(found: &[Overlap]) {
++    let frame = crate::frame::current();
+     for o in found {
+         let n = count(&OVERLAPS, OVERLAPPED);
+-        if said(n, 32, 100) {
++        let age = frame.saturating_sub(o.other_frame);
++        OVERLAP_AGES[(age as usize).min(3)].fetch_add(1, Relaxed);
++        if said(n, 200, 25) {
+             tracing::warn!(
+                 n,
+                 structure = format_args!("{:#x}..{:#x}", o.base, o.end),
+                 over = format_args!("{:#x}..{:#x}", o.other, o.other_end),
+                 placed_in = o.other_frame,
++                age,
+                 copied_from = format_args!("{:#x} and {:#x}", o.sources[0], o.sources[1]),
+-                frame = crate::frame::current(),
++                frame,
+                 bytes = o.end.min(o.other_end) - o.base.max(o.other),
+-                "rt overlap: a structure lies over another that is still live"
++                "rt overlap: the bytes a structure was given are also the bytes of another placed {age} frames earlier"
+             );
+         }
+     }
+ }
+ 
++/// Reads back the header at each placement a frame or two after its copy
++/// was recorded, and says whether it is the header the structure had where
++/// it was copied from: `survived` or `clobbered` (a header that is another,
++/// or none). Once a frame, at the first landing of a list in it, when the
++/// lists of the frames before have landed; the headers come from the card's
++/// copy of title memory in one read.
++fn check_survival() {
++    if !log_on() {
++        return;
++    }
++    let frame = crate::frame::current();
++    static LAST: AtomicU64 = AtomicU64::new(0);
++    let last = LAST.load(Relaxed);
++    if frame <= last || LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
++        return;
++    }
++    let (due, gave_up) = match ledger().as_mut() {
++        Some(ledger) => ledger.placed.due(frame, CHECK_AFTER, MOST_CHECKED),
++        None => return,
++    };
++    NO_EXPECTATION.fetch_add(gave_up, Relaxed);
++    if due.is_empty() {
++        return;
++    }
++    // (Not under the ledger: the memory's own lock is taken in there, and it
++    // is held while the ledger is taken at a recording.)
++    let reading = Instant::now();
++    let at: Vec<u64> = due.iter().map(|d| d.base).collect();
++    let headers = crate::memory::headers(&at);
++    HEADER_US.fetch_add(reading.elapsed().as_micros() as u64, Relaxed);
++    for (d, found) in due.iter().zip(headers) {
++        match judge(d.expected, found) {
++            Verdict::Survived => {
++                SURVIVED.fetch_add(1, Relaxed);
++                let n = TOTALS[SURVIVED_RUN].fetch_add(1, Relaxed) + 1;
++                if said(n, 4, 2000) {
++                    tracing::info!(
++                        placed_in = d.frame,
++                        frame,
++                        base = format_args!("{:#x}", d.base),
++                        copied_from = format_args!("{:#x}", d.source),
++                        header = ?(d.expected.flags, d.expected.nodes_less_one, d.expected.elements),
++                        "rt placement survived: the header the structure had is at its place"
++                    );
++                }
++            }
++            Verdict::Clobbered => {
++                CLOBBERED.fetch_add(1, Relaxed);
++                if d.overlapped {
++                    CLOBBERED_OVERLAPPED.fetch_add(1, Relaxed);
++                }
++                let n = TOTALS[CLOBBERED_RUN].fetch_add(1, Relaxed) + 1;
++                if said(n, 100, 50) {
++                    tracing::warn!(
++                        n,
++                        placed_in = d.frame,
++                        frame,
++                        base = format_args!("{:#x}", d.base),
++                        copied_from = format_args!("{:#x}", d.source),
++                        expected = ?(d.expected.flags, d.expected.nodes_less_one, d.expected.elements),
++                        found = ?found.map(|h| (h.flags, h.nodes_less_one, h.elements)),
++                        overlap_found = d.overlapped,
++                        "rt placement clobbered: what lies at the place is not the header the structure had"
++                    );
++                }
++            }
++            Verdict::Unread => {
++                UNREAD.fetch_add(1, Relaxed);
++            }
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -948,23 +1234,23 @@ mod tests {
+     #[test]
+     fn a_structure_placed_inside_others_is_an_overlap_with_each() {
+         let mut p = Placements::default();
+-        assert!(p.place(0x1000, 0x1000, 10, 1).is_empty());
++        assert!(p.place(0x1000, 0x1000, 10, 1, None).is_empty());
+         // Next to it, not over it.
+-        assert!(p.place(0x2000, 0x1000, 10, 2).is_empty());
++        assert!(p.place(0x2000, 0x1000, 10, 2, None).is_empty());
+         // Over the end of the first and the start of the second.
+-        let found = p.place(0x1800, 0x1000, 10, 3);
++        let found = p.place(0x1800, 0x1000, 10, 3, None);
+         assert_eq!(found.len(), 2, "{found:?}");
+         assert!(found.iter().any(|o| o.other == 0x1000 && o.sources == [3, 1]));
+         assert!(found.iter().any(|o| o.other == 0x2000 && o.sources == [3, 2]));
+         // Only inside the first.
+-        assert_eq!(p.place(0x1400, 0x100, 10, 4).len(), 1);
++        assert_eq!(p.place(0x1400, 0x100, 10, 4, None).len(), 1);
+     }
+ 
+     #[test]
+     fn a_structure_that_starts_before_another_and_reaches_into_it_is_found() {
+         let mut p = Placements::default();
+-        p.place(0x4000, 0x1000, 10, 1);
+-        let found = p.place(0x3800, 0x1000, 10, 2);
++        p.place(0x4000, 0x1000, 10, 1, None);
++        let found = p.place(0x3800, 0x1000, 10, 2, None);
+         assert_eq!(
+             found,
+             vec![Overlap { base: 0x3800, end: 0x4800, other: 0x4000, other_end: 0x5000, other_frame: 10, sources: [2, 1] }]
+@@ -974,8 +1260,8 @@ mod tests {
+     #[test]
+     fn a_structure_that_needs_more_than_its_place_is_found_when_that_is_known() {
+         let mut p = Placements::default();
+-        p.place(0x1000, 0x800, 10, 1);
+-        p.place(0x1800, 0x800, 10, 2);
++        p.place(0x1000, 0x800, 10, 1, None);
++        p.place(0x1800, 0x800, 10, 2, None);
+         // The size the title read was too small for what the card made.
+         let found = p.grow(0x1000, 0x1000, 10);
+         assert_eq!(found.len(), 1);
+@@ -987,37 +1273,111 @@ mod tests {
+         assert!(p.grow(0x9000, 0x800, 10).is_empty());
+     }
+ 
++    fn header_at(elements: u32) -> Option<Header> {
++        Some(Header { flags: 0x8006, nodes_less_one: 63, elements })
++    }
++
++    #[test]
++    fn a_header_that_is_at_the_place_survived_and_any_other_is_clobbered() {
++        let expected = header_at(10).unwrap();
++        assert_eq!(judge(expected, header_at(10)), Verdict::Survived);
++        assert_eq!(judge(expected, header_at(11)), Verdict::Clobbered);
++        // Zeros: what an unwritten place holds.
++        assert_eq!(judge(expected, Some(Header { flags: 0, nodes_less_one: 0, elements: 0 })), Verdict::Clobbered);
++        assert_eq!(judge(expected, None), Verdict::Unread);
++    }
++
++    #[test]
++    fn a_placement_is_read_back_once_when_it_is_old_enough_and_has_a_header_to_expect() {
++        let mut p = Placements::default();
++        p.place(0x1000, 0x1000, 10, 1, header_at(10));
++        p.place(0x9000, 0x1000, 10, 2, None);
++        // Too young.
++        assert_eq!(p.due(11, CHECK_AFTER, 100), (vec![], 0));
++        let (due, gave_up) = p.due(10 + CHECK_AFTER, CHECK_AFTER, 100);
++        assert_eq!(gave_up, 0);
++        assert_eq!(due.len(), 1);
++        assert_eq!((due[0].base, due[0].source, due[0].frame), (0x1000, 1, 10));
++        assert_eq!(due[0].expected, header_at(10).unwrap());
++        // Once.
++        assert!(p.due(10 + CHECK_AFTER + 1, CHECK_AFTER, 100).0.is_empty());
++        // The one with no header is given up on later, once.
++        assert_eq!(p.due(10 + CHECK_GIVE_UP, CHECK_AFTER, 100), (vec![], 1));
++        assert_eq!(p.due(10 + CHECK_GIVE_UP + 1, CHECK_AFTER, 100), (vec![], 0));
++    }
++
++    #[test]
++    fn a_header_that_becomes_known_after_the_copy_is_expected_if_it_is_the_same_structure() {
++        let mut p = Placements::default();
++        p.place(0x1000, 0x1000, 10, 1, None);
++        // Another structure's answer: not this copy's.
++        p.expect(0x1000, 2, header_at(5).unwrap());
++        assert!(p.due(12, CHECK_AFTER, 10).0.is_empty());
++        p.expect(0x1000, 1, header_at(10).unwrap());
++        // A header already known is not replaced.
++        p.expect(0x1000, 1, header_at(11).unwrap());
++        let (due, _) = p.due(12, CHECK_AFTER, 10);
++        assert_eq!(due.iter().map(|d| d.expected).collect::<Vec<_>>(), vec![header_at(10).unwrap()]);
++    }
++
++    #[test]
++    fn the_checks_of_a_frame_are_bounded_and_the_rest_come_the_next_time() {
++        let mut p = Placements::default();
++        for i in 0..10u64 {
++            p.place(0x1_0000 + i * 0x1_0000, 0x100, 10, i, header_at(10));
++        }
++        assert_eq!(p.due(20, CHECK_AFTER, 4).0.len(), 4);
++        assert_eq!(p.due(21, CHECK_AFTER, 4).0.len(), 4);
++        assert_eq!(p.due(22, CHECK_AFTER, 4).0.len(), 2);
++        assert!(p.due(23, CHECK_AFTER, 4).0.is_empty());
++    }
++
++    #[test]
++    fn a_placement_in_an_overlap_is_marked_and_its_age_is_the_others() {
++        let mut p = Placements::default();
++        p.place(0x1000, 0x1000, 10, 1, header_at(10));
++        p.place(0x8000, 0x100, 10, 3, header_at(10));
++        // Placed over the first, three frames later: the one it lies over is 3
++        // frames old, and still looked at (the horizon is wider than that).
++        let found = p.place(0x1800, 0x1000, 13, 2, header_at(10));
++        assert_eq!(found.len(), 1);
++        assert_eq!(13 - found[0].other_frame, 3);
++        let (due, _) = p.due(15, CHECK_AFTER, 10);
++        let marked: Vec<(u64, bool)> = due.iter().map(|d| (d.base, d.overlapped)).collect();
++        assert!(marked.contains(&(0x1000, true)) && marked.contains(&(0x1800, true)) && marked.contains(&(0x8000, false)), "{marked:?}");
++    }
++
+     #[test]
+     fn a_place_given_again_replaces_what_was_there() {
+         let mut p = Placements::default();
+-        p.place(0x1000, 0x4000, 10, 1);
++        p.place(0x1000, 0x4000, 10, 1, None);
+         // The same base, smaller: no overlap with its own earlier self.
+-        assert!(p.place(0x1000, 0x100, 11, 2).is_empty());
+-        assert!(p.place(0x1200, 0x100, 11, 3).is_empty());
++        assert!(p.place(0x1000, 0x100, 11, 2, None).is_empty());
++        assert!(p.place(0x1200, 0x100, 11, 3, None).is_empty());
+     }
+ 
+     #[test]
+-    fn structures_placed_long_ago_are_not_live() {
++    fn structures_placed_long_ago_are_not_looked_at() {
+         let mut p = Placements::default();
+-        p.place(0x1000, 0x1000, 10, 1);
+-        assert!(p.place(0x1800, 0x400, 10 + LIVE_FRAMES + 1, 2).is_empty());
++        p.place(0x1000, 0x1000, 10, 1, None);
++        assert!(p.place(0x1800, 0x400, 10 + HORIZON_FRAMES + 1, 2, None).is_empty());
+         let mut q = Placements::default();
+-        q.place(0x1000, 0x1000, 10, 1);
+-        assert_eq!(q.place(0x1800, 0x400, 10 + LIVE_FRAMES, 2).len(), 1);
++        q.place(0x1000, 0x1000, 10, 1, None);
++        assert_eq!(q.place(0x1800, 0x400, 10 + HORIZON_FRAMES, 2, None).len(), 1);
+     }
+ 
+     #[test]
+     fn the_places_held_are_bounded() {
+         let mut p = Placements::default();
+         for i in 0..(MOST_PLACED as u64 + 100) {
+-            p.place(0x1_0000 + i * 0x100, 0x80, i / 1000, i);
++            p.place(0x1_0000 + i * 0x100, 0x80, i / 1000, i, None);
+         }
+         assert!(p.by_base.len() <= MOST_PLACED);
+         assert!(p.holds(0x1_0000 + (MOST_PLACED as u64 + 99) * 0x100));
+         // All in one frame: the oldest go.
+         let mut q = Placements::default();
+         for i in 0..(MOST_PLACED as u64 + 100) {
+-            q.place(0x1_0000 + i * 0x100, 0x80, 5, i);
++            q.place(0x1_0000 + i * 0x100, 0x80, 5, i, None);
+         }
+         assert!(q.by_base.len() <= MOST_PLACED);
+     }

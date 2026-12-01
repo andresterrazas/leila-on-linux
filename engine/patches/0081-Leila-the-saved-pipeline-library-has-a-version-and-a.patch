@@ -1,0 +1,475 @@
+From 831339a50859494d9ade1c1901022e1f818d68ee Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 00:54:09 +0000
+Subject: [PATCH 081/156] Leila: the saved pipeline library has a version and a
+ checksum, and a damaged one is set aside (VICTORY_LIBRARY_CHECK=0 turns it
+ off)
+
+The host refuses a library of another adapter or driver, but takes a damaged one. A library whose pages read as zeros removed the device with DXGI_ERROR_DRIVER_INTERNAL_ERROR in runs 72, 73 and 82.
+
+Each save now writes a line beside the library, host-pipelines.sum: a tag, the library's version (1), its length and a 64-bit checksum of its bytes. The checksum is taken from the pages just serialised. The line is written first and renamed into place only once the library took the old one's place. A stop in between leaves a line that does not match, so the library is set aside, and a damaged library is never taken. A library left beside the old one as host-pipelines.next takes its own line with it.
+
+At start, before the host reads the file, it is read once through the system's cache in 8 MB pieces, not into the process's memory. A file whose length, checksum or version is not the one saved is renamed host-pipelines.bad, and the run starts with an empty library. A library from a build without the line is taken as before and gets a line at its next save. With the check off, no line is written or read.
+
+Tests: the checksum is the same in any pieces; a page of zeros, one bit, a byte more or less change it; the line reads back; a file is good, unchecked, zeroed, cut short, of another version or with a broken line; a saved library is taken and a damaged one set aside with its line removed; a save without a line removes the old one.
+---
+ crates/victory-gpu/src/pipeline.rs         |   2 +
+ crates/victory-gpu/src/pipeline/library.rs | 106 +++++++--
+ crates/victory-gpu/src/pipeline/libsum.rs  | 242 +++++++++++++++++++++
+ 3 files changed, 336 insertions(+), 14 deletions(-)
+ create mode 100644 crates/victory-gpu/src/pipeline/libsum.rs
+
+diff --git a/crates/victory-gpu/src/pipeline.rs b/crates/victory-gpu/src/pipeline.rs
+index 21d095bc..ab90d55b 100644
+--- a/crates/victory-gpu/src/pipeline.rs
++++ b/crates/victory-gpu/src/pipeline.rs
+@@ -792,6 +792,8 @@ pub mod known;
+ #[cfg(windows)]
+ mod library;
+ #[cfg(windows)]
++mod libsum;
++#[cfg(windows)]
+ mod make;
+ #[cfg(windows)]
+ pub(crate) mod samplers;
+diff --git a/crates/victory-gpu/src/pipeline/library.rs b/crates/victory-gpu/src/pipeline/library.rs
+index 70706d64..ee3704af 100644
+--- a/crates/victory-gpu/src/pipeline/library.rs
++++ b/crates/victory-gpu/src/pipeline/library.rs
+@@ -211,8 +211,27 @@ impl Blob {
+     fn of(dir: &std::path::Path) -> Blob {
+         let path = dir.join(LIBRARY_FILE);
+         let next = dir.join(NEXT_FILE);
+-        if next.exists() && std::fs::rename(&next, &path).is_err() {
+-            tracing::warn!("the host pipeline library saved last could not take the old one's place");
++        if next.exists() {
++            if std::fs::rename(&next, &path).is_err() {
++                tracing::warn!("the host pipeline library saved last could not take the old one's place");
++            } else if std::fs::rename(dir.join(NEXT_SUM_FILE), dir.join(SUM_FILE)).is_err() {
++                // The old library's line does not speak for the new one.
++                let _ = std::fs::remove_file(dir.join(SUM_FILE));
++            }
++        }
++        if super::libsum::on() {
++            match super::libsum::verify(&path, &dir.join(SUM_FILE)) {
++                super::libsum::Verdict::Good => tracing::info!("host pipeline library: its checksum is the one saved"),
++                super::libsum::Verdict::Unchecked => {}
++                super::libsum::Verdict::Bad(why) => {
++                    tracing::warn!(why, "host pipeline library set aside ({BAD_FILE}): the run starts with an empty one");
++                    if std::fs::rename(&path, dir.join(BAD_FILE)).is_err() {
++                        let _ = std::fs::remove_file(&path);
++                    }
++                    let _ = std::fs::remove_file(dir.join(SUM_FILE));
++                    return Blob::None;
++                }
++            }
+         }
+         if mapped()
+             && let Some(file) = Mapped::open(&path)
+@@ -487,6 +506,12 @@ const LIBRARY_FILE: &str = "host-pipelines.bin";
+ /// had it mapped (a system that refuses to replace a mapped file): the next
+ /// start renames it over the library first ([`Blob::of`]).
+ const NEXT_FILE: &str = "host-pipelines.next";
++/// The version and checksum lines of [`LIBRARY_FILE`] and [`NEXT_FILE`]
++/// (`super::libsum`), and where a library whose bytes are not those saved
++/// is set aside.
++const SUM_FILE: &str = "host-pipelines.sum";
++const NEXT_SUM_FILE: &str = "host-pipelines.next.sum";
++const BAD_FILE: &str = "host-pipelines.bad";
+ const EARLY_FILE: &str = "early-pipelines.txt";
+ /// Title pipelines listed for an early start, at most.
+ const EARLY_MAX: usize = 100_000;
+@@ -782,6 +807,7 @@ fn save_with(now: bool, max_buffer: usize, throttled: bool) {
+     // added: the library on disk is then what it was, and only the early
+     // list is written (a title pipeline first drawn with wrote all 1,352 MB
+     // of the library again: run 60's second save).
++    let mut checksum = None;
+     let bytes = {
+         let _all = one_call();
+         // No store between asking the size and writing; loads go on.
+@@ -796,10 +822,13 @@ fn save_with(now: bool, max_buffer: usize, throttled: bool) {
+             // SAFETY: a plain query.
+             let size = unsafe { library.library.GetSerializedSize() };
+             let _call = call("serialise", "the whole library");
+-            if let Err(e) = serialise(&library.library, &tmp, size, max_buffer) {
+-                tracing::warn!(error = %e, "host pipeline library not serialised");
+-                let _ = std::fs::remove_file(&tmp);
+-                return;
++            match serialise(&library.library, &tmp, size, max_buffer) {
++                Ok(sum) => checksum = sum,
++                Err(e) => {
++                    tracing::warn!(error = %e, "host pipeline library not serialised");
++                    let _ = std::fs::remove_file(&tmp);
++                    return;
++                }
+             }
+             library.added.store(0, Ordering::Relaxed);
+             SAVED.store(size as u64, Ordering::Relaxed);
+@@ -809,7 +838,7 @@ fn save_with(now: bool, max_buffer: usize, throttled: bool) {
+     // Through `used`: a process that asked for none yet (`victory shaders`)
+     // must not write the earlier runs' list over with nothing.
+     let used: Vec<String> = used().iter().flatten().cloned().collect();
+-    let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
++    let library_written = if bytes > 0 { replace_library(dir, &tmp, checksum.map(|sum| (bytes, sum))) } else { Ok(()) };
+     if bytes > 0 && library_written.is_ok() {
+         // In place unless the system refused and the new one waits beside it.
+         let in_place = !dir.join(NEXT_FILE).exists();
+@@ -846,13 +875,18 @@ fn save_with(now: bool, max_buffer: usize, throttled: bool) {
+ /// 1.3 GB more of the process's own memory for the seconds a save takes;
+ /// through a buffer where the file cannot be mapped (and with
+ /// `VICTORY_LIBRARY_MAP=0`).
+-fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usize, max_buffer: usize) -> std::io::Result<()> {
++///
++/// Gives the bytes' checksum (`super::libsum`), `None` with the check off.
++fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usize, max_buffer: usize) -> std::io::Result<Option<u64>> {
+     let failed = |e: windows::core::Error| std::io::Error::other(e.to_string());
++    let sum = |bytes: &[u8]| super::libsum::on().then(|| super::libsum::of(bytes));
+     if mapped()
+         && let Some(mut file) = Mapped::create(tmp, size)
+     {
+         // SAFETY: a buffer of the size the library asks for.
+-        return unsafe { library.Serialize(file.bytes_mut()) }.map_err(failed);
++        unsafe { library.Serialize(file.bytes_mut()) }.map_err(failed)?;
++        // The pages just written, still in memory.
++        return Ok(sum(file.bytes_mut()));
+     }
+     if size > max_buffer {
+         return Err(std::io::Error::other("too big to serialise through memory here"));
+@@ -860,7 +894,8 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
+     let mut bytes = vec![0u8; size];
+     // SAFETY: a buffer of the size the library asks for.
+     unsafe { library.Serialize(&mut bytes) }.map_err(failed)?;
+-    std::fs::write(tmp, &bytes)
++    std::fs::write(tmp, &bytes)?;
++    Ok(sum(&bytes))
+ }
+ 
+ /// Renames the written library `tmp` over the library's file in `dir`. This
+@@ -869,8 +904,27 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
+ /// is open ([`holds`]; with none, only the pages in memory at that moment
+ /// stay: the rest read as zeros). Where a system refuses, the new library
+ /// is left beside it as [`NEXT_FILE`] for the next start.
+-fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
+-    std::fs::rename(tmp, dir.join(LIBRARY_FILE)).or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
++///
++/// `sum` (bytes, checksum) is written as the new library's line first, and
++/// takes the place of the old line once the library took the old one's: a
++/// stop in between leaves a line that does not speak for the library, which
++/// is then set aside at the next start (never a damaged library taken).
++fn replace_library(dir: &std::path::Path, tmp: &std::path::Path, sum: Option<(usize, u64)>) -> std::io::Result<()> {
++    let line_tmp = dir.join(SUM_FILE).with_extension("sum-tmp");
++    let line = match sum {
++        Some((bytes, sum)) => write_atomically(&line_tmp, super::libsum::line(bytes as u64, sum).as_bytes()).is_ok(),
++        None => false,
++    };
++    let (library, line_file) = match std::fs::rename(tmp, dir.join(LIBRARY_FILE)) {
++        Ok(()) => (Ok(()), SUM_FILE),
++        Err(_) => (std::fs::rename(tmp, dir.join(NEXT_FILE)), NEXT_SUM_FILE),
++    };
++    // No line for this library: an old line must not judge it.
++    if library.is_ok() && (!line || std::fs::rename(&line_tmp, dir.join(line_file)).is_err()) {
++        let _ = std::fs::remove_file(dir.join(line_file));
++    }
++    let _ = std::fs::remove_file(&line_tmp);
++    library
+ }
+ 
+ /// Writes `bytes` to a temporary file beside `path`, then renames it over
+@@ -1054,6 +1108,30 @@ mod tests {
+     /// A mapped file reads as the file's bytes, a file written through a
+     /// mapping holds what was written, and the library's file can be
+     /// replaced while it is mapped (or the new one waits as the next).
++    #[test]
++    fn a_saved_library_is_checked_and_a_damaged_one_set_aside() {
++        let dir = tempfile::tempdir().unwrap();
++        let tmp = dir.path().join(LIBRARY_FILE).with_extension("tmp");
++        let bytes: Vec<u8> = (0..200_000u32).map(|i| (i * 13 + 5) as u8).collect();
++        std::fs::write(&tmp, &bytes).unwrap();
++        replace_library(dir.path(), &tmp, Some((bytes.len(), super::super::libsum::of(&bytes)))).unwrap();
++        assert!(dir.path().join(SUM_FILE).exists(), "the line is written with the library");
++        assert_eq!(Blob::of(dir.path()).bytes(), &bytes[..], "the bytes saved are taken");
++        // A page of the file read as zeros.
++        let mut damaged = bytes.clone();
++        damaged[65_536..69_632].fill(0);
++        std::fs::write(dir.path().join(LIBRARY_FILE), &damaged).unwrap();
++        assert!(Blob::of(dir.path()).bytes().is_empty(), "a damaged library is not taken");
++        assert!(dir.path().join(BAD_FILE).exists() && !dir.path().join(LIBRARY_FILE).exists());
++        assert!(!dir.path().join(SUM_FILE).exists());
++        // A save without a line (the check off) leaves no old line to judge it.
++        std::fs::write(dir.path().join(SUM_FILE), super::super::libsum::line(1, 2)).unwrap();
++        std::fs::write(&tmp, &bytes).unwrap();
++        replace_library(dir.path(), &tmp, None).unwrap();
++        assert!(!dir.path().join(SUM_FILE).exists());
++        assert_eq!(Blob::of(dir.path()).bytes(), &bytes[..], "unchecked, taken as before");
++    }
++
+     #[test]
+     fn the_library_file_is_mapped_and_replaced() {
+         let dir = tempfile::tempdir().unwrap();
+@@ -1074,7 +1152,7 @@ mod tests {
+             file.bytes_mut().copy_from_slice(&new);
+         }
+         assert_eq!(std::fs::read(&tmp).unwrap(), new);
+-        replace_library(dir.path(), &tmp).unwrap();
++        replace_library(dir.path(), &tmp, None).unwrap();
+         assert!(!tmp.exists());
+         // The mapping still reads the old library.
+         assert_eq!(blob.bytes(), &old[..]);
+@@ -1144,7 +1222,7 @@ mod tests {
+             let mut file = Mapped::create(&tmp, LEN).expect("a new file, mapped");
+             file.bytes_mut().fill(0xEE);
+         }
+-        replace_library(dir.path(), &tmp).unwrap();
++        replace_library(dir.path(), &tmp, None).unwrap();
+         // Every page of the old mapping, read for the first time now.
+         let mut expected = vec![0u8; 4096];
+         for (page, bytes) in mapped.bytes().chunks(4096).enumerate() {
+diff --git a/crates/victory-gpu/src/pipeline/libsum.rs b/crates/victory-gpu/src/pipeline/libsum.rs
+new file mode 100644
+index 00000000..3739bc02
+--- /dev/null
++++ b/crates/victory-gpu/src/pipeline/libsum.rs
+@@ -0,0 +1,242 @@
++//! A version and a checksum for the saved host pipeline library
++//! (`host-pipelines.bin`), kept beside it in `host-pipelines.sum`: one line,
++//! `victory-pipeline-library <version> <bytes> <checksum>`.
++//!
++//! The host refuses a library of another adapter or driver, but takes a
++//! damaged one: a library whose pages read as zeros removed the device with
++//! DXGI_ERROR_DRIVER_INTERNAL_ERROR (runs 72, 73 and 82, see `library`).
++//! With the checksum, a library file whose bytes are not those that were
++//! saved is set aside (`host-pipelines.bad`) before the host ever reads it,
++//! and the run starts with an empty library. A library saved by a build
++//! without the line is taken as before, unchecked; the next save writes one.
++//! [`VERSION`] changes when what the library holds changes meaning: a
++//! library of another version is set aside the same way.
++//! `VICTORY_LIBRARY_CHECK=0`: no line written, none read.
++
++use std::io::Read;
++use std::path::Path;
++use std::sync::OnceLock;
++
++/// What the line starts with.
++const TAG: &str = "victory-pipeline-library";
++/// The library's version.
++pub(super) const VERSION: u32 = 1;
++
++/// Whether the library is checked (on unless `VICTORY_LIBRARY_CHECK=0`).
++pub(super) fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| parse(std::env::var("VICTORY_LIBRARY_CHECK").ok().as_deref()))
++}
++
++fn parse(value: Option<&str>) -> bool {
++    value.is_none_or(|v| v.trim() != "0")
++}
++
++/// A 64-bit checksum of bytes fed in any pieces: four lanes of 8-byte
++/// words, each multiplied and rotated, then folded with the length. Not
++/// cryptographic; it tells damage (zeroed pages, a cut file) from the bytes
++/// saved, at several GB a second.
++#[derive(Clone)]
++pub(super) struct Sum {
++    lanes: [u64; 4],
++    /// Bytes fed that do not make a whole 32-byte block yet.
++    tail: Vec<u8>,
++    len: u64,
++}
++
++const K: [u64; 4] = [0x9e37_79b9_7f4a_7c15, 0xc2b2_ae3d_27d4_eb4f, 0x1656_67b1_9e37_79f9, 0x85eb_ca77_c2b2_ae63];
++
++impl Default for Sum {
++    fn default() -> Sum {
++        Sum { lanes: K, tail: Vec::with_capacity(32), len: 0 }
++    }
++}
++
++impl Sum {
++    fn block(&mut self, block: &[u8]) {
++        for (lane, (word, k)) in self.lanes.iter_mut().zip(block.chunks_exact(8).zip(K)) {
++            let w = u64::from_le_bytes(word.try_into().unwrap_or_default());
++            *lane = (*lane ^ w.wrapping_mul(k)).rotate_left(31).wrapping_mul(K[0]);
++        }
++    }
++
++    pub(super) fn feed(&mut self, mut bytes: &[u8]) {
++        self.len += bytes.len() as u64;
++        if !self.tail.is_empty() {
++            let take = (32 - self.tail.len()).min(bytes.len());
++            self.tail.extend_from_slice(&bytes[..take]);
++            bytes = &bytes[take..];
++            if self.tail.len() < 32 {
++                return;
++            }
++            let tail = std::mem::take(&mut self.tail);
++            self.block(&tail);
++            self.tail = tail;
++            self.tail.clear();
++        }
++        let mut blocks = bytes.chunks_exact(32);
++        for block in &mut blocks {
++            self.block(block);
++        }
++        self.tail.extend_from_slice(blocks.remainder());
++    }
++
++    pub(super) fn finish(&self) -> u64 {
++        let mut last = [0u8; 32];
++        last[..self.tail.len()].copy_from_slice(&self.tail);
++        let mut s = self.clone();
++        s.block(&last);
++        let mut h = self.len.wrapping_mul(K[1]);
++        for (i, lane) in s.lanes.iter().enumerate() {
++            h = (h ^ lane.rotate_left(i as u32 * 16)).wrapping_mul(K[2]);
++            h ^= h >> 29;
++        }
++        h
++    }
++}
++
++/// The checksum of `bytes`.
++pub(super) fn of(bytes: &[u8]) -> u64 {
++    let mut sum = Sum::default();
++    sum.feed(bytes);
++    sum.finish()
++}
++
++/// The line for a library of `len` bytes whose checksum is `sum`.
++pub(super) fn line(len: u64, sum: u64) -> String {
++    format!("{TAG} {VERSION} {len} {sum:016x}\n")
++}
++
++/// What a line says: version, bytes, checksum.
++fn read_line(text: &str) -> Option<(u32, u64, u64)> {
++    let mut words = text.split_ascii_whitespace();
++    if words.next()? != TAG {
++        return None;
++    }
++    let version = words.next()?.parse().ok()?;
++    let len = words.next()?.parse().ok()?;
++    let sum = u64::from_str_radix(words.next()?, 16).ok()?;
++    words.next().is_none().then_some((version, len, sum))
++}
++
++/// What became of a library file's check.
++#[derive(Debug, PartialEq, Eq)]
++pub(super) enum Verdict {
++    /// Its bytes are those saved.
++    Good,
++    /// No line beside it (a library of a build before this one, or the
++    /// check off): taken as it is.
++    Unchecked,
++    /// Not the bytes saved, or of another version: set aside.
++    Bad(String),
++}
++
++/// Checks the library file `library` against its line in `line_file`,
++/// reading the file through the system's cache in pieces (not into this
++/// process's memory at once).
++pub(super) fn verify(library: &Path, line_file: &Path) -> Verdict {
++    let Ok(text) = std::fs::read_to_string(line_file) else {
++        return Verdict::Unchecked;
++    };
++    let Some((version, len, want)) = read_line(&text) else {
++        return Verdict::Bad("its checksum line does not read".into());
++    };
++    if version != VERSION {
++        return Verdict::Bad(format!("it is of version {version}, this build keeps version {VERSION}"));
++    }
++    let Ok(mut file) = std::fs::File::open(library) else {
++        return Verdict::Unchecked;
++    };
++    let mut sum = Sum::default();
++    let mut buffer = vec![0u8; 8 << 20];
++    loop {
++        match file.read(&mut buffer) {
++            Ok(0) => break,
++            Ok(n) => sum.feed(&buffer[..n]),
++            Err(e) => return Verdict::Bad(format!("it could not be read ({e})")),
++        }
++    }
++    if sum.len != len {
++        return Verdict::Bad(format!("it has {} bytes, {len} were saved", sum.len));
++    }
++    let got = sum.finish();
++    if got != want {
++        return Verdict::Bad(format!("its checksum is {got:016x}, {want:016x} was saved"));
++    }
++    Verdict::Good
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_sum_is_the_same_in_any_pieces() {
++        let bytes: Vec<u8> = (0..10_000u32).map(|i| (i * 7 + i / 13) as u8).collect();
++        let whole = of(&bytes);
++        for cut in [0, 1, 7, 31, 32, 33, 4095, 9999] {
++            let mut s = Sum::default();
++            s.feed(&bytes[..cut]);
++            s.feed(&bytes[cut..]);
++            assert_eq!(s.finish(), whole, "cut at {cut}");
++        }
++        let mut s = Sum::default();
++        bytes.chunks(3).for_each(|c| s.feed(c));
++        assert_eq!(s.finish(), whole);
++    }
++
++    #[test]
++    fn damage_changes_the_sum() {
++        let bytes: Vec<u8> = (0..65_536u32).map(|i| (i ^ (i >> 5)) as u8).collect();
++        let whole = of(&bytes);
++        let mut zeroed = bytes.clone();
++        zeroed[4096..8192].fill(0);
++        assert_ne!(of(&zeroed), whole, "a page of zeros");
++        let mut flipped = bytes.clone();
++        flipped[40_000] ^= 1;
++        assert_ne!(of(&flipped), whole, "one bit");
++        assert_ne!(of(&bytes[..65_535]), whole, "one byte short");
++        let mut longer = bytes.clone();
++        longer.push(0);
++        assert_ne!(of(&longer), whole, "a zero more");
++        assert_ne!(of(&[0u8; 64]), of(&[0u8; 65]), "zeros of other lengths");
++    }
++
++    #[test]
++    fn a_line_reads_back() {
++        let text = line(1234, 0xdead_beef_0123_4567);
++        assert_eq!(read_line(&text), Some((VERSION, 1234, 0xdead_beef_0123_4567)));
++        assert_eq!(read_line("other 1 2 3"), None);
++        assert_eq!(read_line(&format!("{TAG} 1 2")), None);
++        assert_eq!(read_line(&format!("{TAG} 1 2 3 4")), None);
++    }
++
++    #[test]
++    fn a_library_file_is_checked() {
++        let dir = tempfile::tempdir().unwrap();
++        let (library, sum) = (dir.path().join("host-pipelines.bin"), dir.path().join("host-pipelines.sum"));
++        let bytes: Vec<u8> = (0..20_000_000u32).map(|i| (i % 251) as u8).collect();
++        std::fs::write(&library, &bytes).unwrap();
++        assert_eq!(verify(&library, &sum), Verdict::Unchecked, "no line yet");
++        std::fs::write(&sum, line(bytes.len() as u64, of(&bytes))).unwrap();
++        assert_eq!(verify(&library, &sum), Verdict::Good);
++        let mut zeroed = bytes.clone();
++        zeroed[12_000_000..12_004_096].fill(0);
++        std::fs::write(&library, &zeroed).unwrap();
++        assert!(matches!(verify(&library, &sum), Verdict::Bad(_)), "a page read as zeros");
++        std::fs::write(&library, &bytes[..1000]).unwrap();
++        assert!(matches!(verify(&library, &sum), Verdict::Bad(_)), "cut short");
++        std::fs::write(&library, &bytes).unwrap();
++        std::fs::write(&sum, format!("{TAG} {} {} {:016x}\n", VERSION + 1, bytes.len(), of(&bytes))).unwrap();
++        assert!(matches!(verify(&library, &sum), Verdict::Bad(_)), "another version");
++        std::fs::write(&sum, "garbage").unwrap();
++        assert!(matches!(verify(&library, &sum), Verdict::Bad(_)), "a line that does not read");
++    }
++
++    #[test]
++    fn the_switch_reads() {
++        assert!(parse(None));
++        assert!(!parse(Some("0")));
++        assert!(parse(Some("1")));
++    }
++}
+\ No newline at end of file

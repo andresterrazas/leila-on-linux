@@ -1,0 +1,221 @@
+From 1fca145caceb924209d11eff719cebc621d6bbe6 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 02:06:06 +0000
+Subject: [PATCH 096/156] Leila: a texture picked by index whose memory goes
+ back and forth between two contents is uploaded once in a while
+ (VICTORY_PULSE_BOUND=0: at every look)
+
+Some textures pulsed. The pass looks at a slot it uploaded whole at 4, 12, 40, 120 and 400 frames, and at the next frame after it found it changed with nothing to tell of it (`recheck_soon`); a title that paints a texture all the time through another view of its pages has it uploaded at every such look, and the card shows the one content and the other by turns. In the run of 2026-11-30 01:13 one 176 KB slot (four other views of its blocks) was found changed 73 times in the run, 164 times for all slots (the line is said for the first 200 and then every 1000th), each time as "uploaded again". (The counter "a texture already on the card is brought up to date although the card has no room", 871,000 by then, is not those uploads: it counts every look at a slot whose copy exists, before the look finds it the same or read through a table; the uploads in the pass's list were 73 in five seconds.)
+
+Now a slot that goes back to the contents it had before the last upload twice in a row (A, B, A, B) is taken to alternate: its next change is not uploaded for 4 frames, then 8, 16, ... a look, at most the frames of about four seconds, and it is looked at again with the fingerprint of the upload still, so a change that has gone back to what the card shows costs nothing. New contents (an animation of many frames, a texture that settles), or a slot not looked at for 600 frames, end it. A bake (`required`, `baking`, `sync`) is never held: it samples what it finds. One line says the first twenty and then every 500th slot found so ("goes back and forth between two contents").
+
+Tests: a_texture_that_goes_back_and_forth_is_uploaded_once_in_a_while (the sequence, the doubling to the most, new contents and a long absence end it), a_texture_that_settles_or_runs_through_new_contents_is_not_held.
+---
+ crates/victory-gpu/src/draw.rs | 180 +++++++++++++++++++++++++++++++++
+ 1 file changed, 180 insertions(+)
+
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index e9c1a353..5fcac674 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -206,6 +206,101 @@ fn recheck_soon() -> bool {
+     *ON.get_or_init(|| std::env::var_os("VICTORY_RECHECK_SOON").is_none_or(|v| v != "0"))
+ }
+ 
++/// Whether a texture picked by index whose memory goes back and forth
++/// between two contents is uploaded at most once in a while
++/// ([`flicker_step`]; `VICTORY_PULSE_BOUND=0`: at every look that finds it
++/// changed, as before).
++///
++/// A title that paints a texture all the time through another view of its
++/// pages (a slot found changed 73 times in a run, each time "with
++/// nothing to tell of it": run 2026-11-30 01:13, 176 KB, four other views of
++/// its blocks) has the pass upload it at every look, and the card shows
++/// the one content and the other by turns: the texture pulses. Looked at
++/// every frame after a change, it was uploaded as often.
++fn pulse_bound() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_PULSE_BOUND").is_none_or(|v| v != "0"))
++}
++
++/// What the pass remembers of a slot it found changed after its upload
++/// ([`flicker_step`]).
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++struct Flicker {
++    /// The fingerprint the contents had before the one last uploaded
++    /// (0: none known).
++    before: u64,
++    /// How many times in a row the contents went back to the one before.
++    turns: u8,
++    /// The frame until which a change is not uploaded (0: not held).
++    until: u64,
++    /// The frame of the last look.
++    seen: u64,
++}
++
++/// Frames without a look after which a slot is no longer taken to flicker.
++const FLICKER_FORGET: u64 = 600;
++
++/// The look at a slot at `frame` found its memory changed, from the contents
++/// of fingerprint `was` (the last upload's) to `now`. Returns what to
++/// remember and, if the slot goes back and forth between two contents and
++/// was uploaded lately, the frame until which it is not uploaded again
++/// (`Some`: this look does not upload).
++///
++/// A slot is taken to alternate when `now` is the contents it had before
++/// `was` for the second time in a row: the one after that is held for 4
++/// frames, then 8, 16, ... a look (at most `most`, which is about four
++/// seconds). Contents that go on to something new, or a slot not looked at
++/// for [`FLICKER_FORGET`] frames, end it.
++fn flicker_step(prev: Flicker, was: u64, now: u64, frame: u64, most: u64) -> (Flicker, Option<u64>) {
++    let prev = if frame.saturating_sub(prev.seen) > FLICKER_FORGET { Flicker::default() } else { prev };
++    if frame < prev.until {
++        return (Flicker { seen: frame, ..prev }, Some(prev.until));
++    }
++    let back = prev.before != 0 && now == prev.before;
++    let turns = if back { prev.turns.saturating_add(1) } else { 0 };
++    let until = if turns >= 2 { frame + (4u64 << u32::from(turns - 2).min(6)).min(most.max(4)) } else { 0 };
++    (Flicker { before: was, turns, until, seen: frame }, None)
++}
++
++/// What the pass remembers of the slots that were found changed, by slot;
++/// kept to a few thousand.
++static FLICKERS: std::sync::Mutex<Option<std::collections::HashMap<u32, Flicker>>> = std::sync::Mutex::new(None);
++
++/// Slots whose upload was held back as alternating, and the looks that were
++/// let go of for it, since the start.
++pub(crate) static HEAP_TEXTURES_PULSING: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
++
++/// [`flicker_step`] for slot `index`: the frame its upload waits for, if it
++/// does.
++fn flicker_look(index: u32, was: u64, now: u64, frame: u64, most: u64) -> Option<u64> {
++    let mut all = FLICKERS.lock().unwrap_or_else(|e| e.into_inner());
++    let all = all.get_or_insert_with(Default::default);
++    if all.len() > 4096 {
++        all.retain(|_, f| frame.saturating_sub(f.seen) <= FLICKER_FORGET);
++        if all.len() > 4096 {
++            all.clear();
++        }
++    }
++    let prev = all.get(&index).copied().unwrap_or_default();
++    let (next, held) = flicker_step(prev, was, now, frame, most);
++    if held.is_some() {
++        HEAP_TEXTURES_PULSING[1].fetch_add(1, Ordering::Relaxed);
++    } else if next.until != 0 && prev.until == 0 {
++        let n = HEAP_TEXTURES_PULSING[0].fetch_add(1, Ordering::Relaxed) + 1;
++        if n <= 20 || n.is_multiple_of(500) {
++            tracing::warn!(
++                slot = index,
++                turns = next.turns,
++                held_frames = next.until - frame,
++                slots_found = n,
++                "a texture picked by index goes back and forth between two contents: its uploads are spaced (VICTORY_PULSE_BOUND=0: at every look)"
++            );
++        }
++    }
++    all.insert(index, next);
++    held
++}
++
+ /// Frames ahead the pass before a bake takes slots from that are due only
+ /// then ([`bake_exact`]): those of notices (1 and 2), and the first looks
+ /// again ([`RECHECK_FRAMES`]), these at the frame's first bake alone (a
+@@ -983,6 +1078,78 @@ fn first_upload_spend(window: &mut (u64, u64), now: u64, bytes: u64, cap: u64) -
+     }
+ }
+ 
++#[cfg(test)]
++mod pulse_tests {
++    use super::{FLICKER_FORGET, Flicker, flicker_step};
++
++    /// Contents that go back and forth between two (A, B, A, B: the slot of
++    /// the run of 2026-11-30 01:13 changed 73 times in a run) are
++    /// uploaded once in a while, with the wait doubling to the most; contents
++    /// that settle, or go on to new ones, are not held.
++    #[test]
++    fn a_texture_that_goes_back_and_forth_is_uploaded_once_in_a_while() {
++        let (a, b, c) = (0xa, 0xb, 0xc);
++        let most = 256;
++        let mut f = Flicker::default();
++        // A uploaded; the look finds B at frame 100: new contents, uploaded.
++        let mut held;
++        (f, held) = flicker_step(f, a, b, 100, most);
++        assert_eq!(held, None);
++        // B uploaded; A is back at 104: the first return, uploaded.
++        (f, held) = flicker_step(f, b, a, 104, most);
++        assert_eq!((held, f.turns), (None, 1));
++        // A uploaded; B is back at 108: the second return, uploaded, and the
++        // next change waits 4 frames.
++        (f, held) = flicker_step(f, a, b, 108, most);
++        assert_eq!((held, f.turns, f.until), (None, 2, 112));
++        // Asked again at 109 (the look after a change is the next frame):
++        // held until 112, nothing else about it changes.
++        let before = f;
++        (f, held) = flicker_step(f, b, a, 109, most);
++        assert_eq!(held, Some(112));
++        assert_eq!((f.before, f.turns, f.until), (before.before, before.turns, before.until));
++        // At 112 A is still what is there: uploaded, the third return, and 8.
++        (f, held) = flicker_step(f, b, a, 112, most);
++        assert_eq!((held, f.turns, f.until), (None, 3, 120));
++        // The wait doubles to the most, and no more.
++        let mut at = 120;
++        let (mut was, mut now) = (a, b);
++        let mut waits = Vec::new();
++        for _ in 0..10 {
++            (f, held) = flicker_step(f, was, now, at, most);
++            assert_eq!(held, None);
++            waits.push(f.until - at);
++            at = f.until;
++            (was, now) = (now, was);
++        }
++        assert_eq!(waits, vec![16, 32, 64, 128, 256, 256, 256, 256, 256, 256]);
++        // New contents end it: C was neither of the two.
++        let (g, held) = flicker_step(f, was, c, at + 1, most);
++        assert_eq!((held, g.turns, g.until), (None, 0, 0));
++        // So does a slot not looked at for long.
++        let (g, held) = flicker_step(f, was, now, at + FLICKER_FORGET + 5, most);
++        assert_eq!((held, g.turns, g.until), (None, 0, 0));
++    }
++
++    /// A texture that changes once and stays so, or that changes through new
++    /// contents each time (an animation of many frames), is never held.
++    #[test]
++    fn a_texture_that_settles_or_runs_through_new_contents_is_not_held() {
++        let mut f = Flicker::default();
++        let mut held = None;
++        for (i, now) in (1u64..=40).enumerate() {
++            (f, held) = flicker_step(f, now, now + 1, 100 + i as u64 * 2, 256);
++            assert_eq!(held, None);
++            assert_eq!(f.turns, 0);
++        }
++        assert_eq!(held, None);
++        // Back to the contents before once (one return) is no flicker yet.
++        let (f, held) = flicker_step(Flicker::default(), 1, 2, 10, 256);
++        let (f, held2) = flicker_step(f, 2, 1, 14, 256);
++        assert_eq!((held, held2, f.turns, f.until), (None, None, 1, 0));
++    }
++}
++
+ #[cfg(test)]
+ mod first_upload_window_tests {
+     use super::{UNKNOWN_UPLOAD_BYTES, first_upload_charge, first_upload_spend};
+@@ -3670,6 +3837,19 @@ impl State {
+                     });
+                     continue;
+                 }
++                // Not a bake's (it samples what it finds), and not at once if
++                // the contents alternate: looked at again, with the print of
++                // the upload still, when the wait is over.
++                if pulse_bound()
++                    && !baking
++                    && !required
++                    && sync.is_none()
++                    && let Some(until) = flicker_look(index, print, looked, frame, most)
++                {
++                    outcome(slot_outcome::UNCHANGED);
++                    tells.tell(index, write, Told::Recheck(until, (at, len), print, looks, uploaded));
++                    continue;
++                }
+                 if recheck_soon() {
+                     again_in = 1;
+                 }

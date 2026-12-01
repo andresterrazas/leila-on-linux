@@ -1,0 +1,149 @@
+From ac6fa10ba15ba99b576889328588e5f8b4f8ccd7 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:46:42 +0000
+Subject: [PATCH 071/156] Leila: VICTORY_SOFT_VIEWS=copies is the engine's
+ default
+
+The title's page-mapping copies cost the most while streaming: in one 143 s run 3,294 of them took 33.7 s, and the maps (20.1 s) and unmaps (32.6 s) of the views they made 52.7 s more. The console leaves the CPU page tables of such a copy's destination alone, so the title's CPU can never touch those addresses, and a view of them kept in the books alone (made real only if it is touched) costs nothing it needs.
+
+The play settings (apps/victory/src/play.rs) and the launcher already pass `VICTORY_SOFT_VIEWS=copies`; the engine itself, started any other way, had it off.
+- xmem.rs `soft_views_from`: unset is now `copies` (`SOFT_DEFAULT`; the crate's own tests keep it off: they map pages and look at the views). The other values are as before: `1` (pool and copies), `pool`, `copies`; `0` (and anything else, empty too) is off. The module's hooks of the title's VirtualQuery and VirtualProtect follow the same reading.
+- menu.rs: the F1 item's OFF is `0`, not an empty value, since an unset variable now means on. (A settings file saved by an earlier version with the item OFF holds an empty value, which `victory play` takes as unset: it starts with soft views on until the item is set OFF again.)
+- play.rs: the comment only.
+
+Changes nothing for a run that passes `VICTORY_SOFT_VIEWS=copies` (line 1 of the latest Leila logs lists it); changes the runs that do not.
+
+Unverified in game: the share of views the title's CPU touches (the soft-views line every 10 s says how many were made real, and by whose touch).
+
+Tests: soft_views_default_to_the_copies_and_keep_the_other_values.
+---
+ apps/victory/src/play.rs               |  3 +-
+ crates/victory-gpu/src/host/menu.rs    |  2 +-
+ crates/victory-hle/src/modules/xmem.rs | 55 +++++++++++++++++++++-----
+ 3 files changed, 49 insertions(+), 11 deletions(-)
+
+diff --git a/apps/victory/src/play.rs b/apps/victory/src/play.rs
+index dbdab519..77f55887 100644
+--- a/apps/victory/src/play.rs
++++ b/apps/victory/src/play.rs
+@@ -78,7 +78,8 @@ const SETTINGS: &[(&str, &str)] = &[
+     // Shader writes into big write-combined copies stay on the card
+     ("VICTORY_WC_NO_BACK", "1"),
+     ("VICTORY_WC_NO_BACK_MIN_KB", "1024"),
+-    // The title's page-mapping copies kept without Windows views
++    // The title's page-mapping copies kept without Windows views (the engine's default too:
++    // `VICTORY_SOFT_VIEWS=0` is off)
+     ("VICTORY_SOFT_VIEWS", "copies"),
+     // Textures
+     ("VICTORY_TEXTURE_POOL", "1"),
+diff --git a/crates/victory-gpu/src/host/menu.rs b/crates/victory-gpu/src/host/menu.rs
+index 93691629..241ca032 100644
+--- a/crates/victory-gpu/src/host/menu.rs
++++ b/crates/victory-gpu/src/host/menu.rs
+@@ -203,7 +203,7 @@ const ITEMS: &[Item] = &[
+     Item { var: "VICTORY_LEAVE_OUT", label: "HEAT HAZE AND DECAL DEFRAG", values: &[("02384a60fda6f2d0,731a39171b568298", "LEFT OUT"), ("", "RUN (SLOWER, SMEARS)")], live: false },
+     Item { var: "VICTORY_EARLY_DEPTH", label: "EARLY DEPTH TEST", values: ON_UNSET, live: false },
+     Item { var: "VICTORY_WC_NO_BACK", label: "SKIP BIG COPY-BACKS", values: ON_UNSET, live: false },
+-    Item { var: "VICTORY_SOFT_VIEWS", label: "SOFT VIEWS (NO CUT FREEZES)", values: &[("copies", "ON"), ("", "OFF")], live: false },
++    Item { var: "VICTORY_SOFT_VIEWS", label: "SOFT VIEWS (NO CUT FREEZES)", values: &[("copies", "ON"), ("0", "OFF")], live: false },
+     Item { var: "VICTORY_TEXTURE_NO_WAIT", label: "TEXTURE NO WAIT", values: ON_UNSET, live: false },
+     Item { var: "VICTORY_RELAY", label: "RELAY (SPEED, TRIANGLES)", values: STAGES, live: false },
+     Item { var: "VICTORY_CARD_STEPS", label: "CARD STEPS", values: STAGES, live: false },
+diff --git a/crates/victory-hle/src/modules/xmem.rs b/crates/victory-hle/src/modules/xmem.rs
+index 5307d4b5..e88a5bc8 100644
+--- a/crates/victory-hle/src/modules/xmem.rs
++++ b/crates/victory-hle/src/modules/xmem.rs
+@@ -2366,12 +2366,19 @@ const SOFT_POOL: u8 = 1;
+ const SOFT_COPIES: u8 = 2;
+ 
+ /// Which of the title's views are kept in our books alone, with no view of
+-/// the host's until the title's CPU touches them (`VICTORY_SOFT_VIEWS`; off
+-/// unless asked for). `1`: those of the title's own mapping calls
++/// the host's until the title's CPU touches them (`VICTORY_SOFT_VIEWS`; the
++/// page-mapping copies' views by default, `copies`; `0`: none, as before it
++/// was the default). `1`: those of the title's own mapping calls
+ /// (`XMemMapPhysicalPages`, into its pool) and those of the GPU's
+ /// page-mapping copies (`CopyPageMappingsBatchX`, into its tiled heap);
+ /// `pool`: the first alone; `copies`: the second alone.
+ ///
++/// `copies` is the default because the console leaves the CPU page tables of
++/// a page-mapping copy's destination alone: the title's CPU can never touch
++/// those addresses, so a Windows view of them is a map and an unmap for
++/// nothing (the 33.7 s of copies and the 20.1 s and 32.6 s of map and unmap
++/// below). A touch the title does make is made real as below, and counted.
++///
+ /// Why: every view of the host's is a call to map it (45 us) and one to
+ /// unmap it (93 us), each waiting for a lock of the kernel's that our
+ /// guards' protection changes take too. In 143 s of run stream2: 445,503
+@@ -2421,12 +2428,7 @@ const SOFT_COPIES: u8 = 2;
+ /// side by side maps views of the host's.
+ fn soft_views() -> u8 {
+     static ON: LazyLock<u8> = LazyLock::new(|| {
+-        let which = match std::env::var("VICTORY_SOFT_VIEWS").as_deref().map(str::trim) {
+-            Ok("1") => SOFT_POOL | SOFT_COPIES,
+-            Ok("pool") => SOFT_POOL,
+-            Ok("copies") => SOFT_COPIES,
+-            _ => 0,
+-        };
++        let which = soft_views_from(std::env::var("VICTORY_SOFT_VIEWS").ok().as_deref(), SOFT_DEFAULT);
+         if which != 0 {
+             use_soft_views();
+             let said = std::thread::Builder::new().name("victory-soft-views".into()).spawn(|| {
+@@ -2450,6 +2452,23 @@ fn soft_views() -> u8 {
+     *ON
+ }
+ 
++/// What `VICTORY_SOFT_VIEWS` (`spec`, if it is set) asks for: `1` both, `pool`,
++/// `copies`; unset, `unset` ([`SOFT_DEFAULT`]); anything else (`0`, empty) none.
++fn soft_views_from(spec: Option<&str>, unset: u8) -> u8 {
++    match spec.map(str::trim) {
++        None => unset,
++        Some("1") => SOFT_POOL | SOFT_COPIES,
++        Some("pool") => SOFT_POOL,
++        Some("copies") => SOFT_COPIES,
++        Some(_) => 0,
++    }
++}
++
++/// What an unset `VICTORY_SOFT_VIEWS` means: the page-mapping copies' views in
++/// the books alone. (The crate's own tests run without them unless they ask:
++/// they map pages and look at the views.)
++const SOFT_DEFAULT: u8 = if cfg!(test) { 0 } else { SOFT_COPIES };
++
+ /// Tells the GPU side how views in our books alone are read, asked about
+ /// and made real ([`soft_views`]).
+ fn use_soft_views() {
+@@ -2972,7 +2991,7 @@ extern "system" fn title_virtual_protect(address: *const c_void, size: usize, pr
+ pub(crate) fn module() -> HleModule {
+     // (Asked of the environment here, not of [`soft_views`], which says what
+     // it does to a log that is not open yet.)
+-    let soft = std::env::var_os("VICTORY_SOFT_VIEWS").is_some_and(|v| v != "0");
++    let soft = soft_views_from(std::env::var("VICTORY_SOFT_VIEWS").ok().as_deref(), SOFT_DEFAULT) != 0;
+     let asks = [
+         crate::HleExport { name: "VirtualQuery", address: title_virtual_query as *const () as usize },
+         crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize },
+@@ -3002,6 +3021,24 @@ pub(crate) fn module() -> HleModule {
+ 
+ #[cfg(test)]
+ mod tests {
++    /// `VICTORY_SOFT_VIEWS` unset is the page-mapping copies' views in the books
++    /// alone (outside the crate's own tests); the switch's other values are as
++    /// they were, and `0` is off.
++    #[test]
++    fn soft_views_default_to_the_copies_and_keep_the_other_values() {
++        use super::{SOFT_COPIES, SOFT_POOL, soft_views_from};
++        assert_eq!(soft_views_from(None, SOFT_COPIES), SOFT_COPIES);
++        assert_eq!(soft_views_from(Some("copies"), 0), SOFT_COPIES);
++        assert_eq!(soft_views_from(Some(" copies "), 0), SOFT_COPIES);
++        assert_eq!(soft_views_from(Some("pool"), SOFT_COPIES), SOFT_POOL);
++        assert_eq!(soft_views_from(Some("1"), SOFT_COPIES), SOFT_POOL | SOFT_COPIES);
++        for off in ["0", "", "off", "no"] {
++            assert_eq!(soft_views_from(Some(off), SOFT_COPIES), 0, "{off:?}");
++        }
++        // The default of the program (the tests of this crate run with none).
++        assert_eq!(super::SOFT_DEFAULT, if cfg!(test) { 0 } else { SOFT_COPIES });
++    }
++
+     use super::*;
+ 
+     fn query(address: *const c_void) -> BasicInformation {

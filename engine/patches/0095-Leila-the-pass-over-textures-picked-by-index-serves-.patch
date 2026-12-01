@@ -1,0 +1,302 @@
+From 9941ff92b80e894396c8a7afe11f2ba61701dc83 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 02:06:06 +0000
+Subject: [PATCH 095/156] Leila: the pass over textures picked by index serves
+ the slots a draw's table holds first, the small ones first
+ (VICTORY_TEXTURE_PRIORITY=0: by write alone)
+
+On a card with no room the pass over textures picked by index walks the slots due in the order of their writes (the newest and the oldest by turns) and stops after it has held back a thousand of them (`refused > 1024`, 256 without full-card passes): in the run of 2026-11-30 01:13 it took 24,446 slots in five seconds, held back 22,553 for room and read 1,465 through tables. The slots shown in this frame's draws, which are the ones that draw black until they have a host texture, and the faces, which cost little and show badly missing, stood behind prefetch for slots nothing in the scene may use.
+
+Now the slots due that a draw's table held in the last 8 frames (`HostHeap::texture_slot_bound`, from the table stamp the draws leave) go before the rest, the small ones first and then the newest write; the rest keep their order, and the slots looked at before still go first of all. The size is what the slot was charged when it was held back for room last (`Waiting::kb`, told with `Told::Held`; a slot never held counts as a megabyte, as an upload of unknown size is charged). VICTORY_TEXTURE_PRIORITY=0 serves them in the order of their writes alone, as before.
+
+Tests: slots_a_draws_table_holds_are_served_first_and_the_small_ones_first (order with and without the bound ones, with the slots looked at before, cut at the most asked for).
+---
+ crates/victory-gpu/src/descriptor/host.rs | 116 ++++++++++++++++++----
+ crates/victory-gpu/src/draw.rs            |   4 +-
+ 2 files changed, 96 insertions(+), 24 deletions(-)
+
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 114e49b0..2f28cd35 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -1054,10 +1054,6 @@ pub(crate) fn seen_since(stamp: u32, cutoff: u64, frame: u64) -> bool {
+     age < limit
+ }
+ 
+-/// Frames back a draw's table holds a slot for it to count as bound
+-/// ([`HostHeap::texture_slot_bound`]).
+-const BOUND_FRAMES: u64 = 8;
+-
+ /// Whether slot eviction (`crate::resource::slot_evict`) may let go of the
+ /// host copy a title slot shows that no draw ever read through a table:
+ /// `VICTORY_SLOT_EVICT_INDEXED` (1, the default: to make room for first
+@@ -1187,6 +1183,10 @@ struct Waiting {
+     /// the fingerprint it had at the upload, how many looks found it
+     /// unchanged, and the frame of the upload. A fingerprint of 0: none.
+     checked: (u64, u64, u64, u8, u64),
++    /// The kilobytes its first upload was charged when the card had no
++    /// room for it ([`TextureQueue::hold`]); 0: not known. Small ones are
++    /// served first of the slots a draw's table holds ([`Due::ordered`]).
++    kb: u32,
+ }
+ 
+ /// Which title slots the queue of textures picked by index holds, readable
+@@ -1350,7 +1350,7 @@ impl TextureQueue {
+         }
+         self.writes += 1;
+         let write = self.writes;
+-        self.put(index, Waiting { due: frame, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
++        self.put(index, Waiting { due: frame, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), kb: 0 });
+         self.parked.insert(index, (write, until));
+     }
+ 
+@@ -1386,7 +1386,7 @@ impl TextureQueue {
+         }
+         self.writes += 1;
+         let write = self.writes;
+-        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
++        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), kb: 0 });
+     }
+ 
+     fn remove(&mut self, index: u32) {
+@@ -1444,7 +1444,7 @@ impl TextureQueue {
+                     // leaves a look, `partly` some bytes mapped.)
+                     due.again.push((w.written, index, w.write, Some(w.checked).filter(|c| c.2 != 0)));
+                 } else {
+-                    due.fresh.push((w.written, index, w.write));
++                    due.fresh.push((w.written, index, w.write, w.kb));
+                 }
+             }
+         }
+@@ -1469,8 +1469,9 @@ pub(crate) enum Told {
+     Recheck(u64, (u64, u64), u64, u8, u64),
+     /// Nothing to upload now ([`HostHeap::texture_slot_later`]): frame, most.
+     Later(u64, u64),
+-    /// No room on the card ([`HostHeap::texture_slot_held`]): until frame.
+-    Held(u64),
++    /// No room on the card ([`HostHeap::texture_slot_held`]): until frame,
++    /// for an upload of that many kilobytes.
++    Held(u64, u32),
+ }
+ 
+ /// The slots due, taken from the queue ([`TextureQueue::due_and_census`]):
+@@ -1479,10 +1480,42 @@ pub(crate) enum Told {
+ #[derive(Default)]
+ struct Due {
+     again: Vec<(u64, u32, u64, Option<Checked>)>,
+-    fresh: Vec<(u64, u32, u64)>,
++    /// (frame written, slot, write number, kilobytes it was charged when
++    /// held for room, 0: not known).
++    fresh: Vec<(u64, u32, u64, u32)>,
++    /// Of the others, those in a table a draw of the last few frames bound
++    /// ([`Due::prioritise`]): same tuples.
++    bound: Vec<(u64, u32, u64, u32)>,
++}
++
++/// What a slot is taken to need, in kilobytes, when it was never charged
++/// (`Waiting::kb`): a megabyte, as an upload of unknown size is charged.
++const UNKNOWN_KB: u32 = 1024;
++
++/// Whether the pass over textures picked by index serves the slots a draw's
++/// table of the last [`BOUND_FRAMES`] frames holds before the rest
++/// (`VICTORY_TEXTURE_PRIORITY=0`: in the order of their writes alone, as
++/// before). The pass stops on a card with no room after a number of slots it
++/// held back, and the slots behind them wait for the next one: the slots
++/// shown in this frame's draws and the small ones (faces) went last.
++pub(crate) fn texture_priority() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_PRIORITY").is_none_or(|v| v != "0"))
+ }
+ 
++/// Frames back a draw's table holds a slot for it to count as bound
++/// ([`Due::prioritise`]).
++const BOUND_FRAMES: u64 = 8;
++
+ impl Due {
++    /// Moves the slots of the others for which `bound` says so (a draw's table
++    /// held them lately) in front of the rest ([`Due::ordered`]).
++    fn prioritise(&mut self, bound: impl Fn(u32) -> bool) {
++        let (yes, no): (Vec<_>, Vec<_>) = std::mem::take(&mut self.fresh).into_iter().partition(|e| bound(e.1));
++        self.fresh = no;
++        self.bound = yes;
++    }
++
+     /// Up to `max` of them, in the order [`TextureQueue::due`] serves them.
+     #[cfg(test)]
+     fn order(self, max: usize) -> Vec<(u32, u64)> {
+@@ -1492,12 +1525,17 @@ impl Due {
+     /// [`Due::order`], and beside it what [`TextureQueue::checked`] said of
+     /// each when they were taken.
+     fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
+-        let Due { mut again, mut fresh } = self;
++        let Due { mut again, mut fresh, mut bound } = self;
+         // By the number of the write, counted over the run.
+         again.sort_unstable_by_key(|e| std::cmp::Reverse(e.2));
+         fresh.sort_unstable_by_key(|e| std::cmp::Reverse(e.2));
++        // Those a draw's table holds, before the rest (the prefetch): the
++        // small ones first (a face costs little and shows badly missing),
++        // then the newest write.
++        bound.sort_unstable_by_key(|e| (if e.3 == 0 { UNKNOWN_KB } else { e.3 }, std::cmp::Reverse(e.2)));
+         let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write, _)| (index, write)).collect();
+         let mut known: Vec<Option<Checked>> = again.iter().map(|a| a.3).collect();
++        order.extend(bound.iter().map(|b| (b.1, b.2)));
+         let (mut new, mut old) = (0, fresh.len());
+         while new < old && order.len() < max {
+             order.push((fresh[new].1, fresh[new].2));
+@@ -1545,9 +1583,10 @@ impl TextureQueue {
+     /// reached: the ones whose host copy exists and only wants bringing up
+     /// to date, and the ones whose memory went, which is what lets host
+     /// copies go and makes room.)
+-    fn hold(&mut self, index: u32, write: u64, due: u64) {
++    fn hold(&mut self, index: u32, write: u64, due: u64, kb: u32) {
+         if let Some(w) = self.same(index, write) {
+             w.due = w.due.max(due);
++            w.kb = kb;
+             self.held.insert(index, write);
+         }
+     }
+@@ -1600,7 +1639,7 @@ impl TextureQueue {
+         self.writes += 1;
+         let write = self.writes;
+         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
+-        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
++        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), kb: 0 });
+     }
+ 
+     /// Bytes of slot `index`'s memory that were mapped at its last upload
+@@ -2710,7 +2749,11 @@ impl HostHeap {
+     /// the lock (the pass asked it slot by slot, under the lock each time);
+     /// and the queue's counts ([`TextureQueue::census`]).
+     pub(crate) fn texture_slots_due_known(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, [u64; 6]) {
+-        let (due, census) = self.queue(super::queue_site::DUE).due_and_census(frame);
++        let (mut due, census) = self.queue(super::queue_site::DUE).due_and_census(frame);
++        if texture_priority() && tabled_out() {
++            let cutoff = frame.saturating_sub(BOUND_FRAMES);
++            due.prioritise(|index| seen_since(self.tabled_stamp(index), cutoff, frame));
++        }
+         let (order, known) = if max == 0 { (Vec::new(), Vec::new()) } else { due.ordered(max) };
+         (order, known, census)
+     }
+@@ -2747,7 +2790,7 @@ impl HostHeap {
+                     textures.recheck(index, write, due, at, print, looks, uploaded);
+                 }
+                 Told::Later(at, most) => textures.later(index, write, at, most),
+-                Told::Held(due) => textures.hold(index, write, due),
++                Told::Held(due, kb) => textures.hold(index, write, due, kb),
+             }
+         }
+     }
+@@ -2818,8 +2861,8 @@ impl HostHeap {
+     }
+ 
+     /// See [`TextureQueue::hold`].
+-    pub(crate) fn texture_slot_held(&self, index: u32, write: u64, due: u64) {
+-        self.queue(super::queue_site::TELL).hold(index, write, due);
++    pub(crate) fn texture_slot_held(&self, index: u32, write: u64, due: u64, kb: u32) {
++        self.queue(super::queue_site::TELL).hold(index, write, due, kb);
+     }
+ 
+     /// Title slot `index` showed a host copy slot eviction let go and no draw
+@@ -3667,7 +3710,7 @@ impl HostHeap {
+ 
+     /// Whether a draw's table held title slot `index` within the last
+     /// [`BOUND_FRAMES`] frames before `frame`: the slot is in use by what is
+-    /// drawn now.
++    /// drawn now ([`Due::prioritise`]).
+     pub(crate) fn texture_slot_bound(&self, index: u32, frame: u64) -> bool {
+         tabled_out() && seen_since(self.tabled_stamp(index), frame.saturating_sub(BOUND_FRAMES), frame)
+     }
+@@ -6818,7 +6861,7 @@ mod tests {
+         assert_eq!(due.len(), 4);
+         // The card is full: slots 20 and 21 are held back until frame 101.
+         for &(index, write) in due.iter().filter(|d| d.0 < 22) {
+-            q.hold(index, write, 101);
++            q.hold(index, write, 101, 0);
+         }
+         let now: Vec<u32> = q.due(2, 100).into_iter().map(|d| d.0).collect();
+         assert!(!now.contains(&20) && !now.contains(&21));
+@@ -7289,6 +7332,35 @@ mod tests {
+         assert!(!q.parked.contains_key(&11));
+     }
+ 
++    /// Of the slots due, those a draw's table of the last frames holds go
++    /// before the rest, the small ones first, then the newest write; the
++    /// rest keep their order, and the slots looked at before go first of all.
++    #[test]
++    fn slots_a_draws_table_holds_are_served_first_and_the_small_ones_first() {
++        let slots = || Due {
++            again: vec![(1, 20, 1, None)],
++            // (frame written, slot, write, kilobytes held for)
++            fresh: vec![(1, 10, 5, 0), (1, 11, 6, 64), (1, 12, 7, 8), (1, 13, 8, 0), (1, 14, 9, 8)],
++            bound: Vec::new(),
++        };
++        let order = |due: Due| due.ordered(100).0.into_iter().map(|d| d.0).collect::<Vec<_>>();
++        // As it was: the newest and the oldest by turns.
++        assert_eq!(order(slots()), vec![20, 14, 10, 13, 11, 12]);
++        // 11, 12, 13 and 14 are in a table of this frame: 8 KB first (the
++        // newer write before the older), 64 KB, and the unknown as a megabyte.
++        let mut due = slots();
++        due.prioritise(|index| index >= 11);
++        assert_eq!(order(due), vec![20, 14, 12, 11, 13, 10]);
++        // None bound: nothing changes.
++        let mut due = slots();
++        due.prioritise(|_| false);
++        assert_eq!(order(due), order(slots()));
++        // The most asked for is cut from the end.
++        let mut due = slots();
++        due.prioritise(|index| index >= 11);
++        assert_eq!(due.ordered(3).0.into_iter().map(|d| d.0).collect::<Vec<_>>(), vec![20, 14, 12]);
++    }
++
+     /// On a real heap: a slot slot eviction let go is handed back to the
+     /// queue, parked, and a slot a draw read is the table's.
+     #[test]
+@@ -7350,7 +7422,7 @@ mod tests {
+             (1, Told::Done(Some((12, 4096)))),
+             (2, Told::Recheck(14, (0x1000, 64), 7, 0, 10)),
+             (3, Told::Later(10, 4)),
+-            (4, Told::Held(30)),
++            (4, Told::Held(30, 0)),
+             // A write the queue does not hold any more: dropped.
+             (5, Told::Done(None)),
+         ];
+@@ -7361,7 +7433,7 @@ mod tests {
+         b.texture_slot_done(1, w(1), Some((12, 4096)));
+         b.texture_slot_recheck(2, w(2), 14, (0x1000, 64), 7, 0, 10);
+         b.texture_slot_later(3, w(3), 10, 4);
+-        b.texture_slot_held(4, w(4), 30);
++        b.texture_slot_held(4, w(4), 30, 0);
+         b.texture_slot_done(5, 0, None);
+         for at in [10, 11, 12, 14, 30, u64::MAX] {
+             assert_eq!(due(&a, at), due(&b, at), "due at {at}");
+@@ -7404,7 +7476,7 @@ mod tests {
+         q.later(2, w2, 4, 4);
+         q.partly(2, w2, 6, 4096);
+         q.recheck(2, w2, 8, (0x1000, 4096), 7, 0, 6);
+-        q.hold(2, w2, 9);
++        q.hold(2, w2, 9, 0);
+         assert_eq!(marks.get(2), Some(w2));
+         q.remove(2);
+         assert_eq!(marks.get(2), Some(0));
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 83d6abfe..e9c1a353 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -1195,7 +1195,7 @@ impl Tells<'_> {
+                     host.texture_slot_recheck(index, write, due, at, print, looks, uploaded);
+                 }
+                 Told::Later(frame, most) => host.texture_slot_later(index, write, frame, most),
+-                Told::Held(due) => host.texture_slot_held(index, write, due),
++                Told::Held(due, kb) => host.texture_slot_held(index, write, due, kb),
+             });
+             return;
+         }
+@@ -3806,7 +3806,7 @@ impl State {
+                             // Held back for the frames of about four seconds
+                             // (`most`), or until the card has room; the pass
+                             // goes on, within a count that bounds one pass.
+-                            tells.tell(index, write, Told::Held(frame + most));
++                            tells.tell(index, write, Told::Held(frame + most, reserve.div_ceil(1024).min(u64::from(u32::MAX)) as u32));
+                             if refused > 1024 {
+                                 break;
+                             }

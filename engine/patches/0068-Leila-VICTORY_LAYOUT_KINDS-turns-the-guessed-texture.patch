@@ -1,0 +1,238 @@
+From 4f7de6c7dcad494f7f1bd83e795db6ce45bddb61 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:45:56 +0000
+Subject: [PATCH 068/156] Leila: VICTORY_LAYOUT_KINDS turns the guessed texture
+ layout fields off, and what they affect is counted
+
+Patch 0057 made two forms of a texture's layout field into layouts by a guess: the tiled kinds 2 and 3, and a bank rotation in bits 12-15. They cannot be checked against the title yet, and a wrong one would show as a wrongly detiled texture rather than a black one.
+
+- victory-formats texture.rs: `VICTORY_LAYOUT_KINDS` (on; `=0` off), read once by `layout_kinds()`. `LayoutField::decode` follows it, and `decode_with(field, picked, guessed)` takes it as an argument. Off, the field is read as before 0057: 0, 1 and `0x100 | byte` only, so kinds 2 and 3 and any rotation bits give no layout (both readers use the one decoder: the GPU's `texture_layout` and the layout library's `texture()`).
+- resource.rs `texture_layout`: said once in the log which way it is. A description whose field is a guessed form (`LayoutField::guessed_form`: kind 2, kind 3, a rotation) and that made a layout is counted by field value, and logged at the first and at every power of two ("texture layout field read by a guess"). With the switch off those descriptions are counted as unreadable instead, as before 0057.
+
+Not changed: the default is on, and the decoding itself.
+
+Unverified in game: that kind 3 is 64 KiB standard, that the rotation leaves the pattern alone (see 0057); the counts will say how many textures these forms are.
+
+Tests: layout_field_guessed_forms_can_be_turned_off (victory-formats), guessed_layout_fields_are_counted_by_value (victory-gpu).
+---
+ crates/victory-formats/src/texture.rs | 75 +++++++++++++++++++++--
+ crates/victory-gpu/src/resource.rs    | 87 ++++++++++++++++++++++++++-
+ 2 files changed, 156 insertions(+), 6 deletions(-)
+
+diff --git a/crates/victory-formats/src/texture.rs b/crates/victory-formats/src/texture.rs
+index 929f4f3c..2cc11841 100644
+--- a/crates/victory-formats/src/texture.rs
++++ b/crates/victory-formats/src/texture.rs
+@@ -104,24 +104,60 @@ const LAYOUT_MODE_BITS: u32 = 0x11f;
+ const LAYOUT_ROTATION_SHIFT: u32 = 12;
+ const LAYOUT_ROTATION_BITS: u32 = 0xf << LAYOUT_ROTATION_SHIFT;
+ 
++/// The forms of the layout field that are read by a guess (the kinds 2 and 3,
++/// and a bank rotation), which `VICTORY_LAYOUT_KINDS=0` turns off.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum GuessedForm {
++    Kind2,
++    Kind3,
++    Rotation,
++}
++
++/// `VICTORY_LAYOUT_KINDS` (on; `=0` reads the layout field as before the
++/// kinds 2 and 3 and the bank rotation were taken for layouts). Read once.
++pub fn layout_kinds() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| !std::env::var("VICTORY_LAYOUT_KINDS").is_ok_and(|v| v.trim() == "0"))
++}
++
+ impl LayoutField {
+     /// The field's mode; `picked` stands in when the field is 0. `None`
+-    /// for a value that is none of the above.
++    /// for a value that is none of the above. The guessed forms are read
++    /// unless `VICTORY_LAYOUT_KINDS=0` ([`layout_kinds`]).
+     pub fn decode(field: u32, picked: Swizzle) -> Option<LayoutField> {
++        Self::decode_with(field, picked, layout_kinds())
++    }
++
++    /// [`LayoutField::decode`] with the guessed forms (kinds 2 and 3, bank
++    /// rotation) on or off. Off, a field is read as it was before them: 0, 1
++    /// and `0x100 | byte` only.
++    pub fn decode_with(field: u32, picked: Swizzle, guessed: bool) -> Option<LayoutField> {
+         let known = LAYOUT_MODE_BITS | LAYOUT_ROTATION_BITS;
+         let (swizzle, bank_rotation) = match field {
+             0 => (picked, 0),
+             1 => (Swizzle::LINEAR, 0),
+             // Tiled resources: 64 KiB display, the library's own default.
+-            2 => (Swizzle::SW_64KB_D, 0),
+-            3 => (Swizzle::SW_64KB_S, 0),
+-            f if f & LAYOUT_MODE_MARK != 0 && f & !known == 0 => {
++            2 if guessed => (Swizzle::SW_64KB_D, 0),
++            3 if guessed => (Swizzle::SW_64KB_S, 0),
++            f if guessed && f & LAYOUT_MODE_MARK != 0 && f & !known == 0 => {
+                 (Swizzle(f & 0x1f), (f & LAYOUT_ROTATION_BITS) >> LAYOUT_ROTATION_SHIFT)
+             }
++            f if !guessed && f & !0xff == LAYOUT_MODE_MARK => (Swizzle(f & 0xff), 0),
+             _ => return None,
+         };
+         Some(LayoutField { swizzle, bank_rotation })
+     }
++
++    /// Which guessed form `field` is, if it is one: what `VICTORY_LAYOUT_KINDS`
++    /// decides for it.
++    pub fn guessed_form(field: u32) -> Option<GuessedForm> {
++        match field {
++            2 => Some(GuessedForm::Kind2),
++            3 => Some(GuessedForm::Kind3),
++            f if f & LAYOUT_MODE_MARK != 0 && f & LAYOUT_ROTATION_BITS != 0 => Some(GuessedForm::Rotation),
++            _ => None,
++        }
++    }
+ }
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+@@ -1401,6 +1437,37 @@ mod tests {
+         }
+     }
+ 
++    /// `VICTORY_LAYOUT_KINDS=0`: the kinds 2 and 3 and a bank rotation make
++    /// no layout, as before they were taken; the rest reads as it did.
++    #[test]
++    fn layout_field_guessed_forms_can_be_turned_off() {
++        let pick = Swizzle::SW_4KB_S;
++        let off = |f| LayoutField::decode_with(f, pick, false);
++        let on = |f| LayoutField::decode_with(f, pick, true);
++        let plain = |s: Swizzle| Some(LayoutField { swizzle: s, bank_rotation: 0 });
++        for guessed in [2, 3, 0x1000 | 0x100 | 9, 0xf000 | 0x100 | 27] {
++            assert_eq!(off(guessed), None, "{guessed:#x}");
++            assert!(on(guessed).is_some(), "{guessed:#x}");
++        }
++        // What was read before still is, either way.
++        for field in [0, 1, 0x100 | 9, 0x100 | 27, 0x100] {
++            assert_eq!(off(field), on(field), "{field:#x}");
++        }
++        assert_eq!(off(0), plain(pick));
++        assert_eq!(off(0x100 | 27), plain(Swizzle::SW_64KB_R_X));
++        // As it was: any byte after the mark was a mode (`0x125` is one, and
++        // was left to fail where the mode is built).
++        assert_eq!(off(0x125), plain(Swizzle(0x25)));
++        assert_eq!(on(0x125), None);
++        // The guessed forms, named.
++        assert_eq!(LayoutField::guessed_form(2), Some(GuessedForm::Kind2));
++        assert_eq!(LayoutField::guessed_form(3), Some(GuessedForm::Kind3));
++        assert_eq!(LayoutField::guessed_form(0x2000 | 0x100 | 9), Some(GuessedForm::Rotation));
++        for plain_field in [0, 1, 0x100 | 9, 0x1000] {
++            assert_eq!(LayoutField::guessed_form(plain_field), None, "{plain_field:#x}");
++        }
++    }
++
+     #[test]
+     fn layouts_match_addrlib() {
+         use Dimension::{Tex1d, Tex2d, Tex3d};
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index 21ce5f41..caf5c802 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -156,13 +156,67 @@ pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
+ /// 0 the library's pick. A description that makes no layout is counted by
+ /// its layout field, so a texture left black for it shows up in the log.
+ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
++    static SAID: std::sync::Once = std::sync::Once::new();
++    SAID.call_once(|| {
++        if texture::layout_kinds() {
++            tracing::info!(
++                "texture layout fields of the kinds 2 and 3 and with a bank rotation make layouts (VICTORY_LAYOUT_KINDS=0: they make none)"
++            );
++        } else {
++            tracing::info!("VICTORY_LAYOUT_KINDS=0: texture layout fields of the kinds 2 and 3 and with a bank rotation make no layout");
++        }
++    });
+     let layout = texture_layout_of(desc);
+-    if layout.is_none() {
+-        note_unreadable_layout(desc.layout);
++    match &layout {
++        None => note_unreadable_layout(desc.layout),
++        Some(_) => note_guessed_layout(desc.layout),
+     }
+     layout
+ }
+ 
++/// How often a layout field value that is read by a guess (kind 2, kind 3,
++/// a bank rotation) made a layout, by value.
++static GUESSED: std::sync::Mutex<Vec<(u32, u64)>> = std::sync::Mutex::new(Vec::new());
++
++/// Counts a description whose layout field is one of the guessed forms (when
++/// it made a layout), and says so at the first and at every power of two
++/// after it: what the guesses of `VICTORY_LAYOUT_KINDS` affect.
++fn note_guessed_layout(field: u32) {
++    let Some(form) = texture::LayoutField::guessed_form(field) else {
++        return;
++    };
++    let n = count_guessed(&mut GUESSED.lock().unwrap_or_else(|e| e.into_inner()), field);
++    if n.is_power_of_two() {
++        tracing::info!(
++            layout = format_args!("{field:#x}"),
++            form = ?form,
++            count = n,
++            "texture layout field read by a guess (VICTORY_LAYOUT_KINDS=0 reads none): this many textures took a layout from it"
++        );
++    }
++}
++
++/// Adds one to `field`'s count; the count after it.
++fn count_guessed(seen: &mut Vec<(u32, u64)>, field: u32) -> u64 {
++    match seen.iter_mut().find(|(f, _)| *f == field) {
++        Some((_, n)) => {
++            *n += 1;
++            *n
++        }
++        None => {
++            seen.push((field, 1));
++            1
++        }
++    }
++}
++
++/// The guessed layout field values that made a layout, with how many
++/// descriptions each came from.
++#[cfg(test)]
++pub(crate) fn guessed_layouts() -> Vec<(u32, u64)> {
++    GUESSED.lock().unwrap_or_else(|e| e.into_inner()).clone()
++}
++
+ /// How often a layout field value made no layout, by value.
+ static UNREADABLE: std::sync::Mutex<Vec<(u32, u64)>> = std::sync::Mutex::new(Vec::new());
+ 
+@@ -4726,6 +4780,35 @@ mod tests {
+         assert_eq!(count(0x8000_0001), b + 1);
+     }
+ 
++    /// The accepted guessed forms are counted by field value (the kinds, and
++    /// each rotation); plain fields are not; and the counter says when to log.
++    #[test]
++    fn guessed_layout_fields_are_counted_by_value() {
++        let made = |layout: u32| {
++            let d = ResourceDesc { layout, ..texture(100, 60, 28, 3) };
++            texture_layout(&d).is_some()
++        };
++        let count = |v: u32| guessed_layouts().iter().find(|(f, _)| *f == v).map_or(0, |e| e.1);
++        // (The counts are global and other tests make layouts too: the
++        // kinds are counted at least as often as asked, and a value of this
++        // test's own exactly.)
++        let own = 0xb000 | 0x100 | 10;
++        let (k2, k3, rot, plain) = (count(2), count(3), count(own), count(0x100 | 9));
++        assert!(made(2) && made(2) && made(3) && made(own) && made(own) && made(0x100 | 9) && made(1) && made(0));
++        assert!(count(2) - k2 >= 2 && count(3) - k3 > 0);
++        assert_eq!(count(own), rot + 2);
++        assert_eq!(count(0x100 | 9), plain, "a plain mode is no guess");
++        // A value that makes no layout is not counted as accepted.
++        let none = count(0x5a5b);
++        assert!(!made(0x5a5b));
++        assert_eq!(count(0x5a5b), none);
++        // The log lines come at the first and at powers of two.
++        let mut seen = Vec::new();
++        let logged: Vec<u64> = (0..20).map(|_| count_guessed(&mut seen, 3)).filter(|n| n.is_power_of_two()).collect();
++        assert_eq!(logged, [1, 2, 4, 8, 16]);
++        assert_eq!(count_guessed(&mut seen, 2), 1);
++    }
++
+     #[test]
+     fn sizes_cover_every_mip() {
+         let size = |d: &ResourceDesc| footprint(d).map(|i| i.size);

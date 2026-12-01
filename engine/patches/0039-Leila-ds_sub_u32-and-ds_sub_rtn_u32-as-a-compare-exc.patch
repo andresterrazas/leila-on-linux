@@ -1,0 +1,174 @@
+From 3f03f35f2e0ce3c3298e0e306824fa712b64059a Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 17:45:35 +0000
+Subject: [PATCH 039/156] Leila: ds_sub_u32 and ds_sub_rtn_u32 as a
+ compare-exchange loop, which the card takes
+
+ds_sub_u32 was lowered to an atomicrmw sub on LDS. DXIL has no atomic subtraction, and the RTX card's compiler refuses one: pipeline creation fails with E_OUTOFMEMORY and the pipeline is dropped. An atomic addition of the negated data is refused the same way on LDS, so the subtraction is now a compare-exchange loop, as ds_max_f32 and ds_min_f32 already are (Lower::lds_sub in lower/memory.rs, a new file: lower.rs is near the policy's size cap). The returned value is the dword before the subtraction, as on the console. bitcode::Rmw loses its Sub variant, so nothing can emit one again.
+
+Tests (card): LDS[0] = a, ds_sub_u32 / ds_sub_rtn_u32 of b, a read (and the old value back for the rtn form): a - b, wrapping. Fails on the old lowering with E_OUTOFMEMORY, passes now. Also checked: a buffer (UAV) atomic addition of negated data, which is what the image and global atomic subtractions lower to, is taken by the card (hardware and WARP): new test.
+---
+ crates/victory-shader/src/emit/bitcode.rs     |  3 +-
+ crates/victory-shader/src/emit/lower.rs       |  7 +-
+ .../victory-shader/src/emit/lower/memory.rs   | 28 ++++++++
+ crates/victory-shader/src/emit/valu_tests.rs  | 65 +++++++++++++++++++
+ 4 files changed, 101 insertions(+), 2 deletions(-)
+ create mode 100644 crates/victory-shader/src/emit/lower/memory.rs
+
+diff --git a/crates/victory-shader/src/emit/bitcode.rs b/crates/victory-shader/src/emit/bitcode.rs
+index bfa7311d..c2fa5965 100644
+--- a/crates/victory-shader/src/emit/bitcode.rs
++++ b/crates/victory-shader/src/emit/bitcode.rs
+@@ -89,7 +89,8 @@ pub(crate) enum Bin {
+ pub(crate) enum Rmw {
+     Xchg = 0,
+     Add = 1,
+-    Sub = 2,
++    // (no Sub = 2: DXIL has no atomic subtraction, and the card's compiler
++    // refuses one on LDS; see Lower::lds_sub)
+     And = 3,
+     Or = 5,
+     Xor = 6,
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 478a732b..5dff52dc 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -31,6 +31,8 @@ mod paired;
+ mod paired_fp32;
+ pub(super) use paired::{accesses_lds, supports_paired_lds};
+ 
++mod memory;
++
+ type Why = &'static str;
+ 
+ /// How an interpolation evaluates an input channel.
+@@ -6767,7 +6769,9 @@ impl<'a> Lower<'a> {
+         use super::bitcode::Rmw;
+         let rmw = match op.as_str() {
+             "add_u32" => Some(Rmw::Add),
+-            "sub_u32" => Some(Rmw::Sub),
++            // (a compare-exchange loop below: the card's compiler refuses an atomic
++            // subtraction on LDS, and an addition of the negated data too)
++            "sub_u32" => None,
+             "and_b32" => Some(Rmw::And),
+             "or_b32" => Some(Rmw::Or),
+             "xor_b32" => Some(Rmw::Xor),
+@@ -6841,6 +6845,7 @@ impl<'a> Lower<'a> {
+         let at = self.begin_guarded(atomic_guard);
+         let p = ptr(self);
+         let r = match rmw {
++            None if op == "sub_u32" => self.lds_sub(p, v0),
+             Some(op) => self.s.m.atomic(self.cur, op, p, v0),
+             // Compare with data0, store data1.
+             None => self
+diff --git a/crates/victory-shader/src/emit/lower/memory.rs b/crates/victory-shader/src/emit/lower/memory.rs
+new file mode 100644
+index 00000000..d7ba7388
+--- /dev/null
++++ b/crates/victory-shader/src/emit/lower/memory.rs
+@@ -0,0 +1,28 @@
++//! Lowerings of memory operations the card's compiler needs spelled out.
++
++use super::*;
++
++impl Lower<'_> {
++    /// `ds_sub_u32` on the LDS dword at `p`: `data` taken off, the old value
++    /// returned. A compare-exchange loop, as `lds_float_min_max` is: the
++    /// card's compiler refuses an atomic subtraction on LDS (DXIL has none),
++    /// and an atomic addition of the negated data too (E_OUTOFMEMORY at
++    /// pipeline creation on the RTX card, the pipeline then dropped), while
++    /// compare-exchange takes.
++    pub(super) fn lds_sub(&mut self, p: V, data: V) -> V {
++        let pre = self.cur;
++        let init = self.s.m.load(pre, p);
++        let (lp, exit) = (self.s.m.new_block(), self.s.m.new_block());
++        self.s.m.terminate(pre, Term::Br(lp));
++        let i32t = self.s.t.i32;
++        let old = self.s.m.phi(lp, i32t);
++        self.cur = lp;
++        let new = self.s.m.bin(lp, Bin::Sub, old, data);
++        let prev = self.s.m.cmpxchg(lp, p, old, new);
++        let done = self.s.m.cmp(lp, pred::EQ, prev, old);
++        self.s.m.set_phi(old, vec![(init, pre), (prev, lp)]);
++        self.s.m.terminate(lp, Term::CondBr(done, exit, lp));
++        self.cur = exit;
++        old
++    }
++}
+\ No newline at end of file
+diff --git a/crates/victory-shader/src/emit/valu_tests.rs b/crates/victory-shader/src/emit/valu_tests.rs
+index 20fc4a5a..468846d8 100644
+--- a/crates/victory-shader/src/emit/valu_tests.rs
++++ b/crates/victory-shader/src/emit/valu_tests.rs
+@@ -1697,6 +1697,71 @@ fn ds_min_max_f32_are_atomic_across_waves() {
+     }
+ }
+ 
++/// `ds_sub_u32` and `ds_sub_rtn_u32` take the data off the LDS dword. DXIL has
++/// no atomic subtraction, and the card's compiler refuses both an atomic
++/// subtraction and an atomic addition of the negated data on LDS
++/// (E_OUTOFMEMORY at pipeline creation, the pipeline then dropped), so these
++/// are a compare-exchange loop. LDS[0] = a, then the subtraction of b, then a
++/// read: a - b, wrapping. `ds_sub_rtn_u32` also returns a.
++#[test]
++fn an_lds_subtraction_takes_the_data_off_and_runs_on_the_card() {
++    const DS_SUB_U32: u8 = 0x01;
++    const DS_SUB_RTN_U32: u8 = 0x21;
++    let cases = [[10u32, 3, 0, 0], [3, 10, 0, 0], [0, 1, 0, 0], [0x8000_0000, 0xFFFF_FFFF, 0, 0]];
++    for (op, name, returns_old) in [
++        (DS_SUB_U32, "ds_sub_u32", false),
++        (DS_SUB_RTN_U32, "ds_sub_rtn_u32", false),
++        (DS_SUB_RTN_U32, "ds_sub_rtn_u32 (old value)", true),
++    ] {
++        let mut body = vec![vop1(0x001, 5, 0x80)]; // v5 = 0
++        body.extend(ds(DS_WRITE_B32, 0, 5, 1)); // LDS[0] = v1 (a)
++        if returns_old {
++            body.extend(ds(op, 0, 5, 2)); // v0 = old; LDS[0] -= v2 (b)
++        } else {
++            body.extend(ds(op, 3, 5, 2)); // LDS[0] -= v2 (b); old into v3 (rtn)
++            body.extend(ds(DS_READ_B32, 0, 5, 0)); // v0 = LDS[0]
++        }
++        // (one thread with LDS: WaveSize(32), which WARP refuses: hardware only)
++        let shader = build_cs(&body, 1, 512);
++        run_cases_on(&shader, &cases, &[("hardware", false)], |backend, _, inp, got| {
++            let want = if returns_old { inp[0] } else { inp[0].wrapping_sub(inp[1]) };
++            assert_eq!(got, want, "{backend}: {name} of {:#x} from {:#x} gave {got:#x}", inp[1], inp[0]);
++        });
++    }
++}
++/// A subtraction on a buffer (a UAV, not LDS) is an atomic addition of the
++/// negated data, as DXC writes `InterlockedAdd(x, -b)`, and unlike on LDS (see
++/// the test above) the card takes it: the program has a pipeline, and the
++/// dword is a - b, wrapping, with the old value (a) back with `glc`.
++/// (The image and global atomic subtractions are lowered the same way.)
++#[test]
++fn a_buffer_atomic_addition_of_negated_data_runs_on_the_card() {
++    const fn mubuf(op: u8, vdata: u8, glc: bool) -> [u32; 2] {
++        [
++            0x38 << 26 | (op as u32) << 18 | (glc as u32) << 14,
++            0x80 << 24 | (8 >> 2) << 16 | (vdata as u32) << 8,
++        ]
++    }
++    const BUFFER_LOAD_DWORD: u8 = 0x0C;
++    const BUFFER_ATOMIC_ADD: u8 = 0x32;
++    let cases = [[10u32, 3, 0, 0], [3, 10, 0, 0], [0, 1, 0, 0], [0x8000_0000, 0xFFFF_FFFF, 0, 0]];
++    for returns_old in [false, true] {
++        let mut body = Vec::new();
++        body.extend(buffer_store_dword(1, 8, 0)); // buffer[0] = v1 (a)
++        body.push(vop2(0x26, 2, 0x80, 2)); // v_sub_nc_u32 v2, 0, v2 (-b)
++        body.extend(mubuf(BUFFER_ATOMIC_ADD, 2, returns_old)); // buffer[0] += v2; old into v2 (glc)
++        if returns_old {
++            body.push(vop1(0x001, 0, vgpr(2))); // v0 = old
++        } else {
++            body.extend(mubuf(BUFFER_LOAD_DWORD, 0, false)); // v0 = buffer[0]
++        }
++        let shader = build_cs(&body, 1, 0);
++        run_cases(&shader, &cases, |backend, _, inp, got| {
++            let want = if returns_old { inp[0] } else { inp[0].wrapping_sub(inp[1]) };
++            assert_eq!(got, want, "{backend}: {:#x} - {:#x} (old value back: {returns_old}) gave {got:#x}", inp[0], inp[1]);
++        });
++    }
++}
+ #[test]
+ fn v_cmp_class_f16_matches_rdna2() {
+     // v_cmp_class_f16_e64 s6, v1, v2 (VOP3 opcode 0x08f); v_cndmask_b32_e64 v0, 0, 1, s6

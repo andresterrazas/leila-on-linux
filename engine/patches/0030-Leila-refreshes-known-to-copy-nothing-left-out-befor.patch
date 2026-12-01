@@ -1,8 +1,8 @@
-From 03675e2f83f0091fae3bcc4b71d2e34887ceaeb6 Mon Sep 17 00:00:00 2001
+From 61f786b057ddc05be46f8a196345e31bbd0b8584 Mon Sep 17 00:00:00 2001
 From: ALi <159044754+tshadofr@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 15:18:33 +0300
-Subject: [PATCH 30/31] Leila: refreshes known to copy nothing left out before
- the write watch is asked ahead, on all threads when many
+Subject: [PATCH 030/156] Leila: refreshes known to copy nothing left out
+ before the write watch is asked ahead, on all threads when many
 
 A frame's flushes of many refreshes asked the write watch about every span, then looked on the threads at which copied nothing: 6,516 of 7,593 refreshes a frame, RTX 2060 SUPER. Those are now looked at first (on all threads when there are more than 256), so the asking takes in only what may copy.
 ---

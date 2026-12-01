@@ -1,8 +1,8 @@
-From 306df2da1d2b428e3be3d1c44c6ac66b707c4f04 Mon Sep 17 00:00:00 2001
+From 5ff1e36c32af3e5053f7eaad7d3748208bf82acd Mon Sep 17 00:00:00 2001
 From: ALi <159044754+tshadofr@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 15:44:24 +0300
-Subject: [PATCH] Leila: mouse and keyboard from the launcher, and the F1 menu
- trimmed to what works under it
+Subject: [PATCH 032/156] Leila: mouse and keyboard from the launcher, and the
+ F1 menu trimmed to what works under it
 
 With VICTORY_MNK=1 and VICTORY_MNK_BINDINGS naming a file, run writes the default bindings there the first time. With VICTORY_LEILA_LAUNCHER=1 the F1 menu shows only the lines that change at once, the save export and import, the key bindings and close, and says the other settings are in the Leila launcher: it reads none of the launcher's switches and run reads no menu file.
 ---

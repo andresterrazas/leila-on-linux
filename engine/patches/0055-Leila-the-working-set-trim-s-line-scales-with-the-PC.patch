@@ -1,0 +1,74 @@
+From 0577d9df71280b505a8d6cd5392f87b65719b314 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 20:59:39 +0000
+Subject: [PATCH 055/156] Leila: the working-set trim's line scales with the
+ PC's memory
+
+VICTORY_TRIM_BELOW_MB unset was 8 GiB on every PC. On a 32 GB PC with the game loaded, 4 to 8 GB is available as a matter of course, so the working set was emptied every 35 s, 5 to 9 GB a time (17 trims in 5 minutes, 3 to 4 s each), and read back from the page file. The default is now 8 GiB on a 16 GB PC, less with more memory, down to 2 GiB from 24 GB. VICTORY_TRIM_BELOW_MB still sets it; 0 never trims.
+
+Tests: victory-gpu residency 5 passed.
+---
+ crates/victory-gpu/src/residency.rs | 33 ++++++++++++++++++++++++++---
+ 1 file changed, 30 insertions(+), 3 deletions(-)
+
+diff --git a/crates/victory-gpu/src/residency.rs b/crates/victory-gpu/src/residency.rs
+index 96781306..f993d711 100644
+--- a/crates/victory-gpu/src/residency.rs
++++ b/crates/victory-gpu/src/residency.rs
+@@ -1,4 +1,4 @@
+-﻿//! Host-memory admission for speculative texture work and reusable upload storage.
++//! Host-memory admission for speculative texture work and reusable upload storage.
+ use std::sync::OnceLock;
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+@@ -251,14 +251,31 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+ }
+ 
+ /// Below this much of the PC's memory available, the process's working set is
+-/// emptied ([`trim`]): `VICTORY_TRIM_BELOW_MB` (0: never), else 8 GiB.
++/// emptied ([`trim`]): `VICTORY_TRIM_BELOW_MB` (0: never), else scaled to the
++/// PC's memory ([`trim_below_for`]).
+ fn trim_below() -> u64 {
+     static BELOW: OnceLock<u64> = OnceLock::new();
+     *BELOW.get_or_init(|| {
+-        std::env::var("VICTORY_TRIM_BELOW_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(8 * GIB, |mb| mb * MIB)
++        std::env::var("VICTORY_TRIM_BELOW_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or_else(
++            || trim_below_for(memory_status().map_or(0, |m| m.ullTotalPhys)),
++            |mb| mb * MIB,
++        )
+     })
+ }
+ 
++/// The default line for a PC with `total` bytes of memory: 8 GiB on a 16 GB PC
++/// (the case the trim was made for), less as the PC has more, down to 2 GiB
++/// from 24 GB up. A 32 GB PC with the game loaded has 4 to 8 GB available as a
++/// matter of course: at 8 GiB its working set was emptied every 35 s, 5 to 9 GB
++/// a time, and read back from the page file (frames of several seconds).
++/// Unknown memory keeps 8 GiB.
++fn trim_below_for(total: u64) -> u64 {
++    if total == 0 {
++        return 8 * GIB;
++    }
++    (24 * GIB).saturating_sub(total).clamp(2 * GIB, 8 * GIB)
++}
++
+ /// Seconds at least between two trims.
+ const TRIM_EVERY_S: u64 = 30;
+ /// How much the working set grows from what came back after a trim before
+@@ -471,6 +488,16 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn the_trim_line_scales_with_the_pcs_memory() {
++        use super::{GIB, trim_below_for};
++        assert_eq!(trim_below_for(16 * GIB), 8 * GIB);
++        assert_eq!(trim_below_for(20 * GIB), 4 * GIB);
++        assert_eq!(trim_below_for(32 * GIB), 2 * GIB);
++        assert_eq!(trim_below_for(64 * GIB), 2 * GIB);
++        assert_eq!(trim_below_for(8 * GIB), 8 * GIB);
++        assert_eq!(trim_below_for(0), 8 * GIB);
++    }
+     use super::*;
+ 
+     #[test]

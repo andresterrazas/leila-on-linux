@@ -1,0 +1,2111 @@
+From 21891e41b5b427f2ee558c27215d9945661cae75 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 18:46:05 +0000
+Subject: [PATCH 051/156] Leila: mod menu painted as the AuroraVI trainer panel
+ was, F2 or F4 opens it, Esc closes it
+
+The mod menu (VICTORY_LEILA_MENU=1) is a navy panel on the left of the picture with the aurora's green, blue and violet along its top and in the name, in the title's own font. Its painter (host/aurora.rs) is the trainer panel's: the title (the name in the aurora's colours, the page after it, the keys that open it in a cap), a line under it, the lines of the page (the one picked on a lighter band with a bar and an arrow, a slider's value between arrows, a switch as an ON or OFF pill, a readout on the right), the note (what the last action said, for 4 seconds) and the keys as caps in the footer. It is painted on the CPU at a base size, scaled by whole pixels (1 at 1080 lines, 2 at 1440, 3 at 2160), copied onto the swap chain's buffer and painted again only when it changes, at most 30 times a second.
+
+The font is the one the title's executable embeds (a signed distance field with its BMFont layout), found in the read-only data of its mapped image at start (install_font, called from run.rs once the menu's actions are found); nothing of it is kept in the repository. If it is not found the panel is written in Windows' Segoe UI in the same colours and layout, and without that in dot letters. The old renderer (a gradient box in the corner) is replaced.
+
+Keys: F2 and F4 open and close it, Up and Down pick (round the ends), Left and Right change a slider or flip a switch, Enter does the line (a slider steps up), Esc and Backspace go back a page and close it on the first. Opening F1's menu closes it, and opening it closes F1's. The game gets no keyboard or mouse while it is open (menu_open). The pages and what every line does are unchanged.
+
+Tests: the panel painted with a made font, with Segoe UI and with dots (size, aurora corners, text, band and pill colours), a font found in bytes with a DDS and a layout, signs told from letters, colours per format; the menu's rows and keys; an ignored preview that writes a picture.
+---
+ apps/victory/src/run.rs               |    4 +-
+ crates/victory-gpu/src/host.rs        |    1 +
+ crates/victory-gpu/src/host/aurora.rs | 1071 +++++++++++++++++++++++++
+ crates/victory-gpu/src/host/leila.rs  |  811 ++++++-------------
+ crates/victory-gpu/src/host/menu.rs   |    4 +
+ crates/victory-gpu/src/lib.rs         |    2 +
+ crates/victory-hle/src/lib.rs         |    2 +-
+ 7 files changed, 1333 insertions(+), 562 deletions(-)
+ create mode 100644 crates/victory-gpu/src/host/aurora.rs
+
+diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
+index e817b4ce..2e28ba25 100644
+--- a/apps/victory/src/run.rs
++++ b/apps/victory/src/run.rs
+@@ -361,8 +361,10 @@ pub fn run(
+         // SAFETY: the image stays mapped and nothing of it has run yet.
+         match unsafe { victory_loader::leila_actions::start(image.base(), image.info()) } {
+             Ok(said) => {
+-                println!("leila menu: {said}; F4 opens it");
++                println!("leila menu: {said}; F2 or F4 opens it");
+                 victory_hle::provide_leila_actions(victory_hle::LeilaActions { ask: leila_ask, last: victory_loader::leila_actions::last, status: leila_status });
++                // The menu is written in the title's own font, found in its image.
++                victory_hle::install_leila_font(image.base());
+             }
+             Err(why) => println!("leila menu: off: {why}"),
+         }
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index abafe1df..14e82055 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -4549,6 +4549,7 @@ mod card_steps;
+ pub(crate) mod indirects;
+ mod font;
+ pub(crate) mod leila;
++pub(crate) mod aurora;
+ mod menu;
+ mod panel;
+ mod place;
+diff --git a/crates/victory-gpu/src/host/aurora.rs b/crates/victory-gpu/src/host/aurora.rs
+new file mode 100644
+index 00000000..8130e502
+--- /dev/null
++++ b/crates/victory-gpu/src/host/aurora.rs
+@@ -0,0 +1,1071 @@
++//! The painter of Leila's mod menu: the AuroraVI look. A panel of night blues on the left of the
++//! picture, the aurora's green, blue and violet along its top and in the name, the line picked on a
++//! lighter band with a bar and an arrow, ON and OFF pills, and the keys as caps in the footer.
++//! Written in the title's own font (a signed distance field the executable embeds, found in its
++//! image's read-only data by [`install_font`]); without it in Windows' Segoe UI, and without that in
++//! dot letters.
++//!
++//! Painted on the CPU at a base size into a picture of plain colours, scaled by whole pixels (1 at
++//! 1080 lines, 2 at 1440, 3 at 2160), and copied onto the swap chain's buffer by the presenter. A
++//! copy does not blend, so the panel is opaque. Painted again only when it changes, at most 30 times
++//! a second.
++
++use std::time::{Duration, Instant};
++
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::Win32::Graphics::Dxgi::Common::*;
++use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
++use windows_sys::Win32::System::Threading::GetCurrentProcess;
++
++use super::font::glyph;
++use super::{Host, HostList, transition};
++/// A line of the panel.
++#[derive(Debug, Clone, PartialEq)]
++pub(super) enum Line {
++    /// A line that can be picked: its text, a detail on the right, a switch's state.
++    Item { text: String, detail: String, state: Option<bool>, picked: bool },
++}
++
++/// What the panel shows.
++#[derive(Debug, Clone, PartialEq, Default)]
++pub(super) struct View {
++    /// The name in the aurora's colours, and what follows it in white.
++    pub name: String,
++    pub title: String,
++    /// The key that shows it, in a cap on the right of the title.
++    pub cap: String,
++    pub lines: Vec<Line>,
++    /// What the last action did.
++    pub note: String,
++    /// Keys and what they do, for the footer.
++    pub keys: Vec<(String, String)>,
++    /// A small line under the title.
++    pub subtitle: String,
++}
++/// A glyph of a [`Font`], in the font's own units (its layout's `scaleW` by `scaleH` page).
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub(super) struct Glyph {
++    pub x: f32,
++    pub y: f32,
++    pub width: f32,
++    pub height: f32,
++    pub x_offset: f32,
++    pub y_offset: f32,
++    pub advance: f32,
++}
++
++/// The title's own font, for the panel: a signed distance field (one byte a pixel, lower
++/// inside the letter, the edge at half) with an AngelCode BMFont layout. Read from the
++/// title's image at run time ([`install_font`]); nothing of it is kept in this repository.
++#[derive(Debug, Clone)]
++pub struct Font {
++    pub(super) atlas: Vec<u8>,
++    pub width: usize,
++    pub height: usize,
++    /// Atlas pixels per font unit (the atlas may be smaller than the layout's page).
++    pub(super) ratio: f32,
++    pub(super) base: f32,
++    /// Where a capital's top is, from the top of a line, in font units.
++    pub(super) cap_top: f32,
++    pub(super) glyphs: Vec<Option<Glyph>>,
++    pub(super) kerning: std::collections::HashMap<(u8, u8), f32>,
++    pub name: String,
++}
++
++impl Font {
++    /// Reads an atlas and its BMFont text layout; `None` if they don't fit together.
++    pub fn parse(atlas: Vec<u8>, width: usize, height: usize, layout: &str) -> Option<Font> {
++        fn fields(line: &str) -> std::collections::HashMap<&str, &str> {
++            let mut out = std::collections::HashMap::new();
++            for word in line.split_whitespace() {
++                if let Some((k, v)) = word.split_once('=') {
++                    out.insert(k, v.trim_matches('"'));
++                }
++            }
++            out
++        }
++        fn num(f: &std::collections::HashMap<&str, &str>, k: &str) -> Option<f32> {
++            f.get(k)?.split(',').next()?.parse().ok()
++        }
++        if atlas.len() < width * height || width == 0 || height == 0 {
++            return None;
++        }
++        let mut glyphs = vec![None; 128];
++        let mut kerning = std::collections::HashMap::new();
++        let (mut scale_w, mut base, mut pad_top, mut name) = (0.0, 0.0, 0.0, String::new());
++        for line in layout.lines() {
++            let f = fields(line);
++            match line.split_whitespace().next() {
++                Some("info") => {
++                    pad_top = num(&f, "padding").unwrap_or(0.0);
++                    // The face's name has spaces: everything between its quotes.
++                    name = line.split('"').nth(1).unwrap_or_default().to_owned();
++                }
++                Some("common") => {
++                    scale_w = num(&f, "scaleW")?;
++                    base = num(&f, "base")?;
++                }
++                Some("char") => {
++                    let id = num(&f, "id")? as usize;
++                    if id < 128 {
++                        glyphs[id] = Some(Glyph {
++                            x: num(&f, "x")?,
++                            y: num(&f, "y")?,
++                            width: num(&f, "width")?,
++                            height: num(&f, "height")?,
++                            x_offset: num(&f, "xoffset")?,
++                            y_offset: num(&f, "yoffset")?,
++                            advance: num(&f, "xadvance")?,
++                        });
++                    }
++                }
++                Some("kerning") => {
++                    let (a, b) = (num(&f, "first")? as u32, num(&f, "second")? as u32);
++                    if let (Ok(a), Ok(b)) = (u8::try_from(a), u8::try_from(b)) {
++                        kerning.insert((a, b), num(&f, "amount")?);
++                    }
++                }
++                _ => {}
++            }
++        }
++        let cap = glyphs[usize::from(b'H')]?;
++        (scale_w > 0.0).then(|| Font { ratio: width as f32 / scale_w, base, cap_top: cap.y_offset + pad_top, atlas, width, height, glyphs, kerning, name })
++    }
++
++    /// A capital's height, in font units.
++    pub(super) fn cap(&self) -> f32 {
++        self.base - self.cap_top
++    }
++}
++/// Finds the font in the title's bytes (its image's read-only data, or its file): the
++/// BMFont layout's text, and the 8-bit distance field DDS right before it.
++fn find_font(bytes: &[u8]) -> Option<Font> {
++    fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
++        hay.windows(needle.len()).position(|w| w == needle)
++    }
++    let face = find(bytes, b"info face=")?;
++    let end = face + bytes[face..].iter().position(|&b| b == 0)?;
++    let layout = std::str::from_utf8(&bytes[face..end]).ok()?;
++    let from = face.saturating_sub(4 << 20);
++    let dds = from + bytes[from..face].windows(4).rposition(|w| w == b"DDS ")?;
++    let u32_at = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as usize);
++    let (height, width) = (u32_at(dds + 12)?, u32_at(dds + 16)?);
++    // One byte a pixel, no compression.
++    if u32_at(dds + 4)? != 124 || u32_at(dds + 84)? != 0 || u32_at(dds + 88)? != 8 {
++        return None;
++    }
++    let data = dds + 128;
++    let atlas = bytes.get(data..data + width * height)?.to_vec();
++    (data + width * height <= face).then_some(())?;
++    Font::parse(atlas, width, height, layout)
++}
++type Rgb = [u8; 3];
++
++const fn hex(c: u32) -> Rgb {
++    [(c >> 16) as u8, (c >> 8) as u8, c as u8]
++}
++
++// The look: night blues, and the aurora's green, blue and violet for accents.
++const BG_TOP: Rgb = hex(0x10_15_26);
++const BG_BOTTOM: Rgb = hex(0x0A_0D_18);
++const BORDER: Rgb = hex(0x2B_33_55);
++const RULE: Rgb = hex(0x22_29_44);
++const PICKED: Rgb = hex(0x22_2E_58);
++const TEXT: Rgb = hex(0xE8_EC_F8);
++const SOFT: Rgb = hex(0xB4_BB_D2);
++const DIM: Rgb = hex(0x6E_77_96);
++const TEAL: Rgb = hex(0x2E_F2_C4);
++const BLUE: Rgb = hex(0x4A_A8_FF);
++const VIOLET: Rgb = hex(0xA6_6B_FF);
++const ON: Rgb = hex(0x1B_8A_5E);
++const OFF: Rgb = hex(0x34_3A_55);
++const AMBER: Rgb = hex(0xFF_C8_5C);
++const CAP: Rgb = hex(0x25_2C_4A);
++const CAP_EDGE: Rgb = hex(0x3B_45_70);
++
++/// The aurora's colours from left (0) to right (1).
++fn aurora(t: f32) -> Rgb {
++    let (a, b, t) = if t < 0.5 { (TEAL, BLUE, t * 2.0) } else { (BLUE, VIOLET, t * 2.0 - 1.0) };
++    mix(a, b, t)
++}
++
++fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
++    let t = t.clamp(0.0, 1.0);
++    std::array::from_fn(|i| (f32::from(a[i]) + (f32::from(b[i]) - f32::from(a[i])) * t).round() as u8)
++}
++
++/// Width of the panel, and the most height it takes, in base pixels.
++const WIDTH: usize = 372;
++const MOST: usize = 440;
++const PAD: usize = 14;
++/// A letter's cell: five dots and a gap across, seven dots down.
++const CELL: usize = 6;
++
++/// The dots of a character: the font's, and a few signs of the panel's own
++/// (`\u{1}`-`\u{5}`: up, down, left and right arrows, a diamond).
++#[rustfmt::skip]
++fn dots(c: u8) -> [u8; 7] {
++    match c {
++        1 => [0b00100, 0b01110, 0b10101, 0b00100, 0b00100, 0b00100, 0b00100],
++        2 => [0b00100, 0b00100, 0b00100, 0b00100, 0b10101, 0b01110, 0b00100],
++        3 => [0, 0b00100, 0b01000, 0b11111, 0b01000, 0b00100, 0],
++        4 => [0, 0b00100, 0b00010, 0b11111, 0b00010, 0b00100, 0],
++        5 => [0, 0b00100, 0b01110, 0b11111, 0b01110, 0b00100, 0],
++        b'\'' => [0b00100, 0b00100, 0, 0, 0, 0, 0],
++        b'%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
++        b'#' => [0b01010, 0b11111, 0b01010, 0b01010, 0b01010, 0b11111, 0b01010],
++        b'$' => [0b00100, 0b01111, 0b10100, 0b01110, 0b00101, 0b11110, 0b00100],
++        _ => glyph(c.to_ascii_uppercase()),
++    }
++}
++
++/// Text sizes: a capital's height in base pixels.
++const BODY: f32 = 7.0;
++const TITLE: f32 = 14.0;
++/// How much the distance field's value changes across one of its pixels (it is 1/255 a level).
++const EDGE_SLOPE: f32 = 16.0 / 255.0;
++
++/// A picture of plain colours. Laid out in base pixels, painted at `scale` screen pixels
++/// to one, so the title's font is drawn at the screen's own resolution.
++struct Canvas {
++    /// In screen pixels.
++    width: usize,
++    height: usize,
++    scale: usize,
++    px: Vec<Rgb>,
++    font: Option<&'static Font>,
++    /// Windows' Segoe UI, for the text when the title's font is not there.
++    pen: Option<Pen>,
++}
++
++impl Canvas {
++    fn new(width: usize, height: usize, scale: usize, font: Option<&'static Font>, segoe: bool) -> Canvas {
++        let (width, height) = (width * scale, height * scale);
++        let pen = if font.is_none() && segoe { Pen::new(width, ((TITLE / SEGOE_CAP * 1.5) as usize + 4) * scale) } else { None };
++        Canvas { width, height, scale, px: vec![BG_BOTTOM; width * height], font, pen }
++    }
++
++    /// Fills screen pixels.
++    fn fill(&mut self, x: usize, y: usize, w: usize, h: usize, c: Rgb) {
++        for yy in y..(y + h).min(self.height) {
++            let row = yy * self.width;
++            for xx in x..(x + w).min(self.width) {
++                self.px[row + xx] = c;
++            }
++        }
++    }
++
++    fn rect(&mut self, x: usize, y: usize, w: usize, h: usize, c: Rgb) {
++        let s = self.scale;
++        self.fill(x * s, y * s, w * s, h * s, c);
++    }
++
++    fn dot(&mut self, x: usize, y: usize, c: Rgb) {
++        self.rect(x, y, 1, 1, c);
++    }
++
++    /// Lays `c` over a screen pixel, `a` of it.
++    fn blend(&mut self, x: usize, y: usize, c: Rgb, a: f32) {
++        if x < self.width && y < self.height {
++            let at = y * self.width + x;
++            self.px[at] = mix(self.px[at], c, a);
++        }
++    }
++
++    /// A rectangle with its corners cut by one dot: soft enough at these sizes.
++    fn rounded(&mut self, x: usize, y: usize, w: usize, h: usize, c: Rgb) {
++        if w < 3 || h < 3 {
++            return self.rect(x, y, w, h, c);
++        }
++        self.rect(x + 1, y, w - 2, h, c);
++        self.rect(x, y + 1, 1, h - 2, c);
++        self.rect(x + w - 1, y + 1, 1, h - 2, c);
++    }
++
++    /// A rounded rectangle with an edge of another colour.
++    fn framed(&mut self, x: usize, y: usize, w: usize, h: usize, fill: Rgb, edge: Rgb) {
++        self.rounded(x, y, w, h, edge);
++        self.rounded(x + 1, y + 1, w - 2, h - 2, fill);
++    }
++
++    /// The title's font's glyph for a character, if it has one.
++    fn glyph(&self, c: u8) -> Option<(&'static Font, Glyph)> {
++        let font = self.font?;
++        (c >= 32).then_some(())?;
++        Some((font, (*font.glyphs.get(usize::from(c))?)?))
++    }
++
++    /// Width of `s` at `size`, in base pixels.
++    fn measure(&self, s: &str, size: f32) -> usize {
++        if self.font.is_none() && self.pen.is_some() {
++            return self.measure_segoe(s, size);
++        }
++        let mut w = 0.0;
++        let mut last = None;
++        for &c in s.as_bytes() {
++            w += match self.glyph(c) {
++                Some((font, g)) => {
++                    let k = size / font.cap();
++                    let kern = last.and_then(|l| font.kerning.get(&(l, c))).copied().unwrap_or(0.0);
++                    last = Some(c);
++                    (g.advance + kern) * k
++                }
++                None => {
++                    last = None;
++                    size / 7.0 * CELL as f32
++                }
++            };
++        }
++        w.ceil() as usize
++    }
++
++    /// Writes `s` with a capital's top at (x, y), `size` a capital's height; `colour` gives
++    /// the colour at each base column (for gradients). Returns where the next letter goes.
++    fn text(&mut self, x: usize, y: usize, s: &str, size: f32, colour: impl Fn(usize) -> Rgb) -> usize {
++        if self.font.is_none() && self.pen.is_some() {
++            return self.text_segoe(x, y, s, size, &colour);
++        }
++        let scale = self.scale as f32;
++        let mut pen = x as f32 * scale;
++        let top = y as f32 * scale;
++        let mut last = None;
++        for &c in s.as_bytes() {
++            match self.glyph(c) {
++                Some((font, g)) => {
++                    let k = size * scale / font.cap();
++                    if let Some(kern) = last.and_then(|l| font.kerning.get(&(l, c))) {
++                        pen += kern * k;
++                    }
++                    self.draw_glyph(font, g, pen, top - font.cap_top * k, k, &colour);
++                    pen += g.advance * k;
++                    last = Some(c);
++                }
++                None => {
++                    // The panel's own signs (arrows), and every letter without the font.
++                    pen += self.dots_at(pen, top, c, size, &colour);
++                    last = None;
++                }
++            }
++        }
++        (pen / scale).ceil() as usize
++    }
++
++    /// One glyph of the distance field, its pen at `pen`, the line's top at `top` (screen
++    /// pixels), `k` screen pixels to a font unit.
++    fn draw_glyph(&mut self, font: &Font, g: Glyph, pen: f32, top: f32, k: f32, colour: &impl Fn(usize) -> Rgb) {
++        let (left, gtop) = (pen + g.x_offset * k, top + g.y_offset * k);
++        let x0 = left.floor().max(0.0) as usize;
++        let y0 = gtop.floor().max(0.0) as usize;
++        let x1 = ((left + g.width * k).ceil().max(0.0) as usize).min(self.width);
++        let y1 = ((gtop + g.height * k).ceil().max(0.0) as usize).min(self.height);
++        // Screen pixels to a pixel of the atlas: how sharp the edge is.
++        let texel = k / font.ratio;
++        for y in y0..y1 {
++            let v = ((y as f32 + 0.5 - gtop) / k + g.y) * font.ratio - 0.5;
++            for x in x0..x1 {
++                let u = ((x as f32 + 0.5 - left) / k + g.x) * font.ratio - 0.5;
++                let d = sample(font, u, v);
++                let a = ((0.5 - d) / EDGE_SLOPE * texel + 0.5).clamp(0.0, 1.0);
++                if a > 0.0 {
++                    let c = colour(x / self.scale);
++                    self.blend(x, y, c, a);
++                }
++            }
++        }
++    }
++
++    fn write(&mut self, x: usize, y: usize, s: &str, c: Rgb) -> usize {
++        self.text(x, y, s, BODY, |_| c)
++    }
++
++    /// Writes `s` ending at `right`.
++    fn write_right(&mut self, right: usize, y: usize, s: &str, c: Rgb) {
++        let w = self.measure(s, BODY);
++        self.write(right.saturating_sub(w), y, s, c);
++    }
++}
++
++/// The distance field between its pixels (bilinear), 0 to 1.
++fn sample(font: &Font, u: f32, v: f32) -> f32 {
++    let at = |x: isize, y: isize| -> f32 {
++        let x = x.clamp(0, font.width as isize - 1) as usize;
++        let y = y.clamp(0, font.height as isize - 1) as usize;
++        f32::from(font.atlas[y * font.width + x]) / 255.0
++    };
++    let (fx, fy) = (u.floor(), v.floor());
++    let (tx, ty) = (u - fx, v - fy);
++    let (x, y) = (fx as isize, fy as isize);
++    let top = at(x, y) + (at(x + 1, y) - at(x, y)) * tx;
++    let bottom = at(x, y + 1) + (at(x + 1, y + 1) - at(x, y + 1)) * tx;
++    top + (bottom - top) * ty
++}
++
++/// A key's cap and what it does; returns where the next goes.
++fn key_cap(cv: &mut Canvas, x: usize, y: usize, key: &str, what: &str) -> usize {
++    let w = cv.measure(key, BODY) + 8;
++    cv.framed(x, y, w, 13, CAP, CAP_EDGE);
++    cv.write(x + 4, y + 3, key, TEXT);
++    let after = cv.write(x + w + 4, y + 3, what, DIM);
++    after + 7
++}
++
++/// Paints the panel at `scale` screen pixels to a base pixel.
++fn paint(view: &View, scale: usize, font: Option<&'static Font>, segoe: bool) -> Canvas {
++    let mut cv = Canvas::new(WIDTH, MOST, scale, font, segoe);
++    // Background, frame and the aurora along the top.
++    for y in 0..MOST {
++        let row = mix(BG_TOP, BG_BOTTOM, y as f32 / MOST as f32);
++        cv.rect(0, y, WIDTH, 1, row);
++    }
++    for x in 0..WIDTH {
++        let c = aurora(x as f32 / (WIDTH - 1) as f32);
++        cv.rect(x, 0, 1, 3, c);
++        cv.dot(x, 3, mix(c, BG_TOP, 0.6));
++    }
++    // Title: the name in the aurora's colours, the page in white.
++    let title_y = 14;
++    let name_w = cv.measure(&view.name, TITLE).max(1);
++    let end = cv.text(PAD, title_y, &view.name, TITLE, |x| aurora(x.saturating_sub(PAD) as f32 / name_w as f32));
++    cv.text(end + 5, title_y, &view.title, TITLE, |_| TEXT);
++    // The key that shows it, on the right.
++    let cap_w = cv.measure(&view.cap, BODY) + 8;
++    cv.framed(WIDTH - PAD - cap_w, title_y + 1, cap_w, 13, CAP, CAP_EDGE);
++    cv.write(WIDTH - PAD - cap_w + 4, title_y + 4, &view.cap, TEXT);
++    let mut y = title_y + 21;
++    if !view.subtitle.is_empty() {
++        cv.write(PAD, y, "\u{5}", TEAL);
++        cv.write(PAD + 9, y, &view.subtitle, DIM);
++        y += 11;
++    }
++    y += 5;
++    cv.rect(PAD, y, WIDTH - 2 * PAD, 1, RULE);
++    y += 8;
++
++    let footer = 8 + 14 + 16 * 2 + 8;
++    for line in &view.lines {
++        if y + 20 > MOST - footer {
++            break;
++        }
++        match line {
++            Line::Item { text, detail, state, picked } => {
++                let h = 15;
++                if *picked {
++                    cv.rounded(PAD, y, WIDTH - 2 * PAD, h, PICKED);
++                    cv.rect(PAD, y + 2, 2, h - 4, TEAL);
++                    cv.write(PAD + 6, y + 4, "\u{4}", TEAL);
++                }
++                cv.write(PAD + 15, y + 4, text, if *picked { TEXT } else { SOFT });
++                let mut right = WIDTH - PAD - 6;
++                if let Some(on) = state {
++                    let (label, fill, ink) = if *on { ("On", ON, TEXT) } else { ("Off", OFF, DIM) };
++                    let w = 27;
++                    cv.rounded(right + 6 - w - 2, y + 2, w, h - 4, fill);
++                    let lw = cv.measure(label, BODY);
++                    cv.write(right + 6 - w - 2 + (w.saturating_sub(lw)) / 2, y + 4, label, ink);
++                    right -= w + 6;
++                }
++                if !detail.is_empty() {
++                    cv.write_right(right, y + 4, detail, if *picked { SOFT } else { DIM });
++                }
++                y += h + 2;
++            }
++        }
++    }
++
++    // Footer: what the last action did, then the keys.
++    y += 6;
++    cv.rect(PAD, y, WIDTH - 2 * PAD, 1, RULE);
++    y += 8;
++    if !view.note.is_empty() {
++        cv.write(PAD, y, "\u{5}", AMBER);
++        cv.write(PAD + 9, y, &view.note, AMBER);
++    }
++    y += 14;
++    let mut x = PAD;
++    for (key, what) in &view.keys {
++        let w = cv.measure(key, BODY) + 8 + 4 + cv.measure(what, BODY) + 7;
++        if x + w > WIDTH - PAD {
++            x = PAD;
++            y += 16;
++        }
++        x = key_cap(&mut cv, x, y, key, what);
++    }
++    y += 16 + 6;
++    let height = y.min(MOST);
++    // The frame, now that the height is known.
++    cv.height = height * scale;
++    cv.px.truncate(cv.width * cv.height);
++    for x in 1..WIDTH - 1 {
++        cv.dot(x, height - 1, BORDER);
++    }
++    for yy in 4..height - 1 {
++        cv.dot(0, yy, BORDER);
++        cv.dot(WIDTH - 1, yy, BORDER);
++    }
++    cv
++}
++/// A capital's height in Segoe UI, in ems.
++const SEGOE_CAP: f32 = 0.70;
++
++/// Where a text's runs of letters and of the panel's own signs (`\u{1}`-`\u{5}`) begin: (is a run of
++/// signs, the run).
++fn runs(s: &str) -> Vec<(bool, &str)> {
++    let mut out: Vec<(bool, &str)> = Vec::new();
++    let mut from = 0;
++    for (i, c) in s.char_indices() {
++        let sign = c < ' ';
++        let before = s[from..i].chars().next().map(|f| f < ' ');
++        if before.is_some_and(|b| b != sign) {
++            out.push((!sign, &s[from..i]));
++            from = i;
++        }
++    }
++    if let Some(f) = s[from..].chars().next() {
++        out.push((f < ' ', &s[from..]));
++    }
++    out
++}
++
++impl Canvas {
++    /// One sign or letter of dots, its pen at `pen` and the line's top at `top` (screen pixels), the
++    /// letter `size` base pixels high; gives how far the pen goes.
++    fn dots_at(&mut self, pen: f32, top: f32, c: u8, size: f32, colour: &impl Fn(usize) -> Rgb) -> f32 {
++        let scale = self.scale as f32;
++        let d = size * scale / 7.0;
++        for (dy, row) in dots(c).iter().enumerate() {
++            for dx in 0..5 {
++                if row >> (4 - dx) & 1 != 0 {
++                    let (x0, y0) = (pen + dx as f32 * d, top + dy as f32 * d);
++                    let colour = colour((x0 / scale) as usize);
++                    self.fill(x0.round() as usize, y0.round() as usize, ((x0 + d).round() - x0.round()) as usize, ((y0 + d).round() - y0.round()) as usize, colour);
++                }
++            }
++        }
++        CELL as f32 * d
++    }
++
++    /// Width of `s` in Segoe UI (the signs in dots), in base pixels.
++    fn measure_segoe(&self, s: &str, size: f32) -> usize {
++        let Some(pen) = &self.pen else { return 0 };
++        let em = (size * self.scale as f32 / SEGOE_CAP).round() as i32;
++        let mut w = 0.0;
++        for (sign, run) in runs(s) {
++            w += if sign { run.chars().count() as f32 * CELL as f32 * size / 7.0 * self.scale as f32 } else { pen.render(run, em, false).0 as f32 };
++        }
++        (w / self.scale as f32).ceil() as usize
++    }
++
++    /// `text` in Segoe UI: the signs in dots, the letters through Windows; as `text`.
++    fn text_segoe(&mut self, x: usize, y: usize, s: &str, size: f32, colour: &impl Fn(usize) -> Rgb) -> usize {
++        let scale = self.scale as f32;
++        let (mut pen, top) = (x as f32 * scale, y as f32 * scale);
++        let em = (size * scale / SEGOE_CAP).round() as i32;
++        for (sign, run) in runs(s) {
++            if sign {
++                for c in run.bytes() {
++                    pen += self.dots_at(pen, top, c, size, colour);
++                }
++            } else {
++                pen += self.segoe_run(pen, top, run, em, colour);
++            }
++        }
++        (pen / scale).ceil() as usize
++    }
++
++    /// A run of letters, its pen at `pen` and a capital's top at `top`; gives its width.
++    fn segoe_run(&mut self, pen: f32, top: f32, run: &str, em: i32, colour: &impl Fn(usize) -> Rgb) -> f32 {
++        let Some(bitmap) = self.pen.take() else { return 0.0 };
++        let (width, ascent) = bitmap.render(run, em, true);
++        let y0 = (top - (ascent as f32 - SEGOE_CAP * em as f32)).round() as i32;
++        let x0 = pen.round() as i32;
++        let rows = ((em as f32 * 1.5) as i32).min(bitmap.h as i32);
++        for py in 0..rows {
++            for px in 0..(width + 2).min(bitmap.w as i32) {
++                let cover = bitmap.cover(px as u32, py as u32);
++                let (sx, sy) = (x0 + px, y0 + py);
++                if cover > 0.0 && sx >= 0 && sy >= 0 {
++                    let c = colour(sx as usize / self.scale);
++                    self.blend(sx as usize, sy as usize, c, cover);
++                }
++            }
++        }
++        self.pen = Some(bitmap);
++        width as f32
++    }
++}
++
++/// Text drawn by Windows (anti-aliased, Segoe UI) white on black into a bitmap of its own, its green
++/// taken as cover, and blended onto the canvas by [`Canvas::segoe_run`].
++struct Pen {
++    dc: windows::Win32::Graphics::Gdi::HDC,
++    bitmap: windows::Win32::Graphics::Gdi::HBITMAP,
++    bits: *mut u8,
++    w: u32,
++    h: u32,
++}
++
++impl Pen {
++    fn new(w: usize, h: usize) -> Option<Pen> {
++        use windows::Win32::Graphics::Gdi::*;
++        let (w, h) = (w as u32, h as u32);
++        // SAFETY: a memory DC and a top-down 32-bit DIB section of that size, ours until dropped.
++        unsafe {
++            let dc = CreateCompatibleDC(None);
++            if dc.is_invalid() {
++                return None;
++            }
++            let info = BITMAPINFO {
++                bmiHeader: BITMAPINFOHEADER {
++                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
++                    biWidth: w as i32,
++                    biHeight: -(h as i32),
++                    biPlanes: 1,
++                    biBitCount: 32,
++                    biCompression: BI_RGB.0,
++                    ..Default::default()
++                },
++                ..Default::default()
++            };
++            let mut bits = std::ptr::null_mut();
++            let Ok(bitmap) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
++                let _ = DeleteDC(dc);
++                return None;
++            };
++            SelectObject(dc, bitmap.into());
++            SetBkMode(dc, TRANSPARENT);
++            SetTextColor(dc, windows::Win32::Foundation::COLORREF(0x00FF_FFFF));
++            Some(Pen { dc, bitmap, bits: bits.cast(), w, h })
++        }
++    }
++
++    /// `text` at `em` pixels to the em; gives its width and the font's ascent. With `draw` it is also
++    /// written white on black into the top left of the bitmap (its rows cleared first).
++    fn render(&self, text: &str, em: i32, draw: bool) -> (i32, i32) {
++        use windows::Win32::Graphics::Gdi::*;
++        let wide: Vec<u16> = text.encode_utf16().collect();
++        let face: Vec<u16> = "Segoe UI".encode_utf16().chain(Some(0)).collect();
++        // SAFETY: our DC and bitmap; the font is made, used and deleted here; the rows cleared are
++        // inside the bitmap.
++        unsafe {
++            let font = CreateFontW(
++                -em,
++                0,
++                0,
++                0,
++                400,
++                0,
++                0,
++                0,
++                DEFAULT_CHARSET,
++                OUT_DEFAULT_PRECIS,
++                CLIP_DEFAULT_PRECIS,
++                ANTIALIASED_QUALITY,
++                0,
++                windows::core::PCWSTR(face.as_ptr()),
++            );
++            let old = SelectObject(self.dc, font.into());
++            let mut extent = windows::Win32::Foundation::SIZE::default();
++            let _ = GetTextExtentPoint32W(self.dc, &wide, &mut extent);
++            let mut metrics = TEXTMETRICW::default();
++            let _ = GetTextMetricsW(self.dc, &mut metrics);
++            if draw {
++                let cols = ((extent.cx + 4).max(0) as u32).min(self.w) as usize;
++                for row in 0..((metrics.tmHeight + 2).max(0) as u32).min(self.h) {
++                    std::ptr::write_bytes(self.bits.add(row as usize * self.w as usize * 4), 0, cols * 4);
++                }
++                let _ = TextOutW(self.dc, 0, 0, &wide);
++                let _ = GdiFlush();
++            }
++            SelectObject(self.dc, old);
++            let _ = DeleteObject(font.into());
++            (extent.cx, metrics.tmAscent)
++        }
++    }
++
++    /// How much of the pixel the last text covered, 0 to 1.
++    fn cover(&self, x: u32, y: u32) -> f32 {
++        if x >= self.w || y >= self.h {
++            return 0.0;
++        }
++        // SAFETY: inside the bitmap.
++        f32::from(unsafe { *self.bits.add((y as usize * self.w as usize + x as usize) * 4 + 1) }) / 255.0
++    }
++}
++
++impl Drop for Pen {
++    fn drop(&mut self) {
++        // SAFETY: ours, made in `new`.
++        unsafe {
++            let _ = windows::Win32::Graphics::Gdi::DeleteObject(self.bitmap.into());
++            let _ = windows::Win32::Graphics::Gdi::DeleteDC(self.dc);
++        }
++    }
++}
++
++/// The title's font, found once at start.
++static FONT: std::sync::OnceLock<Font> = std::sync::OnceLock::new();
++
++/// The font the panel writes in, if the title's has been found.
++pub(super) fn font() -> Option<&'static Font> {
++    FONT.get()
++}
++
++fn read<const N: usize>(at: usize) -> Option<[u8; N]> {
++    let mut out = [0u8; N];
++    let mut done = 0;
++    // SAFETY: our own process; the call checks the range and fails on pages that are not there.
++    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as _, out.as_mut_ptr().cast(), N, &mut done) };
++    (ok != 0 && done == N).then_some(out)
++}
++
++/// Finds the title's font in the read-only data of its image, mapped at `base`, and keeps it for the
++/// panel. Without it (another build of the title, no such section) the panel writes in Segoe UI.
++pub fn install_font(base: usize) {
++    let section = (|| {
++        let pe = base + u32::from_le_bytes(read(base + 0x3C)?) as usize;
++        let sections = u16::from_le_bytes(read(pe + 6)?) as usize;
++        let first = pe + 24 + u16::from_le_bytes(read(pe + 20)?) as usize;
++        (0..sections).find_map(|i| {
++            let at = first + 40 * i;
++            (read::<8>(at)? == *b".rdata\0\0").then_some(())?;
++            Some((base + u32::from_le_bytes(read(at + 12)?) as usize, u32::from_le_bytes(read(at + 8)?) as usize))
++        })
++    })();
++    let Some((at, size)) = section else {
++        tracing::info!("leila menu: no read-only data in the image; the menu is written in Segoe UI");
++        return;
++    };
++    // SAFETY: a section of the mapped image, all of it committed and read-only for the run.
++    let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, size) };
++    match find_font(bytes) {
++        Some(font) => {
++            tracing::info!(font = %font.name, atlas = format_args!("{}x{}", font.width, font.height), "leila menu: the title's font");
++            let _ = FONT.set(font);
++        }
++        None => tracing::info!("leila menu: no font found in the title; the menu is written in Segoe UI"),
++    }
++}
++/// How a colour is written in a swap chain's format.
++fn encoder(format: DXGI_FORMAT) -> Option<(usize, fn(Rgb, &mut [u8]))> {
++    fn rgba8(c: Rgb, out: &mut [u8]) {
++        out.copy_from_slice(&[c[0], c[1], c[2], 0xFF]);
++    }
++    fn bgra8(c: Rgb, out: &mut [u8]) {
++        out.copy_from_slice(&[c[2], c[1], c[0], 0xFF]);
++    }
++    fn rgb10a2(c: Rgb, out: &mut [u8]) {
++        let ten = |v: u8| (u32::from(v) * 1023 + 127) / 255;
++        out.copy_from_slice(&(ten(c[0]) | ten(c[1]) << 10 | ten(c[2]) << 20 | 3 << 30).to_le_bytes());
++    }
++    fn half(c: Rgb, out: &mut [u8]) {
++        for (i, &v) in c.iter().enumerate() {
++            out[2 * i..2 * i + 2].copy_from_slice(&to_half(srgb_to_linear(v)).to_le_bytes());
++        }
++        out[6..8].copy_from_slice(&to_half(1.0).to_le_bytes());
++    }
++    Some(match format {
++        DXGI_FORMAT_R8G8B8A8_UNORM => (4, rgba8),
++        DXGI_FORMAT_B8G8R8A8_UNORM => (4, bgra8),
++        DXGI_FORMAT_R10G10B10A2_UNORM => (4, rgb10a2),
++        DXGI_FORMAT_R16G16B16A16_FLOAT => (8, half),
++        _ => return None,
++    })
++}
++
++fn srgb_to_linear(v: u8) -> f32 {
++    let c = f32::from(v) / 255.0;
++    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
++}
++
++/// A half float of a value in [0, 1] (smaller than a half's normal range: 0).
++fn to_half(v: f32) -> u16 {
++    if v < 6.2e-5 {
++        return 0;
++    }
++    let bits = v.to_bits();
++    let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
++    let mant = (bits >> 13) & 0x3FF;
++    ((exp as u32) << 10 | mant) as u16
++}
++/// Pictures waiting to be copied up, rotated so the card is never read while written.
++const UPLOADS: usize = 4;
++
++struct Buffers {
++    format: DXGI_FORMAT,
++    scale: u32,
++    pitch: u32,
++    uploads: Vec<(ID3D12Resource, *mut u8)>,
++    card: ID3D12Resource,
++    turn: usize,
++    fresh: bool,
++    /// The card's buffer was copied into before (it is in the copy-source state).
++    used: bool,
++    /// Height of the panel painted last, in screen pixels.
++    height: u32,
++}
++
++// SAFETY: free-threaded resources, and memory only written under the presenter's lock.
++unsafe impl Send for Buffers {}
++
++impl Buffers {
++    fn new(host: &Host, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
++        let (bytes_per, _) = encoder(format)?;
++        let pitch = (WIDTH as u32 * scale * bytes_per as u32).next_multiple_of(256);
++        let bytes = u64::from(pitch) * u64::from(MOST as u32 * scale);
++        let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
++        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
++        let desc = D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++            Width: bytes,
++            Height: 1,
++            DepthOrArraySize: 1,
++            MipLevels: 1,
++            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++            ..Default::default()
++        };
++        let mut card: Option<ID3D12Resource> = None;
++        // SAFETY: plain creation of a buffer.
++        unsafe {
++            host.device
++                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
++                .ok()?;
++        }
++        Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false, used: false, height: 0 })
++    }
++
++    /// Writes the canvas (painted at this scale) into the next upload buffer.
++    fn write(&mut self, cv: &Canvas) {
++        let Some((bytes_per, encode)) = encoder(self.format) else { return };
++        let pitch = self.pitch as usize;
++        let mut row = vec![0u8; cv.width * bytes_per];
++        self.turn = (self.turn + 1) % UPLOADS;
++        let to = self.uploads[self.turn].1;
++        for y in 0..cv.height {
++            for x in 0..cv.width {
++                let at = x * bytes_per;
++                encode(cv.px[y * cv.width + x], &mut row[at..at + bytes_per]);
++            }
++            // SAFETY: a mapped upload buffer of `MOST * scale` rows of `pitch` bytes, which
++            // the card read frames ago; the canvas is no wider or taller.
++            unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), to.add(y * pitch), row.len()) };
++        }
++        self.height = cv.height as u32;
++        self.fresh = true;
++    }
++}
++/// The size in pixels of the panel painted for `view` at 1080 lines in dot letters (for tests).
++#[cfg(test)]
++pub(super) fn paint_for_test(view: &View) -> (usize, usize) {
++    let cv = paint(view, 1, None, false);
++    (cv.width, cv.height)
++}
++
++/// The picture the panel is painted in, and its keeper: painted again when what it shows changes,
++/// copied onto the swap chain's buffer by the presenter.
++pub(super) struct Painter {
++    buffers: Option<Buffers>,
++    failed: bool,
++    /// What the buffer holds, and when it was painted.
++    painted: Option<View>,
++    painted_at: Option<Instant>,
++}
++
++impl Painter {
++    pub(super) fn new() -> Painter {
++        Painter { buffers: None, failed: false, painted: None, painted_at: None }
++    }
++
++    /// Records the copy of the panel showing `view` onto `back` (in the copy-destination state).
++    pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT, view: View) {
++        if self.failed {
++            return;
++        }
++        #[cfg(feature = "diagnostics")]
++        let _ours = crate::replay::record::unrecorded();
++        // Whole pixels: 1 at 1080 lines, 2 at 1440, 3 at 2160; never wider or taller than the picture.
++        let scale = (height / 720).clamp(1, (width / WIDTH as u32).max(1)).min((height / MOST as u32).max(1));
++        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
++            std::mem::forget(self.buffers.take());
++            self.buffers = Buffers::new(host, format, scale);
++            self.failed = self.buffers.is_none();
++            self.painted = None;
++        }
++        let Some(buffers) = &mut self.buffers else { return };
++        // Painted again when it changes, at most 30 times a second.
++        let due = self.painted_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(33));
++        if self.painted.as_ref() != Some(&view) && (due || self.painted.is_none()) {
++            buffers.write(&paint(&view, scale as usize, font(), true));
++            self.painted = Some(view);
++            self.painted_at = Some(Instant::now());
++        }
++        let w = (WIDTH as u32 * scale).min(width);
++        let h = buffers.height.min(height);
++        if h == 0 {
++            return;
++        }
++        let x = (24 * scale).min(width - w);
++        let y = (height - h) / 2;
++        let list = &list.list;
++        // SAFETY: an open list and live resources; the panel lies within both.
++        unsafe {
++            if std::mem::take(&mut buffers.fresh) {
++                if std::mem::replace(&mut buffers.used, true) {
++                    list.ResourceBarrier(&[transition(&buffers.card, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
++                }
++                list.CopyResource(&buffers.card, &buffers.uploads[buffers.turn].0);
++                list.ResourceBarrier(&[transition(&buffers.card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
++            }
++            let from = D3D12_TEXTURE_COPY_LOCATION {
++                pResource: std::mem::transmute_copy(&buffers.card),
++                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
++                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
++                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
++                        Offset: 0,
++                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
++                            Format: format,
++                            Width: WIDTH as u32 * scale,
++                            Height: MOST as u32 * scale,
++                            Depth: 1,
++                            RowPitch: buffers.pitch,
++                        },
++                    },
++                },
++            };
++            let to = D3D12_TEXTURE_COPY_LOCATION {
++                pResource: std::mem::transmute_copy(back),
++                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
++                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
++            };
++            let part = D3D12_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
++            list.CopyTextureRegion(&to, x, y, 0, &from, Some(&part));
++        }
++    }
++}
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn sample_view() -> View {
++        View {
++            name: "Leila".to_owned(),
++            title: "Player".to_owned(),
++            cap: "F2/F4".to_owned(),
++            subtitle: "Leila / Player".to_owned(),
++            lines: vec![
++                Line::Item { text: "Heal and armour".to_owned(), detail: String::new(), state: None, picked: false },
++                Line::Item { text: "Wanted level".to_owned(), detail: "\u{3} 2 \u{4}".to_owned(), state: None, picked: true },
++                Line::Item { text: "Never wanted".to_owned(), detail: String::new(), state: Some(true), picked: false },
++                Line::Item { text: "Time".to_owned(), detail: "12:00".to_owned(), state: None, picked: false },
++            ],
++            note: "Wanted level 2".to_owned(),
++            keys: vec![("\u{1}\u{2}".to_owned(), "Pick".to_owned()), ("Enter".to_owned(), "Do it".to_owned()), ("Esc".to_owned(), "Back".to_owned())],
++        }
++    }
++
++    /// A font made here: every glyph a filled box (inside: 0), to test the drawing without the title.
++    fn boxes() -> &'static Font {
++        static BOXES: std::sync::OnceLock<Font> = std::sync::OnceLock::new();
++        BOXES.get_or_init(|| {
++            let mut layout = String::from("info face=\"Boxes\" size=10 padding=0,0,0,0\ncommon lineHeight=12 base=10 scaleW=16 scaleH=16\n");
++            for c in 32..127 {
++                layout += &format!("char id={c} x=4 y=4 width=8 height=8 xoffset=0 yoffset=2 xadvance=9\n");
++            }
++            let atlas = (0..256).map(|i| if (4..12).contains(&(i % 16)) && (4..12).contains(&(i / 16)) { 0 } else { 255 }).collect();
++            Font::parse(atlas, 16, 16, &layout).expect("a font")
++        })
++    }
++
++    /// The panel is the trainer's size and colours, in each way of writing: the title's font (here a
++    /// font of boxes), Segoe UI, and dot letters.
++    #[test]
++    fn the_panel_is_painted_within_its_bounds_in_each_font() {
++        for (scale, font, segoe) in [(1, None, false), (2, None, false), (2, Some(boxes()), false), (1, None, true), (2, None, true)] {
++            let cv = paint(&sample_view(), scale, font, segoe);
++            assert_eq!(cv.width, WIDTH * scale);
++            assert!(cv.height > 100 * scale && cv.height <= MOST * scale, "height {}", cv.height);
++            assert_eq!(cv.px.len(), cv.width * cv.height);
++            // The aurora along the top runs from green to violet.
++            assert_eq!(cv.px[0], TEAL);
++            assert_eq!(cv.px[cv.width - 1], VIOLET);
++            // Text was written (white somewhere, in every way of writing it), and the picked line has its band.
++            assert!(cv.px.contains(&TEXT), "font {} segoe {segoe}", font.is_some());
++            assert!(cv.px.contains(&PICKED));
++            assert!(cv.px.contains(&ON));
++        }
++    }
++
++    #[test]
++    fn a_font_layout_is_read_and_measured() {
++        let f = boxes();
++        assert_eq!(f.cap(), 8.0);
++        assert_eq!(f.ratio, 1.0);
++        assert!(f.glyphs[usize::from(b'a')].is_some());
++        let cv = Canvas::new(10, 10, 1, Some(f), false);
++        assert_eq!(cv.measure("ab", BODY), (2.0 * 9.0 * BODY / 8.0_f32).ceil() as usize);
++        // Segoe UI measures a longer text wider.
++        let cv = Canvas::new(10, 10, 1, None, true);
++        assert!(cv.measure("Heal and armour", BODY) > cv.measure("Heal", BODY));
++    }
++
++    /// The title's font is found in bytes that hold a DDS of one byte a pixel, then its layout.
++    #[test]
++    fn the_font_is_found_in_the_titles_bytes() {
++        let (w, h) = (16usize, 16usize);
++        let mut bytes = vec![0xAAu8; 100];
++        let dds = bytes.len();
++        let mut header = vec![0u8; 128];
++        header[..4].copy_from_slice(b"DDS ");
++        header[4..8].copy_from_slice(&124u32.to_le_bytes());
++        header[12..16].copy_from_slice(&(h as u32).to_le_bytes());
++        header[16..20].copy_from_slice(&(w as u32).to_le_bytes());
++        header[88..92].copy_from_slice(&8u32.to_le_bytes());
++        bytes.extend(header);
++        bytes.extend((0..w * h).map(|i| if (4..12).contains(&(i % w)) && (4..12).contains(&(i / w)) { 0u8 } else { 255 }));
++        bytes.extend(b"info face=\"Test Face\" size=10 padding=0,0,0,0\ncommon lineHeight=12 base=10 scaleW=16 scaleH=16\n");
++        for c in 32..127 {
++            bytes.extend(format!("char id={c} x=4 y=4 width=8 height=8 xoffset=0 yoffset=2 xadvance=9\n").bytes());
++        }
++        bytes.push(0);
++        let font = find_font(&bytes).expect("found");
++        assert_eq!((font.name.as_str(), font.width, font.height), ("Test Face", 16, 16));
++        assert!(dds > 0);
++        assert!(find_font(&bytes[..dds]).is_none());
++    }
++
++    #[test]
++    fn signs_and_letters_are_told_apart() {
++        assert_eq!(runs("Up \u{1}\u{2} Pick"), vec![(false, "Up "), (true, "\u{1}\u{2}"), (false, " Pick")]);
++        assert_eq!(runs("Esc"), vec![(false, "Esc")]);
++        assert!(runs("").is_empty());
++    }
++
++    #[test]
++    fn colours_are_encoded_per_format() {
++        let (n, f) = encoder(DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
++        let mut out = vec![0; n];
++        f([1, 2, 3], &mut out);
++        assert_eq!(out, [3, 2, 1, 0xFF]);
++        let (n, f) = encoder(DXGI_FORMAT_R16G16B16A16_FLOAT).unwrap();
++        let mut out = vec![0; n];
++        f([255, 0, 255], &mut out);
++        assert_eq!(out, [0, 0x3C, 0, 0, 0, 0x3C, 0, 0x3C]);
++        assert_eq!(to_half(0.5), 0x3800);
++    }
++
++    /// Writes a sample panel to `VICTORY_LEILA_PREVIEW` (a .ppm picture) at 2x, in the title's font if
++    /// `VICTORY_LEILA_FONT_FROM` names the title's executable, else in Segoe UI.
++    #[test]
++    #[ignore]
++    fn leila_preview() {
++        let Some(path) = std::env::var_os("VICTORY_LEILA_PREVIEW") else { return };
++        let font = std::env::var_os("VICTORY_LEILA_FONT_FROM").and_then(|exe| std::fs::read(exe).ok()).and_then(|bytes| find_font(&bytes)).map(|f| &*Box::leak(Box::new(f)));
++        assert!(std::env::var_os("VICTORY_LEILA_FONT_FROM").is_none() || font.is_some(), "no font in the title");
++        let cv = paint(&sample_view(), 2, font, true);
++        let mut out = format!("P6\n{} {}\n255\n", cv.width, cv.height).into_bytes();
++        for p in &cv.px {
++            out.extend_from_slice(p);
++        }
++        std::fs::write(path, out).unwrap();
++    }
++}
+\ No newline at end of file
+diff --git a/crates/victory-gpu/src/host/leila.rs b/crates/victory-gpu/src/host/leila.rs
+index 1985ee69..fa3a817a 100644
+--- a/crates/victory-gpu/src/host/leila.rs
++++ b/crates/victory-gpu/src/host/leila.rs
+@@ -1,12 +1,13 @@
+ //! Leila's mod menu (`VICTORY_LEILA_MENU=1`; with it off nothing of it runs: no key thread, nothing
+-//! drawn). F4 opens and closes it while the game's window has the focus; Up and Down pick a line, Enter
+-//! does it, Backspace goes back a page (closes it on the first). While it is open the game sees no
+-//! keyboard (`crate::LEILA_MENU_OPEN`).
++//! drawn). F2 or F4 opens and closes it while the game's window has the focus, and F1's settings menu
++//! shown closes it (and it, shown, closes that one). It is that menu's look and keys: Up and Down pick a
++//! line, Left and Right change a slider or switch, Enter does the line, Esc (or Backspace) goes back a
++//! page and closes it on the first. While it is open the game sees no keyboard and no mouse
++//! (`crate::LEILA_MENU_OPEN`, read through `crate::menu_open`).
+ //!
+-//! Its look is its own: a box in the top-left corner, a rose header with the name, a dark body, the line
+-//! picked on a lighter band with a rose bar beside it, toggles with ON / OFF, and a line at the bottom
+-//! with what the last action said. Painted on the CPU when it changes and copied onto the picture, as the
+-//! settings menu is.
++//! It is drawn as the settings menu is (`menu.rs`: its box, its dot letters, white on black, in the
++//! middle of the picture, copied onto the swap chain's buffer): the lines of text are made here, the
++//! picture of them is the settings menu's.
+ //!
+ //! The actions are the game's own (its cheat table, its wanted level, clock and weather functions),
+ //! done on the game's own thread at its next update: the engine lends the menu a function that queues
+@@ -18,11 +19,11 @@ use std::time::{Duration, Instant};
+ 
+ use windows::Win32::Graphics::Direct3D12::*;
+ use windows::Win32::Graphics::Dxgi::Common::*;
+-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_BACK, VK_DOWN, VK_F4, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP};
++use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_BACK, VK_DOWN, VK_ESCAPE, VK_F2, VK_F4, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP};
+ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+ 
+-use super::{Host, HostList, transition};
+-
++use super::aurora::{self, Painter, View};
++use super::{Host, HostList};
+ /// What the menu asks the game to do.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum Ask {
+@@ -76,60 +77,6 @@ pub fn wanted() -> bool {
+     *ON.get_or_init(|| std::env::var_os("VICTORY_LEILA_MENU").is_some_and(|v| v == "1"))
+ }
+ 
+-/// The box's sizes at a 1080-line picture, in pixels; `scale` is thousandths of that.
+-const WIDTH: u32 = 400;
+-const HEADER: u32 = 74;
+-const ROW: u32 = 36;
+-const ROWS: u32 = 10;
+-const FOOTER: u32 = 44;
+-const PAD: u32 = 18;
+-const UPLOADS: usize = 4;
+-
+-const fn size(scale: u32) -> (u32, u32) {
+-    (WIDTH * scale / 1000, (HEADER + 10 + ROWS * ROW + FOOTER) * scale / 1000)
+-}
+-
+-/// The menu's colours, as RGB.
+-const ROSE: [u8; 3] = [0xF0, 0x4A, 0x7E];
+-const VIOLET: [u8; 3] = [0x74, 0x4C, 0xF0];
+-const BODY_TOP: [u8; 3] = [0x18, 0x12, 0x22];
+-const BODY_LOW: [u8; 3] = [0x0E, 0x0B, 0x14];
+-const TEXT: [u8; 3] = [0xF4, 0xF0, 0xF8];
+-const DIM: [u8; 3] = [0x9C, 0x92, 0xAE];
+-const ON: [u8; 3] = [0x4E, 0xD8, 0x8C];
+-const OFF: [u8; 3] = [0x4A, 0x42, 0x58];
+-
+-/// A colour as the swap chain's format holds it.
+-fn pixel(format: DXGI_FORMAT, rgb: [u8; 3]) -> Option<Vec<u8>> {
+-    let [r, g, b] = rgb;
+-    Some(match format {
+-        DXGI_FORMAT_R8G8B8A8_UNORM => vec![r, g, b, 0xFF],
+-        DXGI_FORMAT_B8G8R8A8_UNORM => vec![b, g, r, 0xFF],
+-        DXGI_FORMAT_R10G10B10A2_UNORM => {
+-            let c = |v: u8| u32::from(v) * 1023 / 255;
+-            (c(r) | c(g) << 10 | c(b) << 20 | 3 << 30).to_le_bytes().to_vec()
+-        }
+-        DXGI_FORMAT_R16G16B16A16_FLOAT => {
+-            let h = |v: u8| half(f32::from(v) / 255.0);
+-            [h(r), h(g), h(b), half(1.0)].iter().flat_map(|v| v.to_le_bytes()).collect()
+-        }
+-        _ => return None,
+-    })
+-}
+-
+-/// A float in [0, 1] as a half.
+-fn half(v: f32) -> u16 {
+-    if v <= 0.0 {
+-        return 0;
+-    }
+-    let bits = v.to_bits();
+-    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+-    if exp <= 0 {
+-        return 0;
+-    }
+-    ((exp as u16) << 10) | ((bits >> 13) & 0x3ff) as u16
+-}
+-
+ /// A switch the menu keeps.
+ #[derive(Clone, Copy, PartialEq, Eq)]
+ enum Flag {
+@@ -257,7 +204,7 @@ fn keys() -> &'static Mutex<Vec<u16>> {
+     static KEYS: OnceLock<Mutex<Vec<u16>>> = OnceLock::new();
+     KEYS.get_or_init(|| {
+         let _ = std::thread::Builder::new().name("leila menu keys".into()).spawn(|| {
+-            const WATCHED: [u16; 7] = [VK_F4, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_BACK];
++            const WATCHED: [u16; 9] = [VK_F2, VK_F4, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_BACK];
+             let mut was = [false; WATCHED.len()];
+             loop {
+                 std::thread::sleep(Duration::from_millis(10));
+@@ -279,319 +226,19 @@ fn keys() -> &'static Mutex<Vec<u16>> {
+     })
+ }
+ 
+-struct Buffers {
+-    format: DXGI_FORMAT,
+-    scale: u32,
+-    pitch: u32,
+-    uploads: Vec<(ID3D12Resource, *mut u8)>,
+-    card: ID3D12Resource,
+-    turn: usize,
+-    fresh: bool,
+-    used: bool,
+-}
+-
+-// SAFETY: free-threaded resources, and memory only written under the presenter's lock.
+-unsafe impl Send for Buffers {}
+-
+-impl Buffers {
+-    fn new(host: &Host, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
+-        let (width, height) = size(scale);
+-        let pitch = (width * pixel(format, TEXT)?.len() as u32).next_multiple_of(256);
+-        let bytes = u64::from(pitch) * u64::from(height);
+-        let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
+-        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+-        let desc = D3D12_RESOURCE_DESC {
+-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+-            Width: bytes,
+-            Height: 1,
+-            DepthOrArraySize: 1,
+-            MipLevels: 1,
+-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+-            ..Default::default()
+-        };
+-        let mut card: Option<ID3D12Resource> = None;
+-        // SAFETY: plain creation of a buffer.
+-        unsafe {
+-            host.device
+-                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
+-                .ok()?;
+-        }
+-        Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false, used: false })
+-    }
+-}
+-
+-/// What is shown at a line's right.
+-#[derive(Clone, PartialEq)]
+-enum Right {
+-    Nothing,
+-    Page,
+-    Toggle(bool),
+-    /// A slider's value, with arrows while picked.
+-    Value(String),
+-    /// A readout of the game.
+-    Shown(String),
+-}
+-
+-/// What is painted: the page's title, its lines, the line picked and what the last action said.
+-#[derive(Clone, PartialEq)]
+-struct View {
+-    title: &'static str,
+-    lines: Vec<(&'static str, Right)>,
+-    at: usize,
+-    footer: Option<String>,
+-}
+-
+-/// A canvas of RGB in [0, 1], `w` by `h`.
+-struct Canvas {
+-    w: u32,
+-    h: u32,
+-    px: Vec<[f32; 3]>,
+-}
+-
+-fn rgb(c: [u8; 3]) -> [f32; 3] {
+-    c.map(|v| f32::from(v) / 255.0)
+-}
+-
+-fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+-    [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t)
+-}
+-
+-impl Canvas {
+-    fn blend(&mut self, x: i32, y: i32, c: [f32; 3], a: f32) {
+-        if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 || a <= 0.0 {
+-            return;
+-        }
+-        let p = &mut self.px[(y as u32 * self.w + x as u32) as usize];
+-        *p = mix(*p, c, a.min(1.0));
+-    }
+-
+-    /// A rectangle with corners rounded by `r`, its edges smoothed, at opacity `a`.
+-    #[allow(clippy::too_many_arguments)]
+-    fn round_rect(&mut self, x0: f32, y0: f32, w: f32, h: f32, r: f32, c: [f32; 3], a: f32) {
+-        for y in y0.floor() as i32..(y0 + h).ceil() as i32 {
+-            for x in x0.floor() as i32..(x0 + w).ceil() as i32 {
+-                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+-                let dx = (x0 + r - px).max(px - (x0 + w - r)).max(0.0);
+-                let dy = (y0 + r - py).max(py - (y0 + h - r)).max(0.0);
+-                let d = (dx * dx + dy * dy).sqrt() - r;
+-                let inside = (0.5 - d).clamp(0.0, 1.0);
+-                let edge = (x0 - px + 0.5).max(px - (x0 + w) + 0.5).max(y0 - py + 0.5).max(py - (y0 + h) + 0.5);
+-                let cover = inside * (1.0 - edge.clamp(0.0, 1.0));
+-                self.blend(x, y, c, cover * a);
+-            }
+-        }
+-    }
+-}
+-
+-/// Text drawn by Windows (anti-aliased, in the system's Segoe UI) and blended onto a canvas in the
+-/// colour given: white on black into a bitmap of the canvas's size, its grey taken as cover.
+-struct Pen {
+-    dc: windows::Win32::Graphics::Gdi::HDC,
+-    bitmap: windows::Win32::Graphics::Gdi::HBITMAP,
+-    bits: *mut u8,
+-    w: u32,
+-    h: u32,
+-}
+-
+-/// What a line of text is: where, how big and in what.
+-struct Words<'a> {
+-    text: &'a str,
+-    x: i32,
+-    y: i32,
+-    px: i32,
+-    bold: bool,
+-    colour: [f32; 3],
+-    alpha: f32,
+-    /// `x` is where it ends.
+-    right: bool,
+-}
+-
+-impl Pen {
+-    fn new(w: u32, h: u32) -> Option<Pen> {
+-        use windows::Win32::Graphics::Gdi::*;
+-        // SAFETY: a memory DC and a top-down 32-bit DIB section of that size, ours until dropped.
+-        unsafe {
+-            let dc = CreateCompatibleDC(None);
+-            if dc.is_invalid() {
+-                return None;
+-            }
+-            let info = BITMAPINFO {
+-                bmiHeader: BITMAPINFOHEADER {
+-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+-                    biWidth: w as i32,
+-                    biHeight: -(h as i32),
+-                    biPlanes: 1,
+-                    biBitCount: 32,
+-                    biCompression: BI_RGB.0,
+-                    ..Default::default()
+-                },
+-                ..Default::default()
+-            };
+-            let mut bits = std::ptr::null_mut();
+-            let Ok(bitmap) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
+-                let _ = DeleteDC(dc);
+-                return None;
+-            };
+-            SelectObject(dc, bitmap.into());
+-            SetBkMode(dc, TRANSPARENT);
+-            SetTextColor(dc, windows::Win32::Foundation::COLORREF(0x00FF_FFFF));
+-            Some(Pen { dc, bitmap, bits: bits.cast(), w, h })
+-        }
+-    }
+-
+-    /// Writes `words` onto `canvas`; gives their width.
+-    fn write(&self, canvas: &mut Canvas, words: Words) -> i32 {
+-        use windows::Win32::Graphics::Gdi::*;
+-        let wide: Vec<u16> = words.text.encode_utf16().collect();
+-        let face: Vec<u16> = if words.bold { "Segoe UI Semibold" } else { "Segoe UI" }.encode_utf16().chain(Some(0)).collect();
+-        // SAFETY: our DC and bitmap; the font is made, used and deleted here.
+-        unsafe {
+-            let font = CreateFontW(
+-                -words.px,
+-                0,
+-                0,
+-                0,
+-                if words.bold { 600 } else { 400 },
+-                0,
+-                0,
+-                0,
+-                DEFAULT_CHARSET,
+-                OUT_DEFAULT_PRECIS,
+-                CLIP_DEFAULT_PRECIS,
+-                ANTIALIASED_QUALITY,
+-                0,
+-                windows::core::PCWSTR(face.as_ptr()),
+-            );
+-            let old = SelectObject(self.dc, font.into());
+-            let mut extent = windows::Win32::Foundation::SIZE::default();
+-            let _ = GetTextExtentPoint32W(self.dc, &wide, &mut extent);
+-            let x = if words.right { words.x - extent.cx } else { words.x };
+-            std::ptr::write_bytes(self.bits, 0, (self.w * self.h * 4) as usize);
+-            let _ = TextOutW(self.dc, x, words.y, &wide);
+-            let _ = GdiFlush();
+-            let pixels = std::slice::from_raw_parts(self.bits, (self.w * self.h * 4) as usize);
+-            let (y0, y1) = (words.y.max(0) as u32, ((words.y + words.px * 2).max(0) as u32).min(self.h));
+-            let (x0, x1) = (x.max(0) as u32, ((x + extent.cx + 2).max(0) as u32).min(self.w));
+-            for py in y0..y1 {
+-                for qx in x0..x1 {
+-                    let i = ((py * self.w + qx) * 4) as usize;
+-                    let cover = f32::from(pixels[i + 1]) / 255.0;
+-                    canvas.blend(qx as i32, py as i32, words.colour, cover * words.alpha);
+-                }
+-            }
+-            SelectObject(self.dc, old);
+-            let _ = DeleteObject(font.into());
+-            extent.cx
+-        }
+-    }
+-}
+-
+-impl Drop for Pen {
+-    fn drop(&mut self) {
+-        // SAFETY: ours, made in `new`.
+-        unsafe {
+-            let _ = windows::Win32::Graphics::Gdi::DeleteObject(self.bitmap.into());
+-            let _ = windows::Win32::Graphics::Gdi::DeleteDC(self.dc);
+-        }
+-    }
++/// A text as the panel's font has its letters: a dash for what is not plain ASCII, the first one
++/// capital.
++fn plain(text: &str) -> String {
++    let mut s: String = text.chars().map(|c| if c.is_ascii() && !c.is_ascii_control() { c } else { '-' }).collect();
++    s.get_mut(..1).map(str::make_ascii_uppercase);
++    s
+ }
+-
+-/// The box painted in the format's bytes, `pitch` bytes a row; `scale` in thousandths of 1080 lines.
+-fn paint(view: &View, format: DXGI_FORMAT, scale: u32, pitch: usize) -> Option<Vec<u8>> {
+-    let (w, h) = size(scale);
+-    let bytes = pixel(format, TEXT)?.len();
+-    let k = scale as f32 / 1000.0;
+-    let s = |v: u32| (v as f32 * k) as i32;
+-    let mut c = Canvas { w, h, px: vec![rgb(BODY_LOW); (w * h) as usize] };
+-    // Body: a dark gradient top to bottom.
+-    for y in 0..h {
+-        let row = mix(rgb(BODY_TOP), rgb(BODY_LOW), y as f32 / h as f32);
+-        for x in 0..w {
+-            c.px[(y * w + x) as usize] = row;
+-        }
+-    }
+-    // Header: rose into violet, left to right, a light sheen on its top half.
+-    let header = (s(HEADER) as u32).min(h);
+-    for y in 0..header {
+-        let sheen = (1.0 - y as f32 / header as f32 * 2.0).max(0.0) * 0.12;
+-        for x in 0..w {
+-            let p = mix(rgb(ROSE), rgb(VIOLET), x as f32 / w as f32);
+-            c.px[(y * w + x) as usize] = mix(p, [1.0; 3], sheen);
+-        }
+-    }
+-    let pen = Pen::new(w, h)?;
+-    let white = [1.0; 3];
+-    let say = |c: &mut Canvas, text: &str, x: i32, y: i32, px: i32, bold: bool, colour: [f32; 3], alpha: f32, right: bool| {
+-        pen.write(c, Words { text, x, y, px, bold, colour, alpha, right })
+-    };
+-    say(&mut c, "Leila", s(PAD), s(13), s(34), true, white, 1.0, false);
+-    if view.title != "Leila" {
+-        say(&mut c, view.title, s(WIDTH - PAD), s(22), s(19), true, white, 0.95, true);
+-    }
+-    // Lines.
+-    let top = header as i32 + s(10);
+-    let first = view.at.saturating_sub(ROWS as usize - 1);
+-    for (n, (label, right_side)) in view.lines.iter().enumerate().skip(first).take(ROWS as usize) {
+-        let y = top + (n - first) as i32 * s(ROW);
+-        let picked = n == view.at;
+-        if picked {
+-            // A glow band, strongest on the left, and the rose bar.
+-            for yy in y..y + s(ROW) {
+-                for x in 0..w as i32 {
+-                    c.blend(x, yy, rgb(ROSE), 0.30 * (1.0 - x as f32 / w as f32) + 0.06);
+-                }
+-            }
+-            c.round_rect(s(6) as f32, (y + s(7)) as f32, s(4) as f32, (s(ROW) - s(14)) as f32, s(2) as f32, rgb(ROSE), 1.0);
+-        }
+-        let colour = if picked { rgb(TEXT) } else { rgb(DIM) };
+-        say(&mut c, label, s(PAD + 8), y + s(7), s(18), picked, colour, 1.0, false);
+-        let right = s(WIDTH - PAD);
+-        match right_side {
+-            Right::Toggle(on) => {
+-                let (pw, ph) = (s(46) as f32, s(22) as f32);
+-                c.round_rect(right as f32 - pw, (y + s(7)) as f32, pw, ph, ph / 2.0, if *on { rgb(ON) } else { rgb(OFF) }, 1.0);
+-                let tag = if *on { "ON" } else { "OFF" };
+-                let ink = if *on { rgb(BODY_LOW) } else { rgb(DIM) };
+-                say(&mut c, tag, right - s(if *on { 14 } else { 11 }), y + s(10), s(12), true, ink, 1.0, true);
+-            }
+-            Right::Page => {
+-                say(&mut c, "\u{203a}", right, y + s(2), s(26), false, colour, 1.0, true);
+-            }
+-            Right::Value(v) => {
+-                if picked {
+-                    say(&mut c, "\u{203a}", right, y + s(4), s(22), false, rgb(ROSE), 1.0, true);
+-                    let width = say(&mut c, v, right - s(16), y + s(8), s(16), true, rgb(TEXT), 1.0, true);
+-                    say(&mut c, "\u{2039}", right - s(24) - width, y + s(4), s(22), false, rgb(ROSE), 1.0, true);
+-                } else {
+-                    say(&mut c, v, right, y + s(8), s(16), false, rgb(DIM), 1.0, true);
+-                }
+-            }
+-            Right::Shown(v) => {
+-                say(&mut c, v, right, y + s(8), s(16), true, rgb(TEXT), 1.0, true);
+-            }
+-            Right::Nothing => {}
+-        }
+-    }
+-    // Footer: what the last action said, for a few seconds after it.
+-    if let Some(footer) = &view.footer {
+-        let foot = top + ROWS as i32 * s(ROW) + s(6);
+-        let span = (w as i32 - 2 * s(PAD)).max(1);
+-        for x in s(PAD)..(w as i32 - s(PAD)) {
+-            c.blend(x, foot, mix(rgb(ROSE), rgb(VIOLET), (x - s(PAD)) as f32 / span as f32), 0.7);
+-        }
+-        say(&mut c, footer, s(PAD), foot + s(11), s(15), false, rgb(DIM), 1.0, false);
+-    }
+-    // In the format's bytes.
+-    let mut out = vec![0u8; pitch * h as usize];
+-    for y in 0..h {
+-        for x in 0..w {
+-            let p = c.px[(y * w + x) as usize].map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+-            let at = y as usize * pitch + x as usize * bytes;
+-            out[at..at + bytes].copy_from_slice(&pixel(format, p)?);
+-        }
+-    }
+-    Some(out)
++/// What the menu does with a key: nothing, or it opens or closes.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Shown {
++    Same,
++    Open,
++    Closed,
+ }
+ 
+ /// The menu of a presenter.
+@@ -606,9 +253,7 @@ pub(super) struct Leila {
+     weather: usize,
+     /// The last action's words and when they changed: shown for a few seconds.
+     said: (String, Option<Instant>),
+-    painted: Option<View>,
+-    buffers: Option<Buffers>,
+-    failed: bool,
++    painter: Painter,
+ }
+ 
+ /// How long what an action said is shown.
+@@ -617,7 +262,7 @@ const SAID_FOR: Duration = Duration::from_secs(4);
+ impl Leila {
+     pub(super) fn new() -> Leila {
+         if wanted() {
+-            // F4 must be seen while the menu is closed.
++            // F2 and F4 must be seen while the menu is closed.
+             let _ = keys();
+         }
+         Leila {
+@@ -630,9 +275,7 @@ impl Leila {
+             hour: 12,
+             weather: 0,
+             said: (String::new(), None),
+-            painted: None,
+-            buffers: None,
+-            failed: false,
++            painter: Painter::new(),
+         }
+     }
+ 
+@@ -667,15 +310,11 @@ impl Leila {
+     }
+ 
+     fn readout(status: &Status, what: Readout) -> String {
+-        let dash = || "\u{2014}".to_owned();
++        let dash = || "-".to_owned();
+         match what {
+             Readout::Position => status.position.map_or_else(dash, |p| format!("{:.0}, {:.0}, {:.0}", p[0], p[1], p[2])),
+             Readout::Clock => status.clock.map_or_else(dash, |(h, m)| format!("{h:02}:{m:02}")),
+-            Readout::Weather => status.weather.as_ref().map_or_else(dash, |w| {
+-                let w = w.to_ascii_lowercase();
+-                let mut c = w.chars();
+-                c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+-            }),
++            Readout::Weather => status.weather.clone().unwrap_or_else(dash),
+             Readout::Wanted => status.wanted.map_or_else(dash, |w| w.to_string()),
+             Readout::Fps => {
+                 let fps = f64::from(super::METER_FPS_TENTHS.load(Ordering::Relaxed)) / 10.0;
+@@ -684,40 +323,73 @@ impl Leila {
+         }
+     }
+ 
+-    fn view(&mut self) -> View {
+-        let (title, lines) = PAGES[self.page];
+-        // What the last action said, while it is new.
++    /// Flips a switch and tells the game.
++    fn flip(&mut self, flag: Flag) {
++        match flag {
++            Flag::NeverWanted => {
++                self.never_wanted = !self.never_wanted;
++                Self::ask(Ask::NeverWanted(self.never_wanted));
++            }
++            Flag::ClockPaused => {
++                self.clock_paused = !self.clock_paused;
++                Self::ask(Ask::ClockPaused(self.clock_paused));
++            }
++            Flag::Fps => {
++                let on = super::menu::fps_line_on();
++                on.store(!on.load(Ordering::Relaxed), Ordering::Relaxed);
++            }
++        }
++    }
++
++    /// What the last action said, while it is new.
++    fn said(&mut self) -> Option<String> {
+         if let Some(a) = ACTIONS.get() {
+             let last = (a.last)();
+             if last != self.said.0 {
+                 self.said = (last, Some(Instant::now()));
+             }
+         }
+-        let footer = match self.said {
+-            (ref text, Some(when)) if !text.is_empty() && when.elapsed() < SAID_FOR => {
+-                let mut c = text.chars();
+-                Some(c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default())
+-            }
++        match self.said {
++            (ref text, Some(when)) if !text.is_empty() && when.elapsed() < SAID_FOR => Some(text.clone()),
+             _ => None,
+-        };
++        }
++    }
++
++    /// What the panel shows, laid out as the trainer's was: the name in the aurora's colours and the page
++    /// after it, the keys that open it in a cap, a line under the title, the page's lines (the one picked
++    /// on its band, a slider's value between arrows, a switch as a pill, a readout on the right), a note
++    /// (what the last action said) and the keys in the footer.
++    fn view(&mut self) -> View {
++        let (page, lines) = PAGES[self.page];
++        let main = self.page == 0;
+         let status = if lines.iter().any(|l| matches!(l, Line::Show(..))) { Self::status() } else { Status::default() };
++        let items = lines
++            .iter()
++            .enumerate()
++            .map(|(n, line)| {
++                let picked = n == self.at;
++                let (text, detail, state) = match *line {
++                    Line::Page(label, _) => (label, "\u{4}".to_owned(), None),
++                    Line::Do(label, _) => (label, String::new(), None),
++                    Line::Toggle(label, f) => (label, String::new(), Some(self.flag(f))),
++                    Line::Slider(label, s) => (label, if picked { format!("\u{3} {} \u{4}", self.slider(s)) } else { self.slider(s) }, None),
++                    Line::Show(label, r) => (label, plain(&Self::readout(&status, r)), None),
++                };
++                aurora::Line::Item { text: text.to_owned(), detail, state, picked }
++            })
++            .collect();
+         View {
+-            title,
+-            lines: lines
+-                .iter()
+-                .map(|l| match *l {
+-                    Line::Page(label, _) => (label, Right::Page),
+-                    Line::Do(label, _) => (label, Right::Nothing),
+-                    Line::Toggle(label, f) => (label, Right::Toggle(self.flag(f))),
+-                    Line::Slider(label, s) => (label, Right::Value(self.slider(s))),
+-                    Line::Show(label, r) => (label, Right::Shown(Self::readout(&status, r))),
+-                })
+-                .collect(),
+-            at: self.at,
+-            footer,
++            name: "Leila".to_owned(),
++            title: String::new(),
++            cap: "F2 / F4".to_owned(),
++            subtitle: if main { "Pick a page".to_owned() } else { format!("Leila / {page}") },
++            lines: items,
++            note: self.said().map(|s| plain(&s)).unwrap_or_default(),
++            keys: [("\u{1}\u{2}", "Pick"), ("\u{3}\u{4}", "Change"), ("Enter", "Do it"), ("Esc", if main { "Close" } else { "Back" })]
++                .map(|(k, w)| (k.to_owned(), w.to_owned()))
++                .to_vec(),
+         }
+     }
+-
+     /// Left (-1) or Right (+1) on a slider: its value moved and the game asked at once.
+     fn slide(&mut self, slider: Slider, by: i32) {
+         match slider {
+@@ -748,184 +420,203 @@ impl Leila {
+         (self.page, self.at) = (page, 0);
+     }
+ 
++    /// One key pressed, `open` being whether the menu is shown: what it does to the menu. F2 and F4 open
++    /// and close it; Up and Down pick a line (round the ends); Left and Right change a slider or switch;
++    /// Enter does the line (opens a page, does an action, steps a slider up, flips a switch); Esc and
++    /// Backspace go back a page, and close it on the first.
++    fn press(&mut self, vk: u16, open: bool) -> Shown {
++        if vk == VK_F2 || vk == VK_F4 {
++            return if open { Shown::Closed } else { Shown::Open };
++        }
++        if !open {
++            return Shown::Same;
++        }
++        let lines = PAGES[self.page].1;
++        let line = lines[self.at];
++        match vk {
++            VK_UP => self.at = (self.at + lines.len() - 1) % lines.len(),
++            VK_DOWN => self.at = (self.at + 1) % lines.len(),
++            VK_LEFT | VK_RIGHT => match line {
++                Line::Slider(_, s) => self.slide(s, if vk == VK_LEFT { -1 } else { 1 }),
++                Line::Toggle(_, f) => self.flip(f),
++                _ => {}
++            },
++            VK_ESCAPE | VK_BACK => match self.back.pop() {
++                Some((page, at)) => (self.page, self.at) = (page, at),
++                None => return Shown::Closed,
++            },
++            VK_RETURN => match line {
++                Line::Page(_, to) => self.enter(to),
++                Line::Do(_, ask) => Self::ask(ask),
++                Line::Slider(_, s) => self.slide(s, 1),
++                Line::Toggle(_, f) => self.flip(f),
++                Line::Show(..) => {}
++            },
++            _ => {}
++        }
++        Shown::Same
++    }
++
+     /// Keys taken once a frame.
+     pub(super) fn frame(&mut self) {
+         if !wanted() {
+             return;
+         }
+         let pressed = std::mem::take(&mut *keys().lock().unwrap_or_else(|e| e.into_inner()));
++        // F1 shown over it: the settings menu has the place.
++        if crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) {
++            crate::LEILA_MENU_OPEN.store(false, Ordering::Relaxed);
++        }
+         for vk in pressed {
+-            let open = Self::open();
+-            if vk == VK_F4 {
+-                crate::LEILA_MENU_OPEN.store(!open, Ordering::Relaxed);
+-                continue;
+-            }
+-            if !open {
+-                continue;
+-            }
+-            let lines = PAGES[self.page].1;
+-            let line = lines[self.at];
+-            match vk {
+-                VK_UP => self.at = (self.at + lines.len() - 1) % lines.len(),
+-                VK_DOWN => self.at = (self.at + 1) % lines.len(),
+-                VK_LEFT | VK_RIGHT => {
+-                    if let Line::Slider(_, s) = line {
+-                        self.slide(s, if vk == VK_LEFT { -1 } else { 1 });
+-                    }
++            match self.press(vk, Self::open()) {
++                Shown::Same => {}
++                Shown::Open => {
++                    // Opened over F1's menu: that one closes.
++                    crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed);
++                    crate::LEILA_MENU_OPEN.store(true, Ordering::Relaxed);
+                 }
+-                VK_BACK => match self.back.pop() {
+-                    Some((page, at)) => (self.page, self.at) = (page, at),
+-                    None => crate::LEILA_MENU_OPEN.store(false, Ordering::Relaxed),
+-                },
+-                VK_RETURN => match line {
+-                    Line::Page(_, to) => self.enter(to),
+-                    Line::Do(_, ask) => Self::ask(ask),
+-                    Line::Slider(_, s) => self.slide(s, 0),
+-                    Line::Toggle(_, f) => match f {
+-                        Flag::NeverWanted => {
+-                            self.never_wanted = !self.never_wanted;
+-                            Self::ask(Ask::NeverWanted(self.never_wanted));
+-                        }
+-                        Flag::ClockPaused => {
+-                            self.clock_paused = !self.clock_paused;
+-                            Self::ask(Ask::ClockPaused(self.clock_paused));
+-                        }
+-                        Flag::Fps => {
+-                            let on = super::menu::fps_line_on();
+-                            on.store(!on.load(Ordering::Relaxed), Ordering::Relaxed);
+-                        }
+-                    },
+-                    Line::Show(..) => {}
+-                },
+-                _ => {}
++                Shown::Closed => crate::LEILA_MENU_OPEN.store(false, Ordering::Relaxed),
+             }
+         }
+     }
+ 
+-    pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) {
+-        if self.failed || !wanted() || !Self::open() {
++    /// Records the copy of the panel onto `back` (in the copy-destination state), on the left of the
++    /// picture.
++    pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, size: (u32, u32), format: DXGI_FORMAT) {
++        if !wanted() || !Self::open() {
+             return;
+         }
+-        #[cfg(feature = "diagnostics")]
+-        let _ours = crate::replay::record::unrecorded();
+-        let scale = (height * 1000 / 1080).clamp(600, 3000);
+-        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
+-            std::mem::forget(self.buffers.take());
+-            self.buffers = Buffers::new(host, format, scale);
+-            self.failed = self.buffers.is_none();
+-            self.painted = None;
+-        }
+         let view = self.view();
+-        let Some(buffers) = &mut self.buffers else { return };
+-        if self.painted.as_ref() != Some(&view) {
+-            let Some(picture) = paint(&view, format, scale, buffers.pitch as usize) else {
+-                self.failed = true;
+-                return;
+-            };
+-            buffers.turn = (buffers.turn + 1) % UPLOADS;
+-            // SAFETY: a mapped upload buffer of the picture's size, which the card read frames ago.
+-            unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), buffers.uploads[buffers.turn].1, picture.len()) };
+-            buffers.fresh = true;
+-            self.painted = Some(view);
+-        }
+-        let (w, h) = size(scale);
+-        let margin = 24 * scale / 1000;
+-        let (w, h) = (w.min(width.saturating_sub(margin)), h.min(height.saturating_sub(margin)));
+-        let list = &list.list;
+-        // SAFETY: an open list and live resources; the box lies within both.
+-        unsafe {
+-            if std::mem::take(&mut buffers.fresh) {
+-                if std::mem::replace(&mut buffers.used, true) {
+-                    list.ResourceBarrier(&[transition(&buffers.card, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+-                }
+-                list.CopyResource(&buffers.card, &buffers.uploads[buffers.turn].0);
+-                list.ResourceBarrier(&[transition(&buffers.card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+-            }
+-            let from = D3D12_TEXTURE_COPY_LOCATION {
+-                pResource: std::mem::transmute_copy(&buffers.card),
+-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+-                        Offset: 0,
+-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: size(scale).0, Height: size(scale).1, Depth: 1, RowPitch: buffers.pitch },
+-                    },
+-                },
+-            };
+-            let to = D3D12_TEXTURE_COPY_LOCATION {
+-                pResource: std::mem::transmute_copy(back),
+-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+-            };
+-            let part = D3D12_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
+-            list.CopyTextureRegion(&to, margin, margin, 0, &from, Some(&part));
+-        }
++        self.painter.draw(host, list, back, size, format, view);
+     }
+ }
+-
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
+-    /// Every page a line opens is there, every line fits, and a view paints in each format.
++    fn menu() -> Leila {
++        Leila::new()
++    }
++
++    /// The items of a view, as (text, detail, state, picked).
++    fn items(view: &View) -> Vec<(String, String, Option<bool>, bool)> {
++        view.lines
++            .iter()
++            .map(|l| {
++                let aurora::Line::Item { text, detail, state, picked } = l;
++                (text.clone(), detail.clone(), *state, *picked)
++            })
++            .collect()
++    }
++
++    /// Every page a line opens is there, every line fits the panel, exactly the line picked is picked,
++    /// and every page paints.
+     #[test]
+     fn pages_hold_together_and_paint() {
+-        for (_, lines) in PAGES {
+-            assert!(lines.len() <= ROWS as usize);
++        let mut leila = menu();
++        for (page, (_, lines)) in PAGES.iter().enumerate() {
+             for l in *lines {
+                 assert!(l.label().len() <= 26, "{}", l.label());
+                 if let Line::Page(_, to) = l {
+                     assert!(*to < PAGES.len());
+                 }
+             }
++            leila.page = page;
++            for at in 0..lines.len() {
++                leila.at = at;
++                let view = leila.view();
++                let shown = items(&view);
++                assert_eq!(shown.len(), lines.len());
++                assert_eq!(shown.iter().filter(|i| i.3).count(), 1);
++                assert!(shown[at].3);
++                assert_eq!(view.keys.last().map(|k| k.1.as_str()), Some(if page == 0 { "Close" } else { "Back" }));
++                let painted = aurora::paint_for_test(&view);
++                assert!(painted.0 > 0 && painted.1 > 0);
++            }
+         }
+-        let view = View {
+-            title: "Player",
+-            lines: vec![("Heal", Right::Nothing), ("Wanted level", Right::Value("2".into())), ("Never wanted", Right::Toggle(true)), ("Time", Right::Shown("12:00".into()))],
+-            at: 1,
+-            footer: Some("Wanted level 2".into()),
+-        };
+-        for format in [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT] {
+-            let (w, h) = size(1000);
+-            let bytes = pixel(format, TEXT).unwrap().len();
+-            let pitch = (w as usize * bytes).next_multiple_of(256);
+-            let out = paint(&view, format, 1000, pitch).unwrap();
+-            assert_eq!(out.len(), pitch * h as usize);
+-        }
+-        assert_eq!(half(1.0), 0x3C00);
+     }
+-    /// A preview of the menu as a picture (`cargo test -p victory-gpu leila_preview -- --ignored`), written
+-    /// where `VICTORY_LEILA_PREVIEW` says, as a BMP.
++
++    /// The trainer's rows: a page with its arrow, a slider's value between arrows while it is picked, a
++    /// switch as a pill, a readout on the right, and the title in the aurora's name and the page.
++    #[test]
++    fn the_rows_are_the_trainers() {
++        let mut leila = menu();
++        let view = leila.view();
++        assert_eq!((view.name.as_str(), view.title.as_str(), view.cap.as_str()), ("Leila", "", "F2 / F4"));
++        assert_eq!(items(&view)[0], ("Player".to_owned(), "\u{4}".to_owned(), None, true));
++        assert!(view.note.is_empty());
++        leila.page = WORLD;
++        leila.at = 0;
++        let view = leila.view();
++        assert_eq!((view.title.as_str(), view.subtitle.as_str()), ("", "Leila / World"));
++        let shown = items(&view);
++        assert_eq!(shown[0], ("Hour".to_owned(), "\u{3} 12:00 \u{4}".to_owned(), None, true));
++        assert_eq!(shown[5], ("Freeze time".to_owned(), String::new(), Some(false), false));
++        assert_eq!(shown[6], ("Weather".to_owned(), "Extra sunny".to_owned(), None, false));
++        leila.page = 5;
++        leila.at = 1;
++        let shown = items(&leila.view());
++        assert_eq!(shown[1], ("Time".to_owned(), "-".to_owned(), None, true));
++        assert_eq!(plain("done \u{2014} ok"), "Done - ok");
++    }
++
++    /// Up and Down pick round the ends, Right and Left change a slider, Enter opens a page, Esc goes back
++    /// and closes on the first page, F2 and F4 open and close.
+     #[test]
+-    #[ignore]
+-    fn leila_preview() {
+-        let Some(path) = std::env::var_os("VICTORY_LEILA_PREVIEW") else { return };
+-        let lines = vec![
+-            ("Heal and armour", Right::Nothing),
+-            ("Wanted level", Right::Value("2".into())),
+-            ("Clear wanted level", Right::Nothing),
+-            ("Never wanted", Right::Toggle(true)),
+-        ];
+-        let view = View { title: "Player", lines, at: 1, footer: Some("Wanted level 2".into()) };
+-        let (w, h) = size(1000);
+-        let pitch = (w as usize * 4).next_multiple_of(256);
+-        let out = paint(&view, DXGI_FORMAT_B8G8R8A8_UNORM, 1000, pitch).unwrap();
+-        let mut bmp = Vec::new();
+-        let row = w as usize * 4;
+-        let size = 54 + row * h as usize;
+-        bmp.extend_from_slice(b"BM");
+-        bmp.extend_from_slice(&(size as u32).to_le_bytes());
+-        bmp.extend_from_slice(&[0; 4]);
+-        bmp.extend_from_slice(&54u32.to_le_bytes());
+-        bmp.extend_from_slice(&40u32.to_le_bytes());
+-        bmp.extend_from_slice(&(w as i32).to_le_bytes());
+-        bmp.extend_from_slice(&(-(h as i32)).to_le_bytes());
+-        bmp.extend_from_slice(&1u16.to_le_bytes());
+-        bmp.extend_from_slice(&32u16.to_le_bytes());
+-        bmp.extend_from_slice(&[0; 24]);
+-        for y in 0..h as usize {
+-            bmp.extend_from_slice(&out[y * pitch..y * pitch + row]);
+-        }
+-        std::fs::write(path, bmp).unwrap();
++    fn keys_move_change_and_close() {
++        let mut leila = menu();
++        // Closed: only F2 and F4 do anything.
++        assert_eq!(leila.press(VK_DOWN, false), Shown::Same);
++        assert_eq!(leila.at, 0);
++        assert_eq!(leila.press(VK_F2, false), Shown::Open);
++        assert_eq!(leila.press(VK_F4, false), Shown::Open);
++        assert_eq!(leila.press(VK_F2, true), Shown::Closed);
++        assert_eq!(leila.press(VK_F4, true), Shown::Closed);
++        // Round the ends.
++        let n = PAGES[0].1.len();
++        assert_eq!(leila.press(VK_UP, true), Shown::Same);
++        assert_eq!(leila.at, n - 1);
++        assert_eq!(leila.press(VK_DOWN, true), Shown::Same);
++        assert_eq!(leila.at, 0);
++        // Enter on Player, then Down to Wanted level: Right and Left change it, within 0 to 5.
++        leila.press(VK_RETURN, true);
++        assert_eq!(leila.page, PLAYER);
++        leila.press(VK_DOWN, true);
++        for _ in 0..7 {
++            leila.press(VK_RIGHT, true);
++        }
++        assert_eq!(leila.wanted, 5);
++        leila.press(VK_LEFT, true);
++        assert_eq!(leila.wanted, 4);
++        assert_eq!(items(&leila.view())[1].1, "\u{3} 4 \u{4}");
++        // Left and Right on an action do nothing; Enter on a switch flips it.
++        leila.press(VK_DOWN, true);
++        leila.press(VK_RIGHT, true);
++        leila.press(VK_DOWN, true);
++        assert!(!leila.never_wanted);
++        leila.press(VK_RETURN, true);
++        assert!(leila.never_wanted);
++        assert_eq!(items(&leila.view())[3].2, Some(true));
++        leila.press(VK_LEFT, true);
++        assert!(!leila.never_wanted);
++        // Esc goes back to the line it came from, and closes on the first page; so does Backspace.
++        assert_eq!(leila.press(VK_ESCAPE, true), Shown::Same);
++        assert_eq!((leila.page, leila.at), (0, 0));
++        assert_eq!(leila.press(VK_ESCAPE, true), Shown::Closed);
++        leila.press(VK_RETURN, true);
++        assert_eq!(leila.press(VK_BACK, true), Shown::Same);
++        assert_eq!(leila.press(VK_BACK, true), Shown::Closed);
+     }
+ 
+-}
++    /// Weather and the hour go round.
++    #[test]
++    fn sliders_go_round() {
++        let mut leila = menu();
++        leila.slide(Slider::Hour, 13);
++        assert_eq!(leila.hour, 1);
++        leila.slide(Slider::Hour, -2);
++        assert_eq!(leila.hour, 23);
++        leila.slide(Slider::Weather, -1);
++        assert_eq!(leila.weather, WEATHERS.len() - 1);
++    }
++}
+\ No newline at end of file
+diff --git a/crates/victory-gpu/src/host/menu.rs b/crates/victory-gpu/src/host/menu.rs
+index d245926e..93691629 100644
+--- a/crates/victory-gpu/src/host/menu.rs
++++ b/crates/victory-gpu/src/host/menu.rs
+@@ -984,6 +984,10 @@ impl Menu {
+             }
+             if vk == VK_F1 || (open && vk == VK_ESCAPE) {
+                 crate::SETTINGS_MENU_OPEN.store(!open && vk == VK_F1, Ordering::Relaxed);
++                // Leila: F1 shown closes Leila's mod menu (they take the same place).
++                if !open && vk == VK_F1 {
++                    crate::LEILA_MENU_OPEN.store(false, Ordering::Relaxed);
++                }
+                 self.note.clear();
+                 self.picking = false;
+                 self.binds = None;
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index 4364aee7..3d18f47f 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -131,6 +131,8 @@ mod texback;
+ pub use host::on_failure;
+ /// Leila's mod menu: what the engine lends it.
+ #[cfg(windows)]
++/// Leila's mod menu: the title's font, found in its image, for the menu to write in.
++pub use host::aurora::install_font as install_leila_font;
+ pub use host::leila::{Actions as LeilaActions, Ask as LeilaAsk, Status as LeilaStatus, provide as provide_leila_actions};
+ /// Reserves the address space for memory shaders read by address; call it
+ /// first thing, before the process's other allocations can fill [4 GiB, 2^37).
+diff --git a/crates/victory-hle/src/lib.rs b/crates/victory-hle/src/lib.rs
+index 73b8456d..656a4994 100644
+--- a/crates/victory-hle/src/lib.rs
++++ b/crates/victory-hle/src/lib.rs
+@@ -17,7 +17,7 @@ mod image_watch;
+ pub use victory_gpu::frame_phase;
+ /// Leila's mod menu: what the engine lends it.
+ #[cfg(windows)]
+-pub use victory_gpu::{LeilaActions, LeilaAsk, LeilaStatus, provide_leila_actions};
++pub use victory_gpu::{LeilaActions, LeilaAsk, LeilaStatus, install_leila_font, provide_leila_actions};
+ pub use victory_gpu::frames_begun;
+ 
+ pub mod modules;

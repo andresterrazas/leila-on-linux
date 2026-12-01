@@ -1,0 +1,463 @@
+From 955d562c9f4914fe83c2e95cabe44335b612e69b Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 00:38:21 +0000
+Subject: [PATCH 077/156] Leila: a texture's slot keeps what it showed until
+ its first upload has run (VICTORY_SHOW_UPLOADED, on)
+
+A slot made at once with a texture the title fills was shown even when that texture's first upload from title memory was in no submission yet (miranda counted 40 to 60 such textures at any moment, in every run). Draws read such a slot by index and found whatever the texture's memory held: zeros (a black face), or, with the texture pool, the last texture's bytes in a reused block (speckled walls, a green-tinted opening title).
+
+Now each host copy records the submission that carries its first upload (`HostTexture::uploaded_in`, `u64::MAX` none yet, 0 done and waited for on a queue of its own): stamped in the prelude (`prelude_uploads`, `VICTORY_PRELUDE_UPLOADS=1`), when the submission is sent for a list-recorded upload (`texture.rs record_upload`, `defer_host`), and when an upload-ahead copy completes (`texture/ahead.rs finish`). A slot (`HostHeap::mirror`) whose texture the title fills (`HostTexture::filled`), that the card does not write (`texture::host_wrote`), that is not an alias of another texture the host writes (`resource::is_aliased`), and whose upload has not run, keeps what it showed or the neutral texture, as `VICTORY_SHOW_NEW_LATER` holds new textures (same `NEW_PENDING` and `FLIPS`). `check_shown_early`, at each submission after the lists' steps, turns the slots of a copy whose upload is now stamped into flips after that submission has finished; after 600 submissions with no stamp (`UPLOAD_GIVE_UP`, about a second) the slots are shown anyway, as before, and the first 24 such textures (then every 512th) are named in the log. At most 20,000 copies are held at once; past that a slot is shown at once, as before.
+
+How it fits patches 0056 and 0067: those decide whether a slot that has never had a host texture may get one over the room line and what it is charged (`room_for_first_upload`, `first_upload_charge`, the frame-generation hard limit). This one starts after that: a slot with no host texture (refused for room) has no copy and is not touched; a host texture that was admitted is kept from being shown before the upload that fills it has run. The two do not share state.
+
+`VICTORY_SHOW_UPLOADED=0` turns it off (slots made at once, as before). The line `slots held until their texture's first upload had run` comes every second while any slot is held (held, shown after the upload, shown anyway, textures waiting, since the start). Not part of the translation: the shader cache is not touched by this patch.
+
+Ported from miranda (OBERON-gg/miranda, GPL-3.0), commit a1cf47c "hold a texture's slot until its first upload has run" (upstream's #1793); the bound on held copies, the use of this tree's `kin` / `keep_shown` for what a held slot keeps, and the tests are Leila's. Miranda's note that the pool must be on is met: the play settings have `VICTORY_TEXTURE_POOL=1`.
+
+Expected: no half-written or stale-block textures on slots shown early; some textures appear a submission or two later than before (the neutral texture meanwhile).
+
+Unverified in game: whether black faces change (they may also be slots with no host texture at all, which this does not touch), how many held slots are shown anyway after 600 submissions, and the effect on how soon textures show with the pool and upload-ahead.
+
+Tests: the_switch_is_on_unless_it_is_zero, a_held_slot_waits_for_its_upload_and_gives_up_after_a_while, an_upload_has_run_when_its_submission_has_finished.
+---
+ crates/victory-gpu/src/descriptor/host.rs | 267 +++++++++++++++++++++-
+ crates/victory-gpu/src/host.rs            |   9 +-
+ crates/victory-gpu/src/resource.rs        |  25 ++
+ crates/victory-gpu/src/texture.rs         |   7 +
+ crates/victory-gpu/src/texture/ahead.rs   |   2 +
+ 5 files changed, 307 insertions(+), 3 deletions(-)
+
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 58e17255..03a55722 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -1551,6 +1551,180 @@ impl TextureQueue {
+ /// write (in all, and the most). ([`TextureQueue::note_served`].)
+ pub(crate) static SERVED: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+ 
++/// Whether a slot of a texture the title fills whose first upload from title
++/// memory has not run on the card keeps what it showed (or the neutral
++/// texture) until the submission carrying that upload has finished, as
++/// [`show_new_later`] holds new textures (`VICTORY_SHOW_UPLOADED=0`: made at
++/// once, as before).
++///
++/// A slot made at once with such a texture is read by draws by index, which
++/// find whatever its memory held: zeros (a black face), or with the texture
++/// pool the last texture's bytes in a reused block (speckled walls, a green
++/// tinted opening title). Counted at each submission in miranda's runs:
++/// 40 to 60 textures at any moment were shown before their first upload was
++/// in a submission.
++///
++/// It sits beside the first host textures admitted over the room line
++/// (`crate::resource::first_upload_over_hard_limit`, `crate::draw`
++/// `room_for_first_upload`): those decide whether a slot gets a host texture
++/// and the upload that fills it; this one only keeps the slot from showing it
++/// before the upload has run. A slot with no host texture (refused for room)
++/// is not touched: there is nothing to hold.
++fn show_uploaded() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| show_uploaded_for(std::env::var("VICTORY_SHOW_UPLOADED").ok().as_deref()))
++}
++
++fn show_uploaded_for(value: Option<&str>) -> bool {
++    value != Some("0")
++}
++
++/// What the slots held for one host copy do after one more submission.
++#[derive(Debug, PartialEq, Eq)]
++enum UploadWait {
++    /// Its upload is not known yet.
++    Keep,
++    /// Its upload is in the submission with this number (0: it has run).
++    Known(u64),
++    /// No upload came for [`UPLOAD_GIVE_UP`] submissions: shown anyway.
++    GiveUp,
++}
++
++/// One more submission passed for a copy whose upload is stamped `at`
++/// (`HostTexture::uploaded_in`), after `waited` of them.
++fn upload_wait(at: u64, waited: &mut u32) -> UploadWait {
++    if at != u64::MAX {
++        return UploadWait::Known(at);
++    }
++    *waited += 1;
++    if *waited < UPLOAD_GIVE_UP { UploadWait::Keep } else { UploadWait::GiveUp }
++}
++
++/// The host copy of the texture `view` shows, if the title fills it and its
++/// first upload has not run on the card ([`show_uploaded`]).
++#[cfg(windows)]
++fn not_uploaded(view: &View) -> Option<std::sync::Arc<crate::resource::HostTexture>> {
++    let resource = match view {
++        View::Shader(r, _) => *r as crate::object::This,
++        View::Placed(false, r, d) if r[0] != 1 => {
++            let at = u64::from(d[10]) | u64::from(d[11]) << 32;
++            crate::resource::placed_known(at, r)?
++        }
++        _ => return None,
++    };
++    // A view placed over a texture the host writes, in another format, is
++    // filled from that texture by a copy on the card (`crate::texture::alias`),
++    // never from title memory: there is no upload to wait for.
++    if crate::resource::is_aliased(resource) {
++        return None;
++    }
++    let copy = crate::resource::made_copy(resource)?;
++    // Textures the card writes hold what it wrote, not title memory.
++    if !copy.filled() || copy.upload_ran() || crate::texture::host_wrote(resource as usize) {
++        return None;
++    }
++    Some(copy)
++}
++
++type UploadWaits = std::collections::HashMap<usize, (std::sync::Arc<crate::resource::HostTexture>, Vec<(usize, u32, u64, u64)>, u32)>;
++
++/// Slots held by [`show_uploaded`], by host copy: the copy, the slots (heap,
++/// index, record, key), and the submissions sent since with no upload of it.
++static UPLOAD_WAITS: Mutex<Option<UploadWaits>> = Mutex::new(None);
++
++/// Since the last line ([`log_shown_early`]): slots held, slots flipped once
++/// their texture's upload was known, and slots shown anyway after
++/// [`UPLOAD_GIVE_UP`] submissions with no upload.
++static UPLOAD_HELD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
++
++/// Submissions a held slot waits for its texture's first upload before it is
++/// shown anyway (an upload this does not see, or one that never comes):
++/// about a second.
++const UPLOAD_GIVE_UP: u32 = 600;
++
++/// The most host copies held at once; past it a slot is shown at once, as
++/// before ([`show_uploaded`]).
++const UPLOAD_WAITS_MOST: usize = 20_000;
++
++/// As submission `submission` goes (its lists' preludes recorded): the held
++/// slots whose texture's first upload is now known are shown once its
++/// submission has finished; those waited for too long are shown after this
++/// one, as they were before.
++#[cfg(windows)]
++pub(crate) fn check_shown_early(submission: u64) {
++    use std::sync::atomic::Ordering::Relaxed;
++    let mut flips = Vec::new();
++    let (mut known, mut given_up) = (0u64, 0u64);
++    {
++        let mut waiting = UPLOAD_WAITS.lock().unwrap_or_else(|e| e.into_inner());
++        let Some(waiting) = waiting.as_mut() else { return };
++        if waiting.is_empty() {
++            return;
++        }
++        let late = Some(crate::frame::current());
++        waiting.retain(|_, (copy, slots, waited)| {
++            let at = copy.uploaded_in.load(std::sync::atomic::Ordering::Acquire);
++            let after = match upload_wait(at, waited) {
++                UploadWait::Known(at) => {
++                    known += slots.len() as u64;
++                    at
++                }
++                UploadWait::Keep => return true,
++                UploadWait::GiveUp => {
++                    given_up += slots.len() as u64;
++                    // Which textures never show an upload: the first 24, then every
++                    // 512th (what fills them is not a stamped upload, or nothing).
++                    static SAID: AtomicU64 = AtomicU64::new(0);
++                    let n = SAID.fetch_add(1, Relaxed) + 1;
++                    if n <= 24 || n.is_multiple_of(512) {
++                        // SAFETY: a live texture.
++                        let d = unsafe { copy.texture.GetDesc() };
++                        tracing::info!(
++                            n,
++                            width = d.Width,
++                            height = d.Height,
++                            layers = d.DepthOrArraySize,
++                            mips = d.MipLevels,
++                            format = d.Format.0,
++                            flags = d.Flags.0,
++                            ahead = copy.ahead.load(Relaxed),
++                            slots = slots.len(),
++                            "a texture held for its first upload was shown anyway (VICTORY_SHOW_UPLOADED)"
++                        );
++                    }
++                    submission
++                }
++            };
++            flips.extend(slots.drain(..).map(|(heap, index, handle, key)| Flip { after, heap, index, handle, key, late }));
++            false
++        });
++    }
++    if !flips.is_empty() {
++        FLIPS.lock().unwrap_or_else(|e| e.into_inner()).extend(flips);
++    }
++    UPLOAD_HELD[1].fetch_add(known, Relaxed);
++    UPLOAD_HELD[2].fetch_add(given_up, Relaxed);
++}
++
++/// Once a second: [`UPLOAD_HELD`], when any slot was held.
++#[cfg(windows)]
++pub(crate) fn log_shown_early() {
++    use std::sync::atomic::Ordering::Relaxed;
++    static TOTAL: AtomicU64 = AtomicU64::new(0);
++    let [held, known, given_up] = [0, 1, 2].map(|i| UPLOAD_HELD[i].swap(0, Relaxed));
++    let since = TOTAL.fetch_add(held, Relaxed) + held;
++    if held > 0 || known > 0 || given_up > 0 {
++        let waiting = UPLOAD_WAITS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |w| w.len());
++        tracing::info!(
++            held,
++            shown_after_upload = known,
++            shown_anyway = given_up,
++            textures_waiting = waiting,
++            since_the_start = since,
++            "slots held until their texture's first upload had run (VICTORY_SHOW_UPLOADED=0: not)"
++        );
++    }
++}
+ /// Whether `view` is of a texture the title may fill itself: a texture it
+ /// placed in memory, or a texture object.
+ pub(crate) fn is_texture_view(view: &View) -> bool {
+@@ -4157,7 +4331,55 @@ impl HostHeap {
+             if !self.sampler && is_texture_view(&view) {
+                 note_before(index, shown, if later { "null, waits" } else { "at once" });
+             }
+-            self.quick_is(index, 0);
++            // A texture the title fills whose first upload has not run on the
++            // card: a draw reading the slot by index finds whatever its memory
++            // held (a block's last texture, or zeros). The slot shows what it
++            // showed (or the neutral texture) until the submission carrying the
++            // upload has finished ([`show_uploaded`]).
++            if !later
++                && !self.sampler
++                && show_uploaded()
++                && let Some(copy) = not_uploaded(&view)
++                && UPLOAD_WAITS
++                    .lock()
++                    .unwrap_or_else(|e| e.into_inner())
++                    .as_ref()
++                    .is_none_or(|w| w.len() < UPLOAD_WAITS_MOST || w.contains_key(&(std::sync::Arc::as_ptr(&copy) as usize)))
++            {
++                let own = (std::ptr::from_ref(self) as usize, index, key);
++                if !NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(own) {
++                    drop(held);
++                    self.unmake_stale(index, stale);
++                    return Some(view);
++                }
++                let old = view_at(shown as u32, (shown >> 32) as u32);
++                let kept = old.is_some_and(|old| match kin(&old, &view) {
++                    Kin::Same => true,
++                    kin => kin.kept(keep_shown()),
++                });
++                if shown == 0 || !kept {
++                    #[cfg(feature = "diagnostics")]
++                    note_before(index, shown, "neutral, not uploaded yet");
++                    self.quick_is(index, 0);
++                    self.made.set(index, 0);
++                    let kept = neutral_for(&view, self.at(index));
++                    self.put(index);
++                    self.clear_twin(index);
++                    self.keep(index, kept);
++                }
++                let slot = (std::ptr::from_ref(self) as usize, index, handle, key);
++                let mut waiting = UPLOAD_WAITS.lock().unwrap_or_else(|e| e.into_inner());
++                let entry = waiting
++                    .get_or_insert_with(Default::default)
++                    .entry(std::sync::Arc::as_ptr(&copy) as usize)
++                    .or_insert_with(|| (copy, Vec::new(), 0));
++                entry.1.push(slot);
++                drop(waiting);
++                UPLOAD_HELD[0].fetch_add(1, Ordering::Relaxed);
++                drop(held);
++                self.unmake_stale(index, stale);
++                return Some(view);
++            }            self.quick_is(index, 0);
+             self.made.set(index, if later { 0 } else { key });
+             let kept = if later {
+                 None
+@@ -5748,6 +5970,49 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+     };
+ }
+ 
++#[cfg(test)]
++mod show_uploaded_tests {
++    use super::*;
++
++    #[test]
++    fn the_switch_is_on_unless_it_is_zero() {
++        assert!(show_uploaded_for(None));
++        assert!(show_uploaded_for(Some("1")));
++        assert!(!show_uploaded_for(Some("0")));
++    }
++
++    /// A slot is shown once its upload is known (stamped by the submission
++    /// that carries it, or 0 for one done at once), however long it waited,
++    /// and shown anyway only when none came for [`UPLOAD_GIVE_UP`] submissions.
++    #[test]
++    fn a_held_slot_waits_for_its_upload_and_gives_up_after_a_while() {
++        let mut waited = 0;
++        for _ in 1..UPLOAD_GIVE_UP {
++            assert_eq!(upload_wait(u64::MAX, &mut waited), UploadWait::Keep);
++        }
++        assert_eq!(upload_wait(u64::MAX, &mut waited), UploadWait::GiveUp);
++        // The stamp lands first: known, whatever the count.
++        let mut waited = 5;
++        assert_eq!(upload_wait(41, &mut waited), UploadWait::Known(41));
++        assert_eq!(upload_wait(0, &mut waited), UploadWait::Known(0));
++        assert_eq!(waited, 5, "a known upload is not counted as a wait");
++    }
++
++    /// The upload has run once the submission that carries it has finished
++    /// (the newest all before it have finished with it); one stamped 0 was
++    /// done and waited for on a queue of its own.
++    #[test]
++    fn an_upload_has_run_when_its_submission_has_finished() {
++        use crate::resource::upload_stamp_ran as ran;
++        assert!(!ran(u64::MAX, u64::MAX - 1), "none yet");
++        assert!(!ran(u64::MAX, 1_000));
++        assert!(!ran(12, 11), "carried by a submission still running");
++        assert!(ran(12, 12));
++        assert!(ran(12, 99));
++        assert!(ran(0, 0), "done at once");
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 41f4b80f..99e0435b 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -6668,7 +6668,7 @@ impl Host {
+             firsts.push(lists.len());
+             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
+             let uploads = list.prelude_uploads(&mut batch);
+-            if let Some(prelude) = list.prelude(&uploads) {
++            if let Some(prelude) = list.prelude(&uploads, this_submission) {
+                 lists.push(Some(prelude));
+             }
+             lists.push(list.list.cast().ok());
+@@ -6676,6 +6676,8 @@ impl Host {
+         batch.fill();
+         stage.next("submit: the last refreshes");
+         batch.flush();
++        // Textures shown before their first upload, as this submission goes.
++        crate::descriptor::host::check_shown_early(this_submission);
+         crate::watch::ask_once_end();
+         split.part(2);
+         stage.next("submit: snapshots");
+@@ -7862,7 +7864,7 @@ impl HostList {
+     /// `crate::texture::prelude_uploads`) are copied into their host copies
+     /// here, right before the list runs (Belobug/VIctory-Belobug-AMD
+     /// 5d6bd84).
+-    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<ID3D12CommandList> {
++    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)], submission: u64) -> Option<ID3D12CommandList> {
+         const COPY_DEST: u32 = 0x400;
+         const COPY_SOURCE: u32 = 0x800;
+         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
+@@ -7923,6 +7925,8 @@ impl HostList {
+         let mut aliasing = Vec::new();
+         for (upload, first_upload) in uploads {
+             let copy = &upload.copy;
++            // (Its first upload, when it is: this submission carries it.)
++            copy.uploaded_in.fetch_min(submission, Ordering::AcqRel);
+             let key = std::sync::Arc::as_ptr(copy) as usize;
+             // A texture cut from a block may lie where another did: what the
+             // card holds of that one is done with before the first upload
+@@ -10814,6 +10818,7 @@ impl Meter {
+             return;
+         }
+         frame_times_line(&mut self.intervals);
++        crate::descriptor::host::log_shown_early();
+         crate::lost::report();
+         let drawn = crate::draw::drawn();
+         let frames = f64::from(self.frames);
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index 495a9a90..49c2d95f 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -1359,6 +1359,11 @@ pub(crate) struct HostTexture {
+     pub(crate) holds: std::sync::Arc<Holds>,
+     /// Who makes its first upload (`crate::texture::ahead`).
+     pub(crate) ahead: std::sync::atomic::AtomicU8,
++    /// The submission that carries its first upload from title memory
++    /// (`u64::MAX`: none yet; 0: done on a queue of its own and waited for):
++    /// it holds the title's texels once that submission has finished
++    /// ([`HostTexture::upload_ran`]; `crate::descriptor::host::show_uploaded`).
++    pub(crate) uploaded_in: std::sync::atomic::AtomicU64,
+     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
+     /// every texture of every draw is asked about).
+     flags: u32,
+@@ -3424,12 +3429,30 @@ fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) ->
+     }
+ }
+ 
++/// Whether the first upload stamped `at` (`HostTexture::uploaded_in`: `u64::MAX`
++/// none yet, 0 done on a queue of its own) has run, `finished` being the
++/// newest submission all before it have finished.
++pub(crate) fn upload_stamp_ran(at: u64, finished: u64) -> bool {
++    at != u64::MAX && at <= finished
++}
++
+ #[cfg(windows)]
+ impl HostTexture {
+     pub(crate) fn flags(&self) -> u32 {
+         self.flags
+     }
+ 
++    /// Whether its contents come from title memory ([`fills`]).
++    pub(crate) fn filled(&self) -> bool {
++        self.filled
++    }
++
++    /// Whether its first upload from title memory has run on the card: the
++    /// submission carrying it has finished.
++    pub(crate) fn upload_ran(&self) -> bool {
++        upload_stamp_ran(self.uploaded_in.load(std::sync::atomic::Ordering::Acquire), crate::host::submissions().1)
++    }
++
+     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
+         use std::sync::atomic::Ordering::Relaxed;
+         let bytes = host_bytes(&texture);
+@@ -3448,6 +3471,7 @@ impl HostTexture {
+             grown: Default::default(),
+             holds: Default::default(),
+             ahead: crate::texture::ahead::fresh(),
++            uploaded_in: std::sync::atomic::AtomicU64::new(u64::MAX),
+             flags,
+         }
+     }
+@@ -3473,6 +3497,7 @@ impl HostTexture {
+             grown: Default::default(),
+             holds: Default::default(),
+             ahead: crate::texture::ahead::fresh(),
++            uploaded_in: std::sync::atomic::AtomicU64::new(u64::MAX),
+             flags,
+         }
+     }
+diff --git a/crates/victory-gpu/src/texture.rs b/crates/victory-gpu/src/texture.rs
+index 6a70739d..d43fc458 100644
+--- a/crates/victory-gpu/src/texture.rs
++++ b/crates/victory-gpu/src/texture.rs
+@@ -1086,6 +1086,13 @@ fn record_upload(
+ ) {
+     use std::sync::atomic::Ordering::Relaxed;
+     const COPY_DEST: u32 = 0x400;
++    // (Its first upload, when it is: the submission of this list carries it,
++    // known when the list is submitted; `crate::descriptor::host::show_uploaded`.)
++    if let Some(copy) = crate::resource::made_copy(resource) {
++        list.defer_host(move || {
++            copy.uploaded_in.fetch_min(crate::host::submissions().0, std::sync::atomic::Ordering::AcqRel);
++        });
++    }
+     // A texture cut from a block may lie where another did: what the card
+     // holds of that one is done with before the first upload into this one.
+     if crate::pool::on() && !staging.uploaded.load(Relaxed) {
+diff --git a/crates/victory-gpu/src/texture/ahead.rs b/crates/victory-gpu/src/texture/ahead.rs
+index 5f36ebb6..35c9b6fb 100644
+--- a/crates/victory-gpu/src/texture/ahead.rs
++++ b/crates/victory-gpu/src/texture/ahead.rs
+@@ -315,6 +315,8 @@ fn finish(jobs: Vec<Arc<Job>>) {
+         job.staging.dirty.store(false, Relaxed);
+         job.staging.note_held();
+         job.copy.ahead.store(DONE, Relaxed);
++        // (Its copy has run: the worker waited for it.)
++        job.copy.uploaded_in.store(0, std::sync::atomic::Ordering::Release);
+         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+     }
+     for job in &jobs {

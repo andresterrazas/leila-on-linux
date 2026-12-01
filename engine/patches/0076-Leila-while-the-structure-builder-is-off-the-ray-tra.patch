@@ -1,0 +1,189 @@
+From 4111efd06b9a628a6e5c5daa0e7c2557dfed2d1c Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 00:34:32 +0000
+Subject: [PATCH 076/156] Leila: while the structure builder is off, the
+ ray-tracing node test answers "miss" at once (VICTORY_BVH_MISS, on)
+
+With `VICTORY_BVH_BUILDER` unset (the Leila default) the title's acceleration structures are never built, yet ray-traced passes still run and walk what lies in their memory: stale or empty nodes. That reads title memory for nothing (a directory load and a page fault note per node test, so the host made and sent up 64 KiB of the card's memory for a node no branch reads) and brings back garbage light (purple plants).
+
+Now the node test (`image_bvh_intersect_ray`, `image_bvh64_intersect_ray`, `emit/intersect.rs` `bvh_miss`) is lowered as: a box node enters no child (`bvh::NONE` in all four result dwords), anything else answers the triangle miss (`bvh::MISS`), and nothing is read, so a traversal ends at its first node. The result is written under the instruction's lane guard as before.
+
+- On while the builder is off. With `VICTORY_BVH_BUILDER=1` nothing changes: the full node test runs over the real structures.
+- `VICTORY_BVH_MISS=0` turns it off (the full test over whatever the memory holds, as before this patch).
+- Part of the translation: `shader_cache::build` adds `VICTORY_BVH_MISS=1` to the key while it is on, so translations made with the full test are not served. Like any change in `victory-shader` it also changes the translator fingerprint (`engine/translator-key.ps1`): the first start of this build translates and compiles the shaders again.
+
+The idea is upstream's `VICTORY_BVH_MISS` (rorodev6's victory-nvidia-megafork, in miranda and, as `VESPER_BVH_NO_HIT`, in vesper), where it is off unless set; here it is on with the builder off, as asked.
+
+Ported from miranda (OBERON-gg/miranda, GPL-3.0).
+
+Expected: fewer reads of title memory and less card time in the passes that still walk structures; no purple plants. Unverified in game: the size of the gain, and the picture where the stand-in for reflections (`VICTORY_AMBIENT_SPECULAR`) depended on what a stale walk found.
+
+Tests: the_miss_shortcut_is_on_while_the_builder_is_off, a_node_test_that_misses_every_node_asks_nothing_of_title_memory (on the card: no `SLOT_MEMORY`, no `SLOT_FAULTS`), and the node-test tests against the reference still pass with the shortcut off in tests.
+---
+ crates/victory-gpu/src/shader_cache.rs        |  6 ++
+ crates/victory-shader/src/emit/intersect.rs   | 59 +++++++++++++++++++
+ .../src/emit/intersect_tests.rs               | 38 ++++++++++++
+ crates/victory-shader/src/emit/mod.rs         |  7 +++
+ 4 files changed, 110 insertions(+)
+
+diff --git a/crates/victory-gpu/src/shader_cache.rs b/crates/victory-gpu/src/shader_cache.rs
+index 8d02abef..093958c5 100644
+--- a/crates/victory-gpu/src/shader_cache.rs
++++ b/crates/victory-gpu/src/shader_cache.rs
+@@ -104,6 +104,12 @@ fn build() -> [u8; 32] {
+             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
+             bytes.push(0);
+         }
++        // So is whether a ray-tracing node test misses every node
++        // (`VICTORY_BVH_MISS`, on while the title's own builder is off).
++        if victory_shader::emit::bvh_miss() {
++            bytes.extend_from_slice(b"VICTORY_BVH_MISS=1");
++            bytes.push(0);
++        }
+         // And which clean-up passes ran over the translated code.
+         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
+         bytes
+diff --git a/crates/victory-shader/src/emit/intersect.rs b/crates/victory-shader/src/emit/intersect.rs
+index 5ee9000e..79d8b32a 100644
+--- a/crates/victory-shader/src/emit/intersect.rs
++++ b/crates/victory-shader/src/emit/intersect.rs
+@@ -38,6 +38,47 @@ thread_local! {
+     /// and their directory.)
+     pub(in crate::emit) static TEST_MEMORY: std::cell::Cell<Option<(u32, u64)>> =
+         const { std::cell::Cell::new(None) };
++    /// The tests' way to translate as with the miss shortcut on
++    /// ([`bvh_miss`]); without it the node tests run in full, whatever
++    /// the environment says.
++    pub(in crate::emit) static TEST_MISS: std::cell::Cell<bool> =
++        const { std::cell::Cell::new(false) };
++}
++
++/// Whether the node test misses every node and reads nothing: on unless
++/// `VICTORY_BVH_MISS=0`, and never while the title's own structure builder
++/// runs (`VICTORY_BVH_BUILDER=1`, the F1 menu's ray tracing: then the
++/// structures are real and the node test walks them).
++///
++/// While the builder is off its structures are never built, and a walk of
++/// what lies in their memory brings back garbage light (purple plants) and
++/// costs reads of title memory for nothing. Lowered as a box that enters no
++/// child and anything else the triangle miss; nothing is read and nothing is
++/// asked of the directory of title memory, so a walk ends at its first node.
++/// Part of the translation, so of the shader cache's key
++/// (`crate::emit::bvh_miss`). The idea is upstream's `VICTORY_BVH_MISS`
++/// (rorodev6's victory-nvidia-megafork, in miranda), there off unless set;
++/// here it is on with the builder off.
++pub(in crate::emit) fn bvh_miss() -> bool {
++    #[cfg(test)]
++    {
++        TEST_MISS.get()
++    }
++    #[cfg(not(test))]
++    {
++        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        *ON.get_or_init(|| {
++            bvh_miss_for(
++                std::env::var("VICTORY_BVH_MISS").ok().as_deref(),
++                std::env::var("VICTORY_BVH_BUILDER").ok().as_deref(),
++            )
++        })
++    }
++}
++
++/// [`bvh_miss`] for the two switches' values.
++pub(in crate::emit) fn bvh_miss_for(miss: Option<&str>, builder: Option<&str>) -> bool {
++    builder != Some("1") && miss.map(str::trim) != Some("0")
+ }
+ 
+ /// Where the instruction's node is.
+@@ -136,6 +177,24 @@ impl<'a> Lower<'a> {
+             inverse: [f[7], f[8], f[9]],
+         };
+         let c = self.cur;
++        if bvh_miss() {
++            // No structures: a box enters no child, anything else is missed
++            // ([`bvh_miss`]). Nothing is read, and nothing is asked of the
++            // directory of title memory: a look there for a node no branch
++            // reads cost a directory load per test, and a page without a
++            // copy was noted, so that the host made and sent up 64 KiB of
++            // the card's memory for it.
++            let (k4, k6) = (self.s.m.i32(4), self.s.m.i32(6));
++            let pair = self.s.m.bin(c, Bin::And, pointer, k6);
++            let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
++            let none = self.s.m.i32(bvh::NONE);
++            for (k, miss) in bvh::MISS.into_iter().enumerate() {
++                let miss = self.s.m.i32(miss.to_bits());
++                let r = self.s.m.select(c, is_box, none, miss);
++                self.write(inst, Reg::V(dst + k as u8), r, guard);
++            }
++            return Ok(());
++        }
+         let at = match nodes {
+             BvhNodes::Resource => {
+                 let src = self
+diff --git a/crates/victory-shader/src/emit/intersect_tests.rs b/crates/victory-shader/src/emit/intersect_tests.rs
+index f2eddab6..ac69c7b8 100644
+--- a/crates/victory-shader/src/emit/intersect_tests.rs
++++ b/crates/victory-shader/src/emit/intersect_tests.rs
+@@ -670,6 +670,44 @@ fn a_descriptor_of_numbers_is_title_memory_read_through_the_directory() {
+     }
+ }
+ 
++/// The shortcut is on unless it is switched off, and never with the title's
++/// own structure builder.
++#[test]
++fn the_miss_shortcut_is_on_while_the_builder_is_off() {
++    use super::lower::intersect::bvh_miss_for as miss;
++    assert!(miss(None, None), "default: on");
++    assert!(miss(Some("1"), None));
++    assert!(miss(Some("1"), Some("0")));
++    assert!(!miss(Some("0"), None), "switched off");
++    assert!(!miss(None, Some("1")), "the builder is on: real structures");
++    assert!(!miss(Some("1"), Some("1")));
++}
++
++/// With the shortcut a node test misses without a look in the directory of
++/// title memory: no `SLOT_MEMORY` load and no `SLOT_FAULTS` note, so the
++/// host maps and sends up no page for a node no branch reads.
++#[test]
++fn a_node_test_that_misses_every_node_asks_nothing_of_title_memory() {
++    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
++    for wide in [true, false] {
++        struct Reset;
++        impl Drop for Reset {
++            fn drop(&mut self) {
++                super::lower::intersect::TEST_MISS.set(false);
++            }
++        }
++        let reset = Reset;
++        super::lower::intersect::TEST_MISS.set(true);
++        let (shader, _) = build(wide, WHOLE).expect("lowers with every node missed");
++        let (table_shader, _) = build(wide, Descriptor::Table).expect("table lowers with every node missed");
++        drop(reset);
++        for (form, s) in [("memory", &shader), ("table", &table_shader)] {
++            assert!(!s.root_srvs.contains(&super::SLOT_MEMORY), "wide={wide} {form}: a directory load");
++            assert!(!s.root_uavs.contains(&super::SLOT_FAULTS), "wide={wide} {form}: a fault note");
++        }
++    }
++}
++
+ #[test]
+ fn a_structure_that_returns_triangle_ids_is_refused_by_name() {
+     // Triangle return mode 0 (bit 24 of dword 3 clear): the last two
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index ba326802..2568675b 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -241,6 +241,13 @@ pub fn early_depth_counts() -> [u64; 3] {
+     EARLY_DEPTH_COUNTS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+ }
+ 
++/// Whether the ray-tracing node test misses every node and reads nothing
++/// (on unless `VICTORY_BVH_MISS=0`; never with `VICTORY_BVH_BUILDER=1`): part
++/// of the translation, so of the shader cache's key.
++pub fn bvh_miss() -> bool {
++    lower::intersect::bvh_miss()
++}
++
+ /// Which of a translated program's group barriers wait for the whole
+ /// group (`GroupMemoryBarrierWithGroupSync`); the others keep their memory
+ /// fence and lose the wait. A wait that some thread of the group never

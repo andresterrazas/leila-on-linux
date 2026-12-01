@@ -1,0 +1,73 @@
+From e74c87cb57276ec6e1a2e82b1959bfea5e5a63cf Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 19:23:51 +0000
+Subject: [PATCH 109/156] Leila: pipeline-library saves during a compile burst
+ are at most every 180 s (VICTORY_LIBRARY_SAVE_BUSY_S=20: as before)
+
+A pipeline worker saved the library after every pipeline it made while more were queued (at most every 20 s). A save serialises the whole library (over a gigabyte once warm) and holds off every store, in the middle of a burst of new pipelines, when the title is waiting on them and the write competes with texture streaming for the disk.
+
+Now a worker with more queued calls `save_while_busy`: one save every 180 s (the first of the run waits a full interval too), `VICTORY_LIBRARY_SAVE_BUSY_S` sets the seconds. The save when the queue runs dry (`drained`) and the one at exit are unchanged, and `save` keeps its own 20 s interval, so nothing made is lost unless the process ends without a save at exit.
+
+No test: foxhound has none, and the rule is one comparison of a timestamp.
+
+Ported from foxhound (readmet3xt-lab) 4349ab5, adapted to this base: its other change in that function (a longer interval under host memory pressure) is not taken.
+---
+ crates/victory-gpu/src/pipeline/library.rs | 31 ++++++++++++++++++++++
+ crates/victory-gpu/src/pipeline/make.rs    |  2 +-
+ 2 files changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/crates/victory-gpu/src/pipeline/library.rs b/crates/victory-gpu/src/pipeline/library.rs
+index ee3704af..66619785 100644
+--- a/crates/victory-gpu/src/pipeline/library.rs
++++ b/crates/victory-gpu/src/pipeline/library.rs
+@@ -771,6 +771,37 @@ pub(crate) fn save(now: bool) {
+     save_with(now, usize::MAX, true);
+ }
+ 
++/// As [`save`], from a worker while more pipelines are still queued.
++///
++/// Every save serialises the whole library (over a gigabyte once it is warm)
++/// and, while it does, holds off every store; in the middle of a burst of new
++/// pipelines (a new area, a cutscene) that is exactly when the title is
++/// waiting on them, and the write competes with texture streaming for the
++/// disk. Saves in a burst are kept to one every `VICTORY_LIBRARY_SAVE_BUSY_S`
++/// seconds (default 180; 20: as before); the save when the queue runs dry
++/// ([`save`] from `drained`) and the one at exit are as they were.
++pub(crate) fn save_while_busy() {
++    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
++    static EVERY: OnceLock<std::time::Duration> = OnceLock::new();
++    let every = *EVERY.get_or_init(|| {
++        let secs = std::env::var("VICTORY_LIBRARY_SAVE_BUSY_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(180);
++        std::time::Duration::from_secs(secs)
++    });
++    {
++        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
++        match *last {
++            // The first busy save of the run waits a full interval too.
++            None => {
++                *last = Some(std::time::Instant::now());
++                return;
++            }
++            Some(t) if t.elapsed() < every => return,
++            _ => *last = Some(std::time::Instant::now()),
++        }
++    }
++    save(false);
++}
++
+ /// [`save`]; `max_buffer` is the most it may serialise through a buffer of
+ /// the process's own memory, and `throttled` whether the interval since the
+ /// last save applies (the timed save keeps its own).
+diff --git a/crates/victory-gpu/src/pipeline/make.rs b/crates/victory-gpu/src/pipeline/make.rs
+index 36cddb78..3ead7863 100644
+--- a/crates/victory-gpu/src/pipeline/make.rs
++++ b/crates/victory-gpu/src/pipeline/make.rs
+@@ -813,7 +813,7 @@ fn workers() -> bool {
+                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+                             drained();
+                         } else {
+-                            super::library::save(false);
++                            super::library::save_while_busy();
+                         }
+                     }
+                 });

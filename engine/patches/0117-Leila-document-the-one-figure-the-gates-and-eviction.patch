@@ -1,0 +1,60 @@
+From 93785be1361d9dfc889f3ef432247e78d1e9d9c0 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 22:03:18 +0000
+Subject: [PATCH 117/156] Leila: document the one figure the gates and eviction
+ weigh, and the lines around it (VICTORY_SLOT_EVICT_*: as before)
+
+The room test, the first-upload gates and slot eviction weigh the card by
+one sum (held, from the render-target commit), and the block gate by the
+same terms. The eviction lines were checked, not changed: it starts at the
+room line at the latest and goes on until five percent of the budget under
+it, which is the hysteresis around the admission line. This documents the
+lines in one place and fixes the notes on the frame-generation reserve,
+which is now measured.
+---
+ crates/victory-gpu/src/resource.rs | 18 +++++++++++++++---
+ 1 file changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index 63777430..233a4f3c 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -2057,7 +2057,7 @@ fn first_upload_allowance_mb() -> u64 {
+ /// only on a slot that has never had a host texture: that slot draws black
+ /// while it waits (`draw.rs`). It never crosses 80% of the card's budget, and
+ /// not the line plus `VICTORY_FIRST_UPLOAD_SLACK_MB` either (with frame
+-/// generation, not the budget less `VICTORY_FRAMEGEN_RESERVE_MB`), whatever
++/// generation, not the budget less [`framegen_reserve_bytes`]), whatever
+ /// the card holds ([`first_upload_over_cap`]). Render-target and buffer-copy
+ /// reserves still have to fit in the remaining budget, so a burst that would
+ /// exhaust the card as a whole shuts it off.
+@@ -2162,8 +2162,9 @@ fn first_upload_credit() -> bool {
+ /// asked for and slot eviction unable to make room, a small first upload (a
+ /// face, `VICTORY_SMALL_UPLOAD_KB`) goes on until the card holds the budget
+ /// less this many MB, which is more than the budget less the reserve
+-/// (`VICTORY_FRAMEGEN_RESERVE_MB`, 1536). DLSS logged no "out of VRAM" with
+-/// that reserve; the floor leaves it two thirds of it.
++/// ([`framegen_reserve_bytes`]: 1,536 until frame generation reports its
++/// use). DLSS logged no "out of VRAM" with that reserve; the floor leaves it
++/// two thirds of it (and never more than the reserve itself).
+ #[cfg(windows)]
+ fn framegen_floor_mb() -> Option<u64> {
+     static MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+@@ -2751,6 +2752,17 @@ fn targets_most() -> u64 {
+ /// `VICTORY_CARD_ROOM_FOR_TARGETS_MB` is set): `used` and what is kept for
+ /// card copies of title buffers and for render targets. One figure, so that
+ /// admission and eviction cannot disagree about whether the card is full.
++///
++/// The lines it is weighed against, from the line [`effective_line`] (the
++/// room line, less the keep-free bytes and the face headroom): the room test
++/// admits while it is under the line, and refuses at it; first uploads go up
++/// to the cap ([`first_upload_cap_now`]: the line and its slack, and with
++/// frame generation the budget less its reserve, both less the keep-free
++/// bytes); a block of textures is made while the use with it fits the line.
++/// Eviction ([`slot_plan_for_queue`], aligned to the line) starts at the
++/// line at the latest and goes on until five percent of the budget under it,
++/// so the card is not let go of and filled again at every pass, and a
++/// first upload refused for room asks eviction for it ([`slot_evict`]).
+ #[cfg(windows)]
+ fn held(used: u64) -> u64 {
+     held_for(used, crate::shadow::card_room_kept(), targets_room_kept())

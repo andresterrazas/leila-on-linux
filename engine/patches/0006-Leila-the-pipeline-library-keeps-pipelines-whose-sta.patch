@@ -1,7 +1,7 @@
-From bce676ee98b7d77af398e7a7d1c105c5da553d58 Mon Sep 17 00:00:00 2001
+From 68f585831cdebe8cc5593f74b38c8122d1e09479 Mon Sep 17 00:00:00 2001
 From: ALi <159044754+tshadofr@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 04:45:31 +0300
-Subject: [PATCH 06/19] Leila: the pipeline library keeps pipelines whose
+Subject: [PATCH 006/156] Leila: the pipeline library keeps pipelines whose
  static samplers were all made with the device
 
 On the kept order of static samplers: a pipeline whose static samplers
@@ -33,7 +33,7 @@ Test: a sampler as the host is given it has the words of its list line.
  3 files changed, 86 insertions(+), 5 deletions(-)
 
 diff --git a/crates/victory-gpu/src/pipeline/host.rs b/crates/victory-gpu/src/pipeline/host.rs
-index d5343c8..fa4134c 100644
+index d5343c84..fa4134cc 100644
 --- a/crates/victory-gpu/src/pipeline/host.rs
 +++ b/crates/victory-gpu/src/pipeline/host.rs
 @@ -601,8 +601,12 @@ impl HostPipeline {
@@ -52,7 +52,7 @@ index d5343c8..fa4134c 100644
              stages.get(i).and_then(|(s, _)| s.translated()).map_or(
                  D3D12_SHADER_BYTECODE::default(),
 diff --git a/crates/victory-gpu/src/pipeline/library.rs b/crates/victory-gpu/src/pipeline/library.rs
-index 06db5a1..e2c03c7 100644
+index 06db5a1e..e2c03c70 100644
 --- a/crates/victory-gpu/src/pipeline/library.rs
 +++ b/crates/victory-gpu/src/pipeline/library.rs
 @@ -279,9 +279,9 @@ thread_local! {
@@ -69,7 +69,7 @@ index 06db5a1..e2c03c7 100644
      StaticSamplers(STATIC_SAMPLERS.replace(samplers && !static_samplers_kept()))
  }
 diff --git a/crates/victory-gpu/src/pipeline/samplers.rs b/crates/victory-gpu/src/pipeline/samplers.rs
-index 390e4a4..88842fc 100644
+index 390e4a4b..88842fc3 100644
 --- a/crates/victory-gpu/src/pipeline/samplers.rs
 +++ b/crates/victory-gpu/src/pipeline/samplers.rs
 @@ -94,10 +94,61 @@ pub(crate) fn order() -> Vec<u8> {

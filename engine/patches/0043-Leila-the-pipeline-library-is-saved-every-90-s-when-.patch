@@ -1,0 +1,189 @@
+From 28473e6508bd52479c817f7d07a6e1af2dafcac8 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 17:45:36 +0000
+Subject: [PATCH 043/156] Leila: the pipeline library is saved every 90 s when
+ pipelines were made (VICTORY_LIBRARY_SAVE_TIMER_S, 0 turns it off)
+
+The library was saved only when the workers ran dry (20 s), in a burst every 180 s, and at exit, so a crash lost the run's pipelines (log: last save 0 MB with 3,238 made) and they compiled again at the next start. A low-priority thread now saves every 90 s (minimum 10 s) when pipelines were added; under memory pressure every third tick. Saves are serialised and written to a temp file renamed over the library; a timed save serialises through the mapped file, or a buffer of at most 128 MB.
+
+Tests: new unit tests in pipeline::library (the interval and the switch; a timed save needs something new and waits longer under pressure).
+---
+ crates/victory-gpu/src/pipeline/library.rs | 118 ++++++++++++++++++++-
+ 1 file changed, 113 insertions(+), 5 deletions(-)
+
+diff --git a/crates/victory-gpu/src/pipeline/library.rs b/crates/victory-gpu/src/pipeline/library.rs
+index d39585c6..70706d64 100644
+--- a/crates/victory-gpu/src/pipeline/library.rs
++++ b/crates/victory-gpu/src/pipeline/library.rs
+@@ -493,7 +493,7 @@ const EARLY_MAX: usize = 100_000;
+ 
+ fn library() -> Option<&'static Library> {
+     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
+-    LIBRARY
++    let library = LIBRARY
+         .get_or_init(|| {
+             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
+             let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
+@@ -503,7 +503,68 @@ fn library() -> Option<&'static Library> {
+             }
+             library
+         })
+-        .as_ref()
++        .as_ref();
++    if library.is_some() {
++        static TIMER: std::sync::Once = std::sync::Once::new();
++        TIMER.call_once(start_save_timer);
++    }
++    library
++}
++
++/// Seconds between the timed saves of the library (`VICTORY_LIBRARY_SAVE_TIMER_S`).
++const SAVE_TIMER_DEFAULT_S: u64 = 90;
++/// The shortest interval taken: a save serialises the whole library.
++const SAVE_TIMER_MIN_S: u64 = 10;
++/// A timed save under host memory pressure waits this many intervals.
++const SAVE_TIMER_PRESSURED_TICKS: u32 = 3;
++/// The most a timed save may serialise through a buffer of the process's own
++/// memory, where the file cannot be mapped (a mapped save needs none).
++const SAVE_TIMER_BUFFER_MAX: usize = 128 << 20;
++
++/// The timer's interval: `None` for `0` (off), at least [`SAVE_TIMER_MIN_S`].
++fn parse_save_timer(value: Option<&str>) -> Option<std::time::Duration> {
++    let secs = value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(SAVE_TIMER_DEFAULT_S);
++    (secs != 0).then(|| std::time::Duration::from_secs(secs.max(SAVE_TIMER_MIN_S)))
++}
++
++/// Whether a timer tick saves: something new was made, and, under memory
++/// pressure, every [`SAVE_TIMER_PRESSURED_TICKS`]th tick only.
++fn timer_saves(news: bool, pressured: bool, idle_ticks: u32) -> bool {
++    news && (!pressured || idle_ticks + 1 >= SAVE_TIMER_PRESSURED_TICKS)
++}
++
++/// Saves the library on a timer, off the title's threads: the library was
++/// only written when the workers ran dry or at exit, so a crash lost every
++/// pipeline of the run (2026-11-29: "last save 0 MB" with 3,238 made, and
++/// the next save minutes later), and they compiled again at the next start.
++/// `VICTORY_LIBRARY_SAVE_TIMER_S=0` turns it off.
++fn start_save_timer() {
++    let Some(every) = parse_save_timer(std::env::var("VICTORY_LIBRARY_SAVE_TIMER_S").ok().as_deref()) else {
++        return;
++    };
++    let work = move || {
++        #[cfg(windows)]
++        // SAFETY: sets this thread's own priority.
++        unsafe {
++            use windows::Win32::System::Threading::*;
++            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
++        }
++        let mut waited = 0u32;
++        loop {
++            std::thread::sleep(every);
++            let Some(library) = library() else { return };
++            let news = library.added.load(Ordering::Relaxed) != 0 || USED_CHANGED.load(Ordering::Relaxed);
++            if timer_saves(news, crate::residency::pressured(), waited) {
++                waited = 0;
++                save_with(true, SAVE_TIMER_BUFFER_MAX, false);
++            } else if news {
++                waited += 1;
++            }
++        }
++    };
++    if std::thread::Builder::new().name("victory-library-save".into()).spawn(work).is_err() {
++        tracing::warn!("no timed save of the host pipeline library");
++    }
+ }
+ 
+ /// vkd3d-proton refuses a zero-length blob whose pointer is not null; a Rust
+@@ -682,12 +743,32 @@ pub(crate) fn pipeline(
+ /// Writes the library and the early list if pipelines were added since the
+ /// last save and `SAVE_EVERY` has passed (or `now`).
+ pub(crate) fn save(now: bool) {
++    save_with(now, usize::MAX, true);
++}
++
++/// [`save`]; `max_buffer` is the most it may serialise through a buffer of
++/// the process's own memory, and `throttled` whether the interval since the
++/// last save applies (the timed save keeps its own).
++///
++/// One save runs at a time: they share the staging file. One that is not
++/// `now` gives way to a save in progress; the exit's waits for it.
++fn save_with(now: bool, max_buffer: usize, throttled: bool) {
+     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
++    static RUNNING: Mutex<()> = Mutex::new(());
+     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
++    let _running = if now {
++        RUNNING.lock().unwrap_or_else(|e| e.into_inner())
++    } else {
++        match RUNNING.try_lock() {
++            Ok(guard) => guard,
++            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
++            Err(std::sync::TryLockError::WouldBlock) => return,
++        }
++    };
+     {
+         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+-        if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
++        if throttled && !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
+             return;
+         }
+         *last = Some(std::time::Instant::now());
+@@ -715,7 +796,7 @@ pub(crate) fn save(now: bool) {
+             // SAFETY: a plain query.
+             let size = unsafe { library.library.GetSerializedSize() };
+             let _call = call("serialise", "the whole library");
+-            if let Err(e) = serialise(&library.library, &tmp, size) {
++            if let Err(e) = serialise(&library.library, &tmp, size, max_buffer) {
+                 tracing::warn!(error = %e, "host pipeline library not serialised");
+                 let _ = std::fs::remove_file(&tmp);
+                 return;
+@@ -765,7 +846,7 @@ pub(crate) fn save(now: bool) {
+ /// 1.3 GB more of the process's own memory for the seconds a save takes;
+ /// through a buffer where the file cannot be mapped (and with
+ /// `VICTORY_LIBRARY_MAP=0`).
+-fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usize) -> std::io::Result<()> {
++fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usize, max_buffer: usize) -> std::io::Result<()> {
+     let failed = |e: windows::core::Error| std::io::Error::other(e.to_string());
+     if mapped()
+         && let Some(mut file) = Mapped::create(tmp, size)
+@@ -773,6 +854,9 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
+         // SAFETY: a buffer of the size the library asks for.
+         return unsafe { library.Serialize(file.bytes_mut()) }.map_err(failed);
+     }
++    if size > max_buffer {
++        return Err(std::io::Error::other("too big to serialise through memory here"));
++    }
+     let mut bytes = vec![0u8; size];
+     // SAFETY: a buffer of the size the library asks for.
+     unsafe { library.Serialize(&mut bytes) }.map_err(failed)?;
+@@ -894,6 +978,30 @@ pub(crate) fn note_used(key: &str) {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn the_save_timer_interval_and_switch() {
++        let secs = |v| parse_save_timer(v).map(|d| d.as_secs());
++        assert_eq!(secs(None), Some(90));
++        assert_eq!(secs(Some("junk")), Some(90));
++        assert_eq!(secs(Some(" 120 ")), Some(120));
++        assert_eq!(secs(Some("0")), None);
++        // Not shorter than a save is worth.
++        assert_eq!(secs(Some("1")), Some(10));
++    }
++
++    #[test]
++    fn a_timed_save_needs_something_new_and_waits_longer_under_pressure() {
++        // Nothing new: no save, pressured or not.
++        assert!(!timer_saves(false, false, 0));
++        assert!(!timer_saves(false, true, 5));
++        // New pipelines: saved at once when the PC has memory.
++        assert!(timer_saves(true, false, 0));
++        // Under pressure, every third tick with news.
++        assert!(!timer_saves(true, true, 0));
++        assert!(!timer_saves(true, true, 1));
++        assert!(timer_saves(true, true, 2));
++    }
++
+     #[test]
+     fn names_change_with_what_goes_into_the_pipeline() {
+         let a = name("graphics", b"root", &[b"vs", b"ps"], "state");

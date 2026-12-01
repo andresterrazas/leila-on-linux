@@ -1,0 +1,149 @@
+From f82171e653f4c06a4f8ef831dfb4c4c2cef381a4 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 22:19:16 +0000
+Subject: [PATCH 119/156] Leila: slots uploaded whole and waiting for a look
+ again come after the textures with no upload yet (VICTORY_RECHECK_LAST=0: as
+ before)
+
+The queue of textures picked by index served every slot that was looked at before ahead of the slots written and never uploaded, and the looks at slots uploaded whole (12,000-15,000 in 5 seconds in a busy stretch, almost all finding nothing) were among them. The pass stops at its time cap, so in a backlog the looks used it while textures waited on their placeholder.
+
+Now those looks come after the slots with no upload yet, one after every four of them so a late fill is still found, and all of them are served when the others run out. Slots waiting for their memory or uploaded in part keep their place first. Unit test of the order and its cut.
+---
+ crates/victory-gpu/src/descriptor/host.rs | 93 ++++++++++++++++++++++-
+ 1 file changed, 89 insertions(+), 4 deletions(-)
+
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index fa71bfab..e016b5c7 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -1514,6 +1514,18 @@ pub(crate) fn texture_priority() -> bool {
+     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_PRIORITY").is_none_or(|v| v != "0"))
+ }
+ 
++/// Whether slots uploaded whole and waiting for a look again are served
++/// after the slots that had no upload yet (`VICTORY_RECHECK_LAST=0`: before
++/// them, as before; [`Due::ordered`]).
++pub(crate) fn recheck_last() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_RECHECK_LAST").is_none_or(|v| v != "0"))
++}
++
++/// How many slots that had no upload yet come before each one of those
++/// waiting for a look again, while the pass has a backlog of them.
++const RECHECK_SHARE: usize = 4;
++
+ /// Frames back a draw's table holds a slot for it to count as bound
+ /// ([`Due::prioritise`]).
+ const BOUND_FRAMES: u64 = 8;
+@@ -1537,8 +1549,22 @@ impl Due {
+     /// each when they were taken.
+     fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
+         let Due { mut again, mut fresh, mut bound } = self;
++        // Of the ones looked at before, those uploaded whole and waiting for
++        // a look again (the title may fill a texture after it wrote the
++        // view: 12,000-15,000 such looks, all but a few finding nothing,
++        // every 5 seconds in a busy stretch) go behind the slots that have
++        // had no upload yet, a few of them among those (`RECHECK_SHARE`):
++        // the pass stops at its time, and the looks used it up while
++        // textures waited on their placeholder. `VICTORY_RECHECK_LAST=0`:
++        // all of them first, as before.
++        let mut looks = Vec::new();
++        if recheck_last() {
++            let (waiting, rest): (Vec<_>, Vec<_>) = again.into_iter().partition(|e| e.3.is_some());
++            (looks, again) = (waiting, rest);
++        }
+         // By the number of the write, counted over the run.
+         again.sort_unstable_by_key(|e| std::cmp::Reverse(e.2));
++        looks.sort_unstable_by_key(|e| std::cmp::Reverse(e.2));
+         fresh.sort_unstable_by_key(|e| std::cmp::Reverse(e.2));
+         // Those a draw's table holds, before the rest (the prefetch): the
+         // small ones first (a face costs little and shows badly missing),
+@@ -1546,18 +1572,46 @@ impl Due {
+         bound.sort_unstable_by_key(|e| (if e.3 == 0 { UNKNOWN_KB } else { e.3 }, std::cmp::Reverse(e.2)));
+         let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write, _)| (index, write)).collect();
+         let mut known: Vec<Option<Checked>> = again.iter().map(|a| a.3).collect();
+-        order.extend(bound.iter().map(|b| (b.1, b.2)));
++        let mut looks = looks.into_iter();
++        let mut since = 0;
++        // One look at a slot uploaded whole, after `RECHECK_SHARE` of the others.
++        let mut push = |order: &mut Vec<(u32, u64)>, known: &mut Vec<Option<Checked>>, slot: (u32, u64)| {
++            order.push(slot);
++            known.push(None);
++            since += 1;
++            if since >= RECHECK_SHARE
++                && order.len() < max
++                && let Some((_, index, write, checked)) = looks.next()
++            {
++                since = 0;
++                order.push((index, write));
++                known.push(checked);
++            }
++        };
++        for b in &bound {
++            if order.len() >= max {
++                break;
++            }
++            push(&mut order, &mut known, (b.1, b.2));
++        }
+         let (mut new, mut old) = (0, fresh.len());
+         while new < old && order.len() < max {
+-            order.push((fresh[new].1, fresh[new].2));
++            push(&mut order, &mut known, (fresh[new].1, fresh[new].2));
+             new += 1;
+             if new < old && order.len() < max {
+                 old -= 1;
+-                order.push((fresh[old].1, fresh[old].2));
++                push(&mut order, &mut known, (fresh[old].1, fresh[old].2));
+             }
+         }
++        for (_, index, write, checked) in looks {
++            if order.len() >= max {
++                break;
++            }
++            order.push((index, write));
++            known.push(checked);
++        }
+         order.truncate(max);
+-        known.resize(order.len(), None);
++        known.truncate(max);
+         (order, known)
+     }
+ }
+@@ -6868,6 +6922,37 @@ mod tests {
+         assert!(q.due(16, 100).iter().any(|d| d.0 == 98));
+     }
+ 
++    /// Slots uploaded whole that wait for a look again come behind the
++    /// slots that had no upload yet, with one of them after every
++    /// `RECHECK_SHARE` of the others, and all of them are still served when
++    /// the others run out (`VICTORY_RECHECK_LAST`, on).
++    #[test]
++    fn slots_uploaded_whole_wait_behind_those_with_no_upload_yet() {
++        let mut q = TextureQueue::default();
++        for i in 0..10u32 {
++            q.written(i, 1 + u64::from(i), 0, false);
++        }
++        for i in 20..24u32 {
++            q.written(i, 1, 0, false);
++        }
++        for i in 20..24u32 {
++            let write = q.due(u64::MAX, 100).iter().find(|d| d.0 == i).unwrap().1;
++            q.recheck(i, write, 2, (0x1_0000, 4096), 7, 0, 1);
++        }
++        let again = |order: &[(u32, u64)]| order.iter().map(|d| d.0 >= 20).collect::<Vec<_>>();
++        let (order, known) = q.due_and_census(5).0.ordered(100);
++        let (f, r) = (false, true);
++        assert_eq!(again(&order), [f, f, f, f, r, f, f, f, f, r, f, f, r, r]);
++        assert_eq!(known.len(), order.len());
++        assert!(order.iter().zip(&known).all(|(d, k)| k.is_some() == (d.0 >= 20)));
++        // Cut short, it is the first of them that stay.
++        let (order, known) = q.due_and_census(5).0.ordered(6);
++        assert_eq!((order.len(), known.len()), (6, 6));
++        assert_eq!(again(&order), [f, f, f, f, r, f]);
++        // Before they are due, they are not among them.
++        assert_eq!(q.due_and_census(1).0.ordered(100).0.len(), 10);
++    }
++
+     /// A slot uploaded whole that waits for a look again is counted apart:
+     /// not as waiting for its memory, and not as the oldest due slot.
+     #[test]

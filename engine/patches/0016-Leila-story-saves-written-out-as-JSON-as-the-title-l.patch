@@ -1,7 +1,7 @@
-From 49da1c39c099c73b94df8e6adec105dc920def92 Mon Sep 17 00:00:00 2001
+From 81afe007bbe9dd940cfa4c23671d6d47c7189754 Mon Sep 17 00:00:00 2001
 From: ALi <159044754+tshadofr@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 05:15:06 +0300
-Subject: [PATCH 16/19] Leila: story saves written out as JSON as the title
+Subject: [PATCH 016/156] Leila: story saves written out as JSON as the title
  loads and writes them (VICTORY_SAVE_CAPTURE)
 
 Off unless VICTORY_SAVE_CAPTURE names a folder. Two int3s, on the title's stream
@@ -23,7 +23,7 @@ start is refused.
  create mode 100644 crates/victory-loader/src/save_capture.rs
 
 diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
-index 4310436..2d5b9a3 100644
+index 4310436f..2d5b9a3a 100644
 --- a/apps/victory/src/run.rs
 +++ b/apps/victory/src/run.rs
 @@ -339,6 +339,15 @@ pub fn run(
@@ -43,7 +43,7 @@ index 4310436..2d5b9a3 100644
      #[cfg(windows)]
      if execute && victory_loader::save_probe::on() {
 diff --git a/crates/victory-loader/src/crash.rs b/crates/victory-loader/src/crash.rs
-index 0c83243..6c4c96c 100644
+index 0c832435..6c4c96cf 100644
 --- a/crates/victory-loader/src/crash.rs
 +++ b/crates/victory-loader/src/crash.rs
 @@ -490,6 +490,13 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
@@ -61,7 +61,7 @@ index 0c83243..6c4c96c 100644
      // SAFETY: the system passes valid exception pointers.
      if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_BREAKPOINT
 diff --git a/crates/victory-loader/src/lib.rs b/crates/victory-loader/src/lib.rs
-index 2a74a88..141f40e 100644
+index 2a74a888..141f40ed 100644
 --- a/crates/victory-loader/src/lib.rs
 +++ b/crates/victory-loader/src/lib.rs
 @@ -39,6 +39,8 @@ mod thunks;
@@ -75,7 +75,7 @@ index 2a74a88..141f40e 100644
  #[cfg(windows)]
 diff --git a/crates/victory-loader/src/save_capture.rs b/crates/victory-loader/src/save_capture.rs
 new file mode 100644
-index 0000000..3303aa6
+index 00000000..3303aa62
 --- /dev/null
 +++ b/crates/victory-loader/src/save_capture.rs
 @@ -0,0 +1,230 @@

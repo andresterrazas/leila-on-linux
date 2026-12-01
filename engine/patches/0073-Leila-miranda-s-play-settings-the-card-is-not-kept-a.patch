@@ -1,0 +1,190 @@
+From af98c0509e16938ad32b29b5300ffb146b1ffe86 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 00:26:14 +0000
+Subject: [PATCH 073/156] Leila: miranda's play settings: the card is not kept
+ awake, pools sized by processors, placed order, pipeline makers
+
+Compared with miranda's launcher (apps/victory/src/play.rs and scripts/play-foxhound.ps1) the play settings now:
+- leave out `VICTORY_CARD_AWAKE` (a compute job kept running between submissions; upstream measured 17.4 fps with it and 19.0 without, RTX 4070 Ti SUPER, and it held a menu back). `--set VICTORY_CARD_AWAKE=1` turns it on.
+- set `VICTORY_PLACED_ORDER=1` (fills behind a title copy stay in order on the card instead of being refused and waited for).
+- set `VICTORY_PIPELINE_LOWEST=0` and `VICTORY_PIPELINE_SLOW=0` (the makers of pipelines the library cannot hold run at normal priority and the slow ones are not held to a quarter of the makers).
+- size the pools by the PC's logical processors (`pools_for`): from 16, `VICTORY_THIN_THREADS=12`, `VICTORY_UNDER_THREADS=8`, `VICTORY_LAND_THREADS=6` (8 from 24) and `VICTORY_PIPELINE_WORKERS=12`; below 16 nothing is set (the engine's sizes are for 8 threads). A pool named by `--set` or saved by the menu keeps its value; `--set VICTORY_POOLS_BY_CPU=0` leaves all four at the engine's sizes.
+- keep `VICTORY_TEXTURE_STAGE_MS=16`: miranda's 24 (its script 32) drove the free memory down to 240 MB during loads on a 31 GB PC. `VICTORY_CARD_STEPS` and `VICTORY_PRESENT_THREAD` are as they were.
+
+Memory: the three thread pools add stacks (2 MiB of address space each, a few hundred KiB touched) and scratch bounded by the lists in flight, not by their number. The makers' compiles are admitted by `compilemem.rs` and `memguard.rs` whatever the number of makers: a compile starts only while the commit left, less what the compiles running are expected to take (1 GB until measured, at most 6 GB), stays over 4,096 MB, and free physical memory under 1,024 MB lets them go one at a time. On a PC of 32 GB or less the engine's own count is 8; 12 adds four compiles at a time, so at the first guess about 4 GB more, and by the commit floor never more than the commit the PC still has over 4 GB.
+
+Ported from miranda (OBERON-gg/miranda, GPL-3.0); the pool sizes there are credited to AnyXboxX and Vice-Tay.
+
+Tests: the_pools_follow_the_processors_and_the_switch_turns_them_off, the_miranda_settings_are_in_and_the_card_is_not_kept_awake.
+---
+ apps/victory/src/play.rs | 120 ++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 117 insertions(+), 3 deletions(-)
+
+diff --git a/apps/victory/src/play.rs b/apps/victory/src/play.rs
+index 77f55887..a2807e93 100644
+--- a/apps/victory/src/play.rs
++++ b/apps/victory/src/play.rs
+@@ -62,7 +62,13 @@ const SETTINGS: &[(&str, &str)] = &[
+     ("VICTORY_CARD_REHASH_RUNS", "1"),
+     ("VICTORY_JOIN_COPIES", "1"),
+     ("VICTORY_CARD_STEPS", "2"),
+-    ("VICTORY_CARD_AWAKE", "1"),
++    // Fills behind a title copy at their place in a list kept in order on the card, not refused
++    // and waited for (host/card_steps.rs `placed_order`; miranda, Vice-Tay)
++    ("VICTORY_PLACED_ORDER", "1"),
++    // Not VICTORY_CARD_AWAKE (a compute job kept running between submissions): measured slower in
++    // the game, 17.4 fps against 19.0 on an RTX 4070 Ti SUPER, and it held a menu back (foxhound
++    // #771; miranda, OBERON-gg/miranda, GPL-3.0, leaves it out too). `--set VICTORY_CARD_AWAKE=1`
++    // turns it on.
+     ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
+     ("VICTORY_INDIRECT_WINDOW", "1"),
+     ("VICTORY_INDIRECT_BATCH", "2"),
+@@ -86,6 +92,8 @@ const SETTINGS: &[(&str, &str)] = &[
+     ("VICTORY_RIPE_BLOCKS", "0"),
+     ("VICTORY_TEXTURE_NO_WAIT", "1"),
+     ("VICTORY_TEXTURE_CATCHUP", "0"),
++    // 16 on purpose: an upstream change to 24 (miranda: 24, its script 32) drove free RAM down to 240 MB
++    // during loads on a 31 GB PC; nothing found since says a longer pass is safe.
+     ("VICTORY_TEXTURE_STAGE_MS", "16"),
+     ("VICTORY_LEVELS_ON_DEMAND", "0"),
+     ("VICTORY_PRELUDE_UPLOADS", "1"),
+@@ -121,6 +129,13 @@ const SETTINGS: &[(&str, &str)] = &[
+     ("VICTORY_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
+     // Pipelines the title makes are written down, for `victory warm`
+     ("VICTORY_PIPELINE_BOOK", "1"),
++    // Pipelines the library cannot hold are made again at every start: their makers at normal
++    // priority (not the lowest) and with no limit on the slow ones, so they are done before the
++    // world is (miranda: 38 to 46 s of loading, not 170 s; intro cutscene 18.5 -> 26 to 27 fps).
++    // How many makers: `pools_for` (12 from 16 logical CPUs). The driver's compiles are held
++    // to the PC's memory by compilemem.rs and memguard.rs whatever their number.
++    ("VICTORY_PIPELINE_LOWEST", "0"),
++    ("VICTORY_PIPELINE_SLOW", "0"),
+     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
+     // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
+     ("VICTORY_SLOT_EVICT", "1"),
+@@ -299,10 +314,49 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
+         .collect()
+ }
+ 
++/// The worker pools sized for a PC with `cpus` logical processors. The engine's own sizes are
++/// for 8 threads (list translators 8, under-flight writers 6, landers a quarter of the
++/// processors up to 4, pipeline makers two thirds up to 16, but 8 on a PC with 32 GB or less);
++/// from 16 threads miranda's launcher (OBERON-gg/miranda, GPL-3.0; AnyXboxX and Vice-Tay:
++/// heavy scenes +22 to 29 % on a 4070 SUPER) sets 12, 8 and 6 (8 from 24 threads) and 12
++/// makers. Nothing below 16: a PC with fewer threads is left at the engine's sizes.
++///
++/// What the pools can add in memory: the three thread pools hold stacks (2 MiB of address
++/// space each, a few hundred KiB touched) and scratch bounded by the lists in flight, which
++/// their number does not change. The makers' compiles are held to the PC's commit and memory
++/// floors by `compilemem.rs` and `memguard.rs` (a compile starts only while the commit left
++/// less what the compiles running are expected to take stays over 4,096 MB), so more makers
++/// cannot take the commit under that floor; the most they add is four compiles a time at a
++/// PC of 32 GB or less (12 against 8).
++fn pools_for(cpus: usize) -> Vec<(&'static str, &'static str)> {
++    if cpus < 16 {
++        return Vec::new();
++    }
++    vec![
++        ("VICTORY_THIN_THREADS", "12"),
++        ("VICTORY_UNDER_THREADS", "8"),
++        ("VICTORY_LAND_THREADS", if cpus >= 24 { "8" } else { "6" }),
++        ("VICTORY_PIPELINE_WORKERS", "12"),
++    ]
++}
++
++/// [`settings_for`] on this PC.
++fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (BTreeMap<String, String>, bool) {
++    let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
++    settings_for(o, menu, streamline, cpus)
++}
++
+ /// The settings of a start and whether it is the Series S profile: the
+ /// options, what the menu saved over them (`menu`), `--set` over both.
+-/// `streamline`: the folder with NVIDIA's files, if there is one.
+-fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (BTreeMap<String, String>, bool) {
++/// `streamline`: the folder with NVIDIA's files, if there is one. `cpus`: the PC's logical
++/// processors ([`pools_for`]; `--set VICTORY_POOLS_BY_CPU=0` leaves the pools at the engine's
++/// sizes, and a pool named in `--set` or by the menu keeps its value).
++fn settings_for(
++    o: &Play,
++    menu: &[(String, String)],
++    streamline: Option<&Path>,
++    cpus: usize,
++) -> (BTreeMap<String, String>, bool) {
+     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+     let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
+     let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
+@@ -395,6 +449,11 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
+     for (k, v) in o.more.iter().filter_map(|m| m.split_once('=')) {
+         s.insert(k.trim().to_owned(), v.trim().to_owned());
+     }
++    if s.get("VICTORY_POOLS_BY_CPU").is_none_or(|v| v != "0") {
++        for (k, v) in pools_for(cpus) {
++            s.entry(k.to_owned()).or_insert_with(|| v.to_owned());
++        }
++    }
+     // For the menu: what it shows as the current choices.
+     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
+     set("VICTORY_MENU_CONSOLE", if series_s { "series-s" } else { "series-x" });
+@@ -1096,6 +1155,61 @@ mod tests {
+         assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-x"), Some("1000")));
+     }
+ 
++    #[test]
++    fn the_pools_follow_the_processors_and_the_switch_turns_them_off() {
++        let dir = Some(Path::new("x"));
++        let pool = |s: &BTreeMap<String, String>, k: &str| s.get(k).cloned();
++        // 8 and 12 threads: the engine's sizes (nothing set)
++        for cpus in [4, 8, 12, 15] {
++            let (s, _) = settings_for(&options(), &[], dir, cpus);
++            for k in ["VICTORY_THIN_THREADS", "VICTORY_UNDER_THREADS", "VICTORY_LAND_THREADS", "VICTORY_PIPELINE_WORKERS"] {
++                assert_eq!(pool(&s, k), None, "{cpus} {k}");
++            }
++        }
++        // 16: 12, 8, 6 and 12 makers; 24: the landers 8
++        let (s, _) = settings_for(&options(), &[], dir, 16);
++        assert_eq!(pool(&s, "VICTORY_THIN_THREADS").as_deref(), Some("12"));
++        assert_eq!(pool(&s, "VICTORY_UNDER_THREADS").as_deref(), Some("8"));
++        assert_eq!(pool(&s, "VICTORY_LAND_THREADS").as_deref(), Some("6"));
++        assert_eq!(pool(&s, "VICTORY_PIPELINE_WORKERS").as_deref(), Some("12"));
++        let (s, _) = settings_for(&options(), &[], dir, 24);
++        assert_eq!(pool(&s, "VICTORY_LAND_THREADS").as_deref(), Some("8"));
++        let (s, _) = settings_for(&options(), &[], dir, 32);
++        assert_eq!(pool(&s, "VICTORY_LAND_THREADS").as_deref(), Some("8"));
++        // a pool named by --set keeps its value, the others scale
++        let mut o = options();
++        o.more = vec!["VICTORY_THIN_THREADS=4".to_owned()];
++        let (s, _) = settings_for(&o, &[], dir, 16);
++        assert_eq!(pool(&s, "VICTORY_THIN_THREADS").as_deref(), Some("4"));
++        assert_eq!(pool(&s, "VICTORY_UNDER_THREADS").as_deref(), Some("8"));
++        // so does one the menu saved
++        let (s, _) = settings_for(&options(), &parse_menu("VICTORY_UNDER_THREADS=3\r\n"), dir, 16);
++        assert_eq!(pool(&s, "VICTORY_UNDER_THREADS").as_deref(), Some("3"));
++        // the switch: the engine's sizes at any PC
++        let mut o = options();
++        o.more = vec!["VICTORY_POOLS_BY_CPU=0".to_owned()];
++        let (s, _) = settings_for(&o, &[], dir, 32);
++        for k in ["VICTORY_THIN_THREADS", "VICTORY_UNDER_THREADS", "VICTORY_LAND_THREADS", "VICTORY_PIPELINE_WORKERS"] {
++            assert_eq!(pool(&s, k), None, "{k}");
++        }
++    }
++
++    #[test]
++    fn the_miranda_settings_are_in_and_the_card_is_not_kept_awake() {
++        let (s, _) = settings_for(&options(), &[], None, 8);
++        let get = |k: &str| s.get(k).map(String::as_str);
++        assert_eq!(get("VICTORY_CARD_AWAKE"), None);
++        assert_eq!(get("VICTORY_PLACED_ORDER"), Some("1"));
++        assert_eq!((get("VICTORY_PIPELINE_LOWEST"), get("VICTORY_PIPELINE_SLOW")), (Some("0"), Some("0")));
++        // kept at 16 on purpose (24 drove the free memory down to 240 MB during loads)
++        assert_eq!(get("VICTORY_TEXTURE_STAGE_MS"), Some("16"));
++        // and the old way is one --set away
++        let mut o = options();
++        o.more = vec!["VICTORY_CARD_AWAKE=1".to_owned()];
++        let (s, _) = settings_for(&o, &[], None, 8);
++        assert_eq!(s.get("VICTORY_CARD_AWAKE").map(String::as_str), Some("1"));
++    }
++
+     #[test]
+     fn without_nvidias_files_there_is_no_dlss() {
+         let (s, _) = settings(&options(), &[], None);

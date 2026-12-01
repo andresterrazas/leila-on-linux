@@ -1,0 +1,25 @@
+From 4cbfcb03e089afa79558d2682ea8abcb20184333 Mon Sep 17 00:00:00 2001
+From: ALi <159044754+tshadofr@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 00:45:04 +0300
+Subject: [PATCH 141/156] Leila: MFG Unlocker loaded when a launcher asks for
+ it in run
+
+---
+ apps/victory/src/main.rs | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/apps/victory/src/main.rs b/apps/victory/src/main.rs
+index 8c11981f..0ca522e2 100644
+--- a/apps/victory/src/main.rs
++++ b/apps/victory/src/main.rs
+@@ -531,6 +531,10 @@ fn main() -> Result<()> {
+             title_args,
+         } => {
+             victory_hle::runtime::set_title_args(title_args);
++            #[cfg(windows)]
++            if execute && std::env::var_os("VICTORY_MFG_UNLOCKER").is_some_and(|v| v == "1") {
++                play::load_mfg();
++            }
+             run::run(&exe, unimplemented, strict, execute, console)
+         }
+         #[cfg(all(windows, feature = "diagnostics"))]

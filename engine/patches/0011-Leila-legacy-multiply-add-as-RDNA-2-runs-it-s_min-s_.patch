@@ -1,7 +1,7 @@
-From 3f2dd1931ed4050b32de586ee6d52690a97efd5d Mon Sep 17 00:00:00 2001
+From b7d5b3dee294bb85188b1986e084dfa9de554ffc Mon Sep 17 00:00:00 2001
 From: ALi <159044754+tshadofr@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 02:32:47 +0300
-Subject: [PATCH 11/19] Leila: legacy multiply-add as RDNA 2 runs it,
+Subject: [PATCH 011/156] Leila: legacy multiply-add as RDNA 2 runs it,
  s_min/s_max set SCC, null views one texel, colours held to the HDR range
 
 - v_mac_legacy_f32 / v_mad_legacy_f32: sources flushed, one rounding, +0 where
@@ -32,7 +32,7 @@ Tests: victory-shader 311 passed, 0 failed.
  3 files changed, 169 insertions(+), 15 deletions(-)
 
 diff --git a/crates/victory-gpu/src/shader_cache.rs b/crates/victory-gpu/src/shader_cache.rs
-index 9a518f0..8d02abe 100644
+index 9a518f00..8d02abef 100644
 --- a/crates/victory-gpu/src/shader_cache.rs
 +++ b/crates/victory-gpu/src/shader_cache.rs
 @@ -83,6 +83,9 @@ fn build() -> [u8; 32] {
@@ -46,7 +46,7 @@ index 9a518f0..8d02abe 100644
              bytes.extend_from_slice(name.as_bytes());
              bytes.push(b'=');
 diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
-index 48513de..74c563f 100644
+index 48513de7..74c563fc 100644
 --- a/crates/victory-shader/src/emit/lower.rs
 +++ b/crates/victory-shader/src/emit/lower.rs
 @@ -99,6 +99,27 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
@@ -255,7 +255,7 @@ index 48513de..74c563f 100644
                  _ => (".i32", x),
              };
 diff --git a/crates/victory-shader/src/emit/valu_tests.rs b/crates/victory-shader/src/emit/valu_tests.rs
-index 6622452..20fc4a5 100644
+index 66224526..20fc4a5a 100644
 --- a/crates/victory-shader/src/emit/valu_tests.rs
 +++ b/crates/victory-shader/src/emit/valu_tests.rs
 @@ -262,6 +262,31 @@ fn run_cases_on(

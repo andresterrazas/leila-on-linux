@@ -1,8 +1,8 @@
-From 68d0a97ca42966e1a846c1314c25d2e19b864dcb Mon Sep 17 00:00:00 2001
+From dedf44283308a0d555f18c3b8cce959252a2d546 Mon Sep 17 00:00:00 2001
 From: ALi <159044754+tshadofr@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 14:26:32 +0300
-Subject: [PATCH 25/25] Leila: a mirror's view is given the light around it, so
- rooms in mirrors are not black
+Subject: [PATCH 025/156] Leila: a mirror's view is given the light around it,
+ so rooms in mirrors are not black
 
 ---
  crates/victory-gpu/src/ambient.rs  |  19 ++

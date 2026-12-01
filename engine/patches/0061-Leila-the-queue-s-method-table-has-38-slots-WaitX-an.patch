@@ -1,0 +1,97 @@
+From 91c8525c594930a5881bd57ecf00a0be5de2d482 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 22:14:04 +0000
+Subject: [PATCH 061/156] Leila: the queue's method table has 38 slots (WaitX
+ and EnableLiveDebuggingX are the last two)
+
+The queue table had 36 slots, but the title's newest layout has 38: a call of EnableLiveDebuggingX (0x120) or WaitX (0x128) read past the end of our static table and jumped to whatever followed it.
+
+- queue.rs: the table is 38 slots for both layouts (`SLOTS`), the slots past our methods logging as every other unbound one does.
+- The two new slots are bound, both with the call's shape known: EnableLiveDebuggingX succeeds, and WaitX `(fence, value, sync)` is the queue's Wait (its third argument names which stages to sync and means nothing to a host that runs submissions in the order given). In the older layout they sit two slots earlier, as everything from 0x70 does.
+
+Unverified in game: whether the title calls either (WaitX in place of Wait would have crashed or hung it before, so likely not).
+
+Tests: the_table_reaches_wait_x (both tables 38 long, the last two bound and the same in both layouts).
+---
+ crates/victory-gpu/src/queue.rs | 35 ++++++++++++++++++++++++++-------
+ 1 file changed, 28 insertions(+), 7 deletions(-)
+
+diff --git a/crates/victory-gpu/src/queue.rs b/crates/victory-gpu/src/queue.rs
+index 9d7d01dd..bf4740d7 100644
+--- a/crates/victory-gpu/src/queue.rs
++++ b/crates/victory-gpu/src/queue.rs
+@@ -1390,7 +1390,7 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
+ /// The queue methods by their slot in older titles' queues (the 2020-era
+ /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
+ /// then console ones).
+-const METHODS: [(usize, *const ()); 17] = [
++const METHODS: [(usize, *const ()); 19] = [
+     (0, query as *const ()),
+     (2, release as *const ()),
+     (7, object::parent_device as *const ()), // 0x38
+@@ -1409,7 +1409,8 @@ const METHODS: [(usize, *const ()); 17] = [
+     (30, present as *const ()),              // 0xf0
+     (33, execute_x as *const ()),            // 0x108
+     (32, signal2_x as *const ()),            // 0x100
+-
++    (34, object::ignore as *const ()),       // 0x110 EnableLiveDebuggingX (0x120 in newer layouts)
++    (35, wait as *const ()),                 // 0x118 WaitX (0x128): `(fence, value, sync)`
+ ];
+ 
+ /// Newer titles' queues have two more methods before Signal, which moved
+@@ -1423,8 +1424,8 @@ const fn newer_slot(slot: usize) -> usize {
+     if slot >= 14 { slot + 2 } else { slot }
+ }
+ 
+-const fn queue_table(newer: bool) -> [*const (); 36] {
+-    let mut f = object::d3d12_object(object::missing_table::<QUEUE, 36>());
++const fn queue_table(newer: bool) -> [*const (); SLOTS] {
++    let mut f = object::d3d12_object(object::missing_table::<QUEUE, SLOTS>());
+     let mut i = 0;
+     while i < METHODS.len() {
+         let (slot, method) = METHODS[i];
+@@ -1434,8 +1435,12 @@ const fn queue_table(newer: bool) -> [*const (); 36] {
+     f
+ }
+ 
+-static FUNCTIONS: Table<36> = Table(queue_table(false));
+-static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
++/// The slots of the newest layout, through WaitX at 0x128: a call of any of
++/// them reads our table, whatever it does.
++const SLOTS: usize = 38;
++
++static FUNCTIONS: Table<SLOTS> = Table(queue_table(false));
++static NEWER_FUNCTIONS: Table<SLOTS> = Table(queue_table(true));
+ 
+ #[cfg(test)]
+ mod tests {
+@@ -1509,12 +1514,28 @@ mod tests {
+         assert_eq!(new[35], execute_x as *const ()); // 0x118
+     }
+ 
++    /// The table is as long as the newest layout, and holds the last two
++    /// methods.
++    #[test]
++    fn the_table_reaches_wait_x() {
++        assert_eq!(queue_table(true).len(), 38);
++        assert_eq!(FUNCTIONS.0.len(), 38);
++        assert_eq!(NEWER_FUNCTIONS.0.len(), 38);
++        let (old, new) = (queue_table(false), queue_table(true));
++        // EnableLiveDebuggingX 0x120, WaitX 0x128.
++        for (slot, old_slot) in [(36, 34), (37, 35)] {
++            assert_ne!(new[slot], object::missing_table::<QUEUE, SLOTS>()[slot], "slot {slot}");
++            assert_eq!(new[slot], old[old_slot]);
++        }
++
++    }
++
+     /// The copy and clear methods are in the table at the slots the title
+     /// calls them (0xe8 and 0xf0 in newer layouts), beside the batch form.
+     #[test]
+     fn page_mapping_methods_are_bound() {
+         let (old, new) = (queue_table(false), queue_table(true));
+-        let missing = object::missing_table::<QUEUE, 36>();
++        let missing = object::missing_table::<QUEUE, SLOTS>();
+         for (slot, method) in [
+             (27, copy_page_mappings_one as *const ()),
+             (28, clear_page_mappings as *const ()),

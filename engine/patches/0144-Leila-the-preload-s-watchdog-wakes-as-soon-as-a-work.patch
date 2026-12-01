@@ -1,0 +1,40 @@
+From 88d52c3ea757c680bffacf5caf3fdc7c55929566 Mon Sep 17 00:00:00 2001
+From: ALi <159044754+tshadofr@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 16:43:45 +0300
+Subject: [PATCH 144/156] Leila: the preload's watchdog wakes as soon as a
+ worker finishes
+
+---
+ apps/victory/src/warm.rs | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/apps/victory/src/warm.rs b/apps/victory/src/warm.rs
+index 2a2dd2fa..4041238d 100644
+--- a/apps/victory/src/warm.rs
++++ b/apps/victory/src/warm.rs
+@@ -230,9 +230,12 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
+     let hung = AtomicBool::new(false);
+     let mut made = 0;
+     std::thread::scope(|s| {
+-        s.spawn(|| {
+-            while !over.load(Ordering::Relaxed) {
+-                std::thread::sleep(Duration::from_millis(500));
++        let watchdog = s.spawn(|| {
++            loop {
++                std::thread::park_timeout(Duration::from_millis(500));
++                if over.load(Ordering::Acquire) {
++                    return;
++                }
+                 if lock(&heard).elapsed() > LONGEST {
+                     hung.store(true, Ordering::Relaxed);
+                     let _ = lock(&process).kill();
+@@ -251,7 +254,8 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
+                 each(n, ms, there == "1");
+             }
+         }
+-        over.store(true, Ordering::Relaxed);
++        over.store(true, Ordering::Release);
++        watchdog.thread().unpark();
+     });
+     let status = lock(&process).wait();
+     let well = status.as_ref().is_ok_and(|s| s.success());

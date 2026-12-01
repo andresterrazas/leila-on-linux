@@ -1,7 +1,7 @@
-From 9eb86de08f56ca41a9df2e7be13a94ff63a32fa8 Mon Sep 17 00:00:00 2001
+From f6d2580de4f25c25e331e20fc5d0ed2262aaacd1 Mon Sep 17 00:00:00 2001
 From: ALi <159044754+tshadofr@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 14:48:47 +0300
-Subject: [PATCH 27/28] Leila: refreshed pages compared with the AVX2 routine
+Subject: [PATCH 027/156] Leila: refreshed pages compared with the AVX2 routine
 
 ---
  crates/victory-gpu/src/shadow.rs | 2 +-

@@ -1,0 +1,1191 @@
+From 121d5155897e22238f48f0965303866d43cb7ed5 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 21:20:50 +0000
+Subject: [PATCH 065/156] Leila: a music player in the mod menu, the songs of
+ the game's own audio.rpf, named by the owner
+
+The mod menu (VICTORY_LEILA_MENU=1) gets a Music page. It lists the songs found in the game's audio.rpf and plays the one picked on the PC's sound (waveOut, 48 kHz stereo), and each can be given a name.
+
+audio.rpf's tables are encrypted (the title's own cipher, a 128-bit block cipher in CBC mode with one key for every archive), but the files inside are not: they are plain AWC containers ("ADAT"), each at a 2 KB boundary. So the songs are found by reading the archive once from end to end (about 15 s for 28 GB), and the list is kept in %LOCALAPPDATA%\victory\leila-music\songs.txt until the archive changes. Music and radio are the streamed containers (flags 0xFF25): a stream-format chunk (blocks, block size, per channel its samples and rate), and 512 KB blocks of 2 KB pages per channel, each page Opus packets of 20 ms at 48 kHz after their 16-bit lengths. They are decoded with opus-pure (the decoder the engine's xapu already uses). A station's mix is cut into songs at its trackid markers (chunk 0xBD: joaat("trackid"), the song's number, its first frame); parts shorter than 20 s are left out. 2137 songs, 1083 of them numbered, about 97 hours.
+
+A song is called "Track <its number>" (or "Song <n>") until it is named. Names are kept in names.txt beside the list, one key<TAB>name a line, so they can be edited by hand too.
+
+Keys on the page: Up and Down pick (Page Up and Down by 14), Enter plays the song or stops it, Left stops, Right names it: letters (Shift for a capital), digits, space and dash, Backspace erases, Enter keeps the name (empty gives back its own), Esc leaves it. The song playing shows how far it is on its line and in the note. The menu's key thread now also watches the letters, digits, space, dash and Page Up and Down.
+
+The game's folder reaches the player from run.rs (set_leila_music_dir). victory-gpu takes opus-pure and windows-sys's Win32_Media_Audio.
+
+Tests: a streamed header, its format, markers, blocks and pages read; a mix cut at its songs (short parts left out) and a song's line in the list read back; the menu's music page listing songs and naming one. Ignored, with VICTORY_MUSIC_RPF: the whole archive read (2137 songs in 14 s), and a song decoded (10 s of track 1838, stereo, rms 5138) and written as a WAV.
+---
+ Cargo.lock                           |   1 +
+ apps/victory/src/run.rs              |   1 +
+ crates/victory-gpu/Cargo.toml        |   3 +-
+ crates/victory-gpu/src/host.rs       |   1 +
+ crates/victory-gpu/src/host/leila.rs | 202 ++++++-
+ crates/victory-gpu/src/host/music.rs | 773 +++++++++++++++++++++++++++
+ crates/victory-gpu/src/lib.rs        |   4 +
+ crates/victory-hle/src/lib.rs        |   2 +-
+ 8 files changed, 980 insertions(+), 7 deletions(-)
+ create mode 100644 crates/victory-gpu/src/host/music.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index e2b279a0..7bff0670 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -676,6 +676,7 @@ version = "0.1.0"
+ dependencies = [
+  "anyhow",
+  "blake3",
++ "opus-pure",
+  "tempfile",
+  "tracing",
+  "victory-formats",
+diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
+index 2e28ba25..04fbf800 100644
+--- a/apps/victory/src/run.rs
++++ b/apps/victory/src/run.rs
+@@ -365,6 +365,7 @@ pub fn run(
+                 victory_hle::provide_leila_actions(victory_hle::LeilaActions { ask: leila_ask, last: victory_loader::leila_actions::last, status: leila_status });
+                 // The menu is written in the title's own font, found in its image.
+                 victory_hle::install_leila_font(image.base());
++                victory_hle::set_leila_music_dir(title_dir);
+             }
+             Err(why) => println!("leila menu: off: {why}"),
+         }
+diff --git a/crates/victory-gpu/Cargo.toml b/crates/victory-gpu/Cargo.toml
+index 1ffff952..b902ca59 100644
+--- a/crates/victory-gpu/Cargo.toml
++++ b/crates/victory-gpu/Cargo.toml
+@@ -10,6 +10,7 @@ publish.workspace = true
+ [dependencies]
+ blake3.workspace = true
+ zlib-rs.workspace = true
++opus-pure.workspace = true
+ tracing.workspace = true
+ anyhow.workspace = true
+ victory-formats.workspace = true
+@@ -30,7 +31,7 @@ diagnostics = []
+ workspace = true
+ 
+ [target.'cfg(windows)'.dependencies]
+-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_WinTrust", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
++windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Media", "Win32_Media_Audio", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_WinTrust", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+ windows = { workspace = true, features = [
+     "Win32_Graphics_Direct3D",
+     "Win32_Graphics_Direct3D_Fxc",
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index cdc2e686..e4ac513c 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -4549,6 +4549,7 @@ mod card_steps;
+ pub(crate) mod indirects;
+ mod font;
+ pub(crate) mod leila;
++pub(crate) mod music;
+ pub(crate) mod aurora;
+ mod menu;
+ mod panel;
+diff --git a/crates/victory-gpu/src/host/leila.rs b/crates/victory-gpu/src/host/leila.rs
+index fa3a817a..5b88ed71 100644
+--- a/crates/victory-gpu/src/host/leila.rs
++++ b/crates/victory-gpu/src/host/leila.rs
+@@ -19,10 +19,11 @@ use std::time::{Duration, Instant};
+ 
+ use windows::Win32::Graphics::Direct3D12::*;
+ use windows::Win32::Graphics::Dxgi::Common::*;
+-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_BACK, VK_DOWN, VK_ESCAPE, VK_F2, VK_F4, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP};
++use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_BACK, VK_DOWN, VK_ESCAPE, VK_F2, VK_F4, VK_LEFT, VK_NEXT, VK_OEM_MINUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP};
+ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+ 
+ use super::aurora::{self, Painter, View};
++use super::music::{self, Catalog};
+ use super::{Host, HostList};
+ /// What the menu asks the game to do.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -126,6 +127,12 @@ impl Line {
+ 
+ const PLAYER: usize = 1;
+ const WORLD: usize = 3;
++/// The music page: its lines are the songs found in the game's files (`music.rs`).
++const MUSIC: usize = 7;
++/// Songs shown at once on the music page.
++const ROWS: usize = 14;
++/// A letter key pressed with Shift held.
++const SHIFTED: u16 = 0x100;
+ 
+ /// The pages: a title and its lines. The first is the main page.
+ const PAGES: &[(&str, &[Line])] = &[
+@@ -137,6 +144,7 @@ const PAGES: &[(&str, &[Line])] = &[
+             Line::Page("World", WORLD),
+             Line::Page("Teleport", 4),
+             Line::Page("Info", 5),
++            Line::Page("Music", MUSIC),
+             Line::Page("Settings", 6),
+         ],
+     ),
+@@ -197,6 +205,7 @@ const PAGES: &[(&str, &[Line])] = &[
+         ],
+     ),
+     ("Settings", &[Line::Toggle("Frame rate counter", Flag::Fps)]),
++    ("Music", &[]),
+ ];
+ 
+ /// Keys pressed, gathered on a thread of their own every 10 ms (a frame can last longer than a press).
+@@ -204,19 +213,23 @@ fn keys() -> &'static Mutex<Vec<u16>> {
+     static KEYS: OnceLock<Mutex<Vec<u16>>> = OnceLock::new();
+     KEYS.get_or_init(|| {
+         let _ = std::thread::Builder::new().name("leila menu keys".into()).spawn(|| {
+-            const WATCHED: [u16; 9] = [VK_F2, VK_F4, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_BACK];
+-            let mut was = [false; WATCHED.len()];
++            // The menu's keys, and the letters, digits, space and dash a song's name is typed with.
++            let mut watched = vec![VK_F2, VK_F4, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_BACK, VK_PRIOR, VK_NEXT, VK_SPACE, VK_OEM_MINUS];
++            watched.extend((u16::from(b'A')..=u16::from(b'Z')).chain(u16::from(b'0')..=u16::from(b'9')));
++            let mut was = vec![false; watched.len()];
+             loop {
+                 std::thread::sleep(Duration::from_millis(10));
+                 let mut process = 0;
+                 // SAFETY: plain queries; room for the answer.
+                 unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+                 let ours = process == std::process::id();
+-                for (i, &vk) in WATCHED.iter().enumerate() {
++                for (i, &vk) in watched.iter().enumerate() {
+                     // SAFETY: a plain query.
+                     let down = ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
+                     if down && !was[i] {
+-                        keys().lock().unwrap_or_else(|e| e.into_inner()).push(vk);
++                        // SAFETY: a plain query.
++                        let shift = letter(vk) && unsafe { GetAsyncKeyState(i32::from(VK_SHIFT)) } < 0;
++                        keys().lock().unwrap_or_else(|e| e.into_inner()).push(if shift { vk | SHIFTED } else { vk });
+                     }
+                     was[i] = down;
+                 }
+@@ -253,9 +266,22 @@ pub(super) struct Leila {
+     weather: usize,
+     /// The last action's words and when they changed: shown for a few seconds.
+     said: (String, Option<Instant>),
++    /// The song picked on the music page, and the name being typed for it.
++    song: usize,
++    naming: Option<String>,
+     painter: Painter,
+ }
+ 
++/// A letter key (`A`-`Z`), which Shift makes a capital.
++fn letter(vk: u16) -> bool {
++    (u16::from(b'A')..=u16::from(b'Z')).contains(&vk)
++}
++
++/// A time as minutes and seconds.
++fn clock(seconds: u64) -> String {
++    format!("{}:{:02}", seconds / 60, seconds % 60)
++}
++
+ /// How long what an action said is shown.
+ const SAID_FOR: Duration = Duration::from_secs(4);
+ 
+@@ -275,6 +301,8 @@ impl Leila {
+             hour: 12,
+             weather: 0,
+             said: (String::new(), None),
++            song: 0,
++            naming: None,
+             painter: Painter::new(),
+         }
+     }
+@@ -360,6 +388,9 @@ impl Leila {
+     /// on its band, a slider's value between arrows, a switch as a pill, a readout on the right), a note
+     /// (what the last action said) and the keys in the footer.
+     fn view(&mut self) -> View {
++        if self.page == MUSIC {
++            return self.music_view();
++        }
+         let (page, lines) = PAGES[self.page];
+         let main = self.page == 0;
+         let status = if lines.iter().any(|l| matches!(l, Line::Show(..))) { Self::status() } else { Status::default() };
+@@ -431,6 +462,9 @@ impl Leila {
+         if !open {
+             return Shown::Same;
+         }
++        if self.page == MUSIC {
++            return self.music_press(vk);
++        }
+         let lines = PAGES[self.page].1;
+         let line = lines[self.at];
+         match vk {
+@@ -457,6 +491,132 @@ impl Leila {
+         Shown::Same
+     }
+ 
++    /// The music page: the songs (a window of them round the one picked), the one playing with
++    /// how far it is, the name being typed on the picked line.
++    fn music_view(&mut self) -> View {
++        let now = music::now();
++        let item = |text: String, detail: String, picked: bool| aurora::Line::Item { text, detail, state: None, picked };
++        let (lines, subtitle) = match music::catalog() {
++            Catalog::Ready(songs) if !songs.is_empty() => {
++                self.song = self.song.min(songs.len() - 1);
++                let top = self.song.saturating_sub(ROWS / 2).min(songs.len().saturating_sub(ROWS));
++                let lines = (top..(top + ROWS).min(songs.len()))
++                    .map(|i| {
++                        let s = &songs[i];
++                        let picked = i == self.song;
++                        let text = match &self.naming {
++                            Some(typed) if picked => format!("{typed}_"),
++                            _ => plain(&music::name(s, i)),
++                        };
++                        let detail = match &now {
++                            Some((p, at)) if p == s => format!("\u{4} {} / {}", clock(*at), clock(s.seconds())),
++                            _ => clock(s.seconds()),
++                        };
++                        item(text, detail, picked)
++                    })
++                    .collect();
++                (lines, format!("Leila / Music  {} of {}", self.song + 1, songs.len()))
++            }
++            Catalog::Ready(_) => (vec![item("No songs found in audio.rpf".into(), String::new(), true)], "Leila / Music".into()),
++            Catalog::Failed(why) => (vec![item(plain(&why), String::new(), true)], "Leila / Music".into()),
++            Catalog::Idle | Catalog::Looking(..) => {
++                let detail = match music::catalog() {
++                    Catalog::Looking(done, all) if all > 1 => format!("{} of {} GB", done >> 30, all >> 30),
++                    _ => String::new(),
++                };
++                (vec![item("Looking for songs".into(), detail, true)], "Leila / Music  (once, then kept)".into())
++            }
++        };
++        let note = if self.naming.is_some() {
++            "Type its name: Enter keeps it, Esc does not".to_owned()
++        } else if let Some((s, at)) = &now {
++            let songs = match music::catalog() {
++                Catalog::Ready(songs) => songs,
++                _ => Default::default(),
++            };
++            let index = songs.iter().position(|x| x == s).unwrap_or(0);
++            plain(&format!("Playing {} ({})", music::name(s, index), clock(*at)))
++        } else {
++            String::new()
++        };
++        let keys: &[(&str, &str)] = if self.naming.is_some() {
++            &[("Enter", "Keep"), ("Esc", "Cancel"), ("Bksp", "Erase")]
++        } else {
++            &[("\u{1}\u{2}", "Pick"), ("Enter", "Play / stop"), ("\u{4}", "Name"), ("\u{3}", "Stop"), ("Esc", "Back")]
++        };
++        View {
++            name: "Leila".to_owned(),
++            title: String::new(),
++            cap: "F2 / F4".to_owned(),
++            subtitle,
++            lines,
++            note,
++            keys: keys.iter().map(|&(k, w)| (k.to_owned(), w.to_owned())).collect(),
++        }
++    }
++
++    /// A key on the music page. Up and Down pick a song (Page Up and Down by a window), Enter plays
++    /// it or stops it, Left stops, Right starts naming it; while naming, letters, digits, space and
++    /// dash are typed, Backspace erases, Enter keeps the name (an empty one gives back its own) and
++    /// Esc leaves it as it was.
++    fn music_press(&mut self, vk: u16) -> Shown {
++        let songs = match music::catalog() {
++            Catalog::Ready(songs) => songs,
++            _ => Default::default(),
++        };
++        let picked = songs.get(self.song);
++        if let Some(typed) = &mut self.naming {
++            let key = vk & !SHIFTED;
++            match key {
++                VK_RETURN => {
++                    if let Some(s) = picked {
++                        music::set_name(s, typed);
++                    }
++                    self.naming = None;
++                }
++                VK_ESCAPE => self.naming = None,
++                VK_BACK => {
++                    typed.pop();
++                }
++                _ if typed.len() >= 40 => {}
++                VK_SPACE => typed.push(' '),
++                VK_OEM_MINUS => typed.push('-'),
++                k if letter(k) => typed.push(if vk & SHIFTED != 0 { k as u8 as char } else { (k as u8).to_ascii_lowercase() as char }),
++                k if (u16::from(b'0')..=u16::from(b'9')).contains(&k) => typed.push(k as u8 as char),
++                _ => {}
++            }
++            return Shown::Same;
++        }
++        let len = songs.len().max(1);
++        match vk {
++            VK_UP => self.song = (self.song + len - 1) % len,
++            VK_DOWN => self.song = (self.song + 1) % len,
++            VK_PRIOR => self.song = self.song.saturating_sub(ROWS),
++            VK_NEXT => self.song = (self.song + ROWS).min(len - 1),
++            VK_RETURN => {
++                if let Some(s) = picked {
++                    if music::now().is_some_and(|(p, _)| &p == s) {
++                        music::stop();
++                    } else {
++                        music::play(s);
++                    }
++                }
++            }
++            VK_LEFT => music::stop(),
++            VK_RIGHT => {
++                if let Some(s) = picked {
++                    self.naming = Some(music::name(s, self.song));
++                }
++            }
++            VK_ESCAPE | VK_BACK => match self.back.pop() {
++                Some((page, at)) => (self.page, self.at) = (page, at),
++                None => return Shown::Closed,
++            },
++            _ => {}
++        }
++        Shown::Same
++    }
++
+     /// Keys taken once a frame.
+     pub(super) fn frame(&mut self) {
+         if !wanted() {
+@@ -608,6 +768,38 @@ mod tests {
+         assert_eq!(leila.press(VK_BACK, true), Shown::Closed);
+     }
+ 
++    /// The music page lists the songs found, by number until named; Right names the one picked
++    /// (letters typed, Shift for a capital, Backspace erases), Enter keeps the name, Esc goes back.
++    #[test]
++    fn songs_are_listed_and_named() {
++        let song = |track, start| music::Song { awc: 0x800, data: 0x1000, data_len: 0x80000, block: 0x80000, blocks: 1, channels: 1, channel: 0, opus: 2, start, end: start + 48_000 * 200, track };
++        music::set_songs_for_test(vec![song(Some(1838), 0), song(None, 48_000 * 200)]);
++        let mut leila = menu();
++        leila.enter(MUSIC);
++        let shown = items(&leila.view());
++        assert_eq!(shown[0], ("Track 1838".to_owned(), "3:20".to_owned(), None, true));
++        assert_eq!(shown[1].0, "Song 2");
++        leila.press(VK_DOWN, true);
++        leila.press(VK_RIGHT, true);
++        for _ in 0..6 {
++            leila.press(VK_BACK, true);
++        }
++        for vk in [u16::from(b'H') | SHIFTED, u16::from(b'I'), VK_SPACE, u16::from(b'2'), u16::from(b'X')] {
++            leila.press(vk, true);
++        }
++        leila.press(VK_BACK, true);
++        assert_eq!(items(&leila.view())[1].0, "Hi 2_");
++        leila.press(VK_RETURN, true);
++        assert_eq!(items(&leila.view())[1].0, "Hi 2");
++        // Esc while naming leaves the name; then Esc goes back to the main page.
++        leila.press(VK_RIGHT, true);
++        leila.press(u16::from(b'Z'), true);
++        leila.press(VK_ESCAPE, true);
++        assert_eq!(items(&leila.view())[1].0, "Hi 2");
++        assert_eq!(leila.press(VK_ESCAPE, true), Shown::Same);
++        assert_eq!(leila.page, 0);
++    }
++
+     /// Weather and the hour go round.
+     #[test]
+     fn sliders_go_round() {
+diff --git a/crates/victory-gpu/src/host/music.rs b/crates/victory-gpu/src/host/music.rs
+new file mode 100644
+index 00000000..e3ea1916
+--- /dev/null
++++ b/crates/victory-gpu/src/host/music.rs
+@@ -0,0 +1,773 @@
++//! Leila's music player: the songs in the title's own `audio.rpf`, played on the PC.
++//!
++//! The archive's tables are encrypted (by the title's own cipher, a 128-bit block cipher in CBC
++//! mode with one key for every archive), but what they hold is not: the sound files inside it are
++//! plain AWC containers (`ADAT`), each at a 2 KB boundary of the archive. So the songs are found by
++//! reading the archive once from end to end, without its tables, and the list is kept in a file
++//! (`%LOCALAPPDATA%\victory\leila-music\songs.txt`) until the archive changes.
++//!
++//! Music and radio are the *streamed* containers (flags `0xFF25`, with a stream-format chunk `0x48`):
++//! blocks of 512 KB, each a header (per channel: its page count and samples, then its seek table)
++//! and 2 KB pages per channel, each page Opus packets of 20 ms at 48 kHz, every one after its length
++//! as a 16-bit number. A station's mix is cut into songs at its `trackid` markers (chunk `0xBD`:
++//! the hash of `trackid`, the song's number as a float, the frame it starts at).
++//!
++//! The names are the owner's own: a song is called by its number until it is given a name, which
++//! is kept in `names.txt` beside the list (one `key<TAB>name` a line, so it can be edited by hand).
++
++use std::collections::HashMap;
++use std::fs::File;
++use std::io::{Read, Seek, SeekFrom};
++use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::{Arc, Mutex, OnceLock};
++use std::time::Duration;
++
++/// `joaat("trackid")`: a radio song's start.
++const TRACKID: u32 = 0xA6D9_3246;
++/// A page of a streamed container.
++const PAGE: u64 = 0x800;
++/// Songs shorter than this are left out (stingers, jingles).
++const SHORTEST: u64 = 20 * 48_000;
++
++/// One song: where its stream is and which part of it.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(super) struct Song {
++    /// The container's place in the archive.
++    pub awc: u64,
++    /// Its data chunk, and how long it is.
++    pub data: u64,
++    pub data_len: u64,
++    pub block: u64,
++    pub blocks: u32,
++    /// Channels of the container (each an Opus stream), and the one this song is.
++    pub channels: u32,
++    pub channel: u32,
++    /// Opus channels of the stream (1 or 2).
++    pub opus: u32,
++    /// The song's first frame and the one after its last (48 kHz).
++    pub start: u64,
++    pub end: u64,
++    /// Its number in the title's radio (its `trackid`).
++    pub track: Option<u32>,
++}
++
++impl Song {
++    /// What the song is known by in the names file.
++    pub fn key(&self) -> String {
++        format!("{:x}.{}.{}", self.awc, self.channel, self.start)
++    }
++    pub fn seconds(&self) -> u64 {
++        (self.end - self.start) / 48_000
++    }
++    fn line(&self) -> String {
++        let t = self.track.map_or("-".to_owned(), |t| t.to_string());
++        format!("{} {} {} {} {} {} {} {} {} {} {}", self.awc, self.data, self.data_len, self.block, self.blocks, self.channels, self.channel, self.opus, self.start, self.end, t)
++    }
++    fn from_line(line: &str) -> Option<Song> {
++        let v: Vec<&str> = line.split(' ').collect();
++        if v.len() != 11 {
++            return None;
++        }
++        let n = |i: usize| v[i].parse::<u64>().ok();
++        Some(Song {
++            awc: n(0)?,
++            data: n(1)?,
++            data_len: n(2)?,
++            block: n(3)?,
++            blocks: n(4)? as u32,
++            channels: n(5)? as u32,
++            channel: n(6)? as u32,
++            opus: n(7)? as u32,
++            start: n(8)?,
++            end: n(9)?,
++            track: v[10].parse().ok(),
++        })
++    }
++}
++
++fn u16_at(b: &[u8], o: usize) -> Option<u16> {
++    Some(u16::from_le_bytes(b.get(o..o + 2)?.try_into().ok()?))
++}
++fn u32_at(b: &[u8], o: usize) -> Option<u32> {
++    Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?))
++}
++fn u64_at(b: &[u8], o: usize) -> Option<u64> {
++    Some(u64::from_le_bytes(b.get(o..o + 8)?.try_into().ok()?))
++}
++
++/// A streamed container's header, as far as the player needs it.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(super) struct Streamed {
++    /// Chunks by type: (size, offset from the container's start).
++    pub format: (u32, u32),
++    pub data: (u32, u32),
++    pub markers: Vec<(u32, u32)>,
++}
++
++/// How long the header (up to the first chunk) is, from its first 16 bytes; `None` if it is not a
++/// streamed container.
++pub(super) fn header_len(first: &[u8]) -> Option<usize> {
++    if first.get(..4)? != b"ADAT" || u16_at(first, 4)? != 1 {
++        return None;
++    }
++    let flags = u16_at(first, 6)?;
++    // Chunk indices (1) and a stream-format chunk (4); the 0x40 layout is not known.
++    if flags & 0x05 != 0x05 || flags & 0x40 != 0 {
++        return None;
++    }
++    let len = u32_at(first, 12)? as usize;
++    (16..0x10_0000).contains(&len).then_some(len)
++}
++
++/// Reads a streamed container's header (its first [`header_len`] bytes): per stream a chunk
++/// index (16 bits) and an id (32 bits), then (flag `0x20`) one more 32-bit word a stream and one,
++/// then the chunks, 64 bits each: offset (28 bits), size (28) and type (8).
++pub(super) fn parse_header(h: &[u8]) -> Option<Streamed> {
++    let flags = u16_at(h, 6)?;
++    let n = u32_at(h, 8)? as usize;
++    let end = u32_at(h, 12)? as usize;
++    if n == 0 || n > 8192 || h.len() < end {
++        return None;
++    }
++    let mut p = 16 + 2 * n + 4 * n;
++    if flags & 0x20 != 0 {
++        p += 4 * (n + 1);
++    }
++    if p > end || !(end - p).is_multiple_of(8) {
++        return None;
++    }
++    let (mut format, mut data, mut markers) = (None, None, Vec::new());
++    for i in 0..(end - p) / 8 {
++        let v = u64_at(h, p + 8 * i)?;
++        let (kind, size, at) = ((v >> 56) as u8, ((v >> 28) & 0x0FFF_FFFF) as u32, (v & 0x0FFF_FFFF) as u32);
++        match kind {
++            0x48 if format.is_none() => format = Some((size, at)),
++            0x55 if data.is_none() => data = Some((size, at)),
++            0xBD => markers.push((size, at)),
++            _ => {}
++        }
++    }
++    Some(Streamed { format: format?, data: data?, markers })
++}
++
++/// The stream-format chunk: blocks, block size, and per channel its samples (counted per Opus
++/// channel) and rate.
++pub(super) fn parse_format(c: &[u8]) -> Option<(u32, u64, Vec<(u32, u16)>)> {
++    let (blocks, block, n) = (u32_at(c, 0)?, u32_at(c, 4)?, u32_at(c, 8)? as usize);
++    if n == 0 || n > 16 || block < PAGE as u32 {
++        return None;
++    }
++    let chans = (0..n).map(|k| Some((u32_at(c, 12 + 16 * k + 4)?, u16_at(c, 12 + 16 * k + 10)?))).collect::<Option<Vec<_>>>()?;
++    Some((blocks, u64::from(block), chans))
++}
++
++/// The `trackid` markers of a markers chunk: (song number, first frame).
++pub(super) fn parse_markers(c: &[u8]) -> Vec<(u32, u64)> {
++    c.chunks_exact(16)
++        .filter(|m| u32_at(m, 0) == Some(TRACKID))
++        .map(|m| (f32::from_le_bytes(m[4..8].try_into().unwrap()) as u32, u64::from(u32_at(m, 8).unwrap())))
++        .collect()
++}
++
++/// A block's header: per channel (pages, samples); and where its pages start.
++pub(super) fn parse_block(b: &[u8], channels: usize) -> Option<(Vec<(u32, u32)>, u64)> {
++    let per = (0..channels).map(|c| Some((u32_at(b, 0x18 * c + 4)?, u32_at(b, 0x18 * c + 12)?))).collect::<Option<Vec<_>>>()?;
++    let pages: u64 = per.iter().map(|&(p, _)| u64::from(p)).sum();
++    let len = 0x18 * channels as u64 + 4 * pages;
++    Some((per, len.div_ceil(PAGE) * PAGE))
++}
++
++/// The Opus packets of a page: each after its length (16 bits), up to a zero length.
++pub(super) fn packets(page: &[u8]) -> impl Iterator<Item = &[u8]> {
++    let mut at = 0;
++    std::iter::from_fn(move || {
++        let len = usize::from(u16_at(page, at)?);
++        let packet = page.get(at + 2..at + 2 + len).filter(|_| len > 0)?;
++        at += 2 + len;
++        Some(packet)
++    })
++}
++
++/// The songs of one container: a song per channel, cut at its `trackid` markers.
++pub(super) fn songs_of(awc: u64, s: &Streamed, format: (u32, u64, Vec<(u32, u16)>), opus: &[u32], marks: &[(u32, u64)]) -> Vec<Song> {
++    let (blocks, block, chans) = format;
++    let mut marks = marks.to_vec();
++    marks.sort_by_key(|m| m.1);
++    marks.dedup_by_key(|m| m.1);
++    let mut out = Vec::new();
++    for (c, &(samples, rate)) in chans.iter().enumerate() {
++        let o = opus.get(c).copied().unwrap_or(1).max(1);
++        if rate != 48_000 {
++            continue;
++        }
++        let total = u64::from(samples) / u64::from(o);
++        let mut cuts: Vec<(Option<u32>, u64)> = marks.iter().filter(|m| m.1 < total).map(|&(t, f)| (Some(t), f)).collect();
++        if cuts.first().is_none_or(|f| f.1 > 0) {
++            cuts.insert(0, (None, 0));
++        }
++        for (i, &(track, start)) in cuts.iter().enumerate() {
++            let end = cuts.get(i + 1).map_or(total, |n| n.1);
++            if end - start >= SHORTEST {
++                out.push(Song {
++                    awc,
++                    data: awc + u64::from(s.data.1),
++                    data_len: u64::from(s.data.0),
++                    block,
++                    blocks,
++                    channels: chans.len() as u32,
++                    channel: c as u32,
++                    opus: o,
++                    start,
++                    end,
++                    track,
++                });
++            }
++        }
++    }
++    out
++}
++
++/// Reads `len` bytes at `at`.
++fn read_at(f: &mut File, at: u64, len: usize) -> std::io::Result<Vec<u8>> {
++    let mut b = vec![0; len];
++    f.seek(SeekFrom::Start(at))?;
++    f.read_exact(&mut b)?;
++    Ok(b)
++}
++
++/// One container's songs, read from the archive.
++fn read_songs(f: &mut File, awc: u64) -> Option<Vec<Song>> {
++    let first = read_at(f, awc, 16).ok()?;
++    let h = read_at(f, awc, header_len(&first)?).ok()?;
++    let s = parse_header(&h)?;
++    let format = parse_format(&read_at(f, awc + u64::from(s.format.1), s.format.0 as usize).ok()?)?;
++    let mut marks = Vec::new();
++    for &(size, at) in &s.markers {
++        marks.extend(parse_markers(&read_at(f, awc + u64::from(at), size as usize).ok()?));
++    }
++    // Each channel's first packet says whether it is mono or stereo.
++    let data = awc + u64::from(s.data.1);
++    let head = read_at(f, data, PAGE as usize * 2).ok()?;
++    let (per, pages_at) = parse_block(&head, format.2.len())?;
++    let mut opus = Vec::new();
++    let mut page = 0;
++    for &(pages, _) in &per {
++        let at = pages_at + page * PAGE;
++        let toc = read_at(f, data + at + 2, 1).ok()?[0];
++        opus.push(if toc & 0x04 != 0 { 2 } else { 1 });
++        page += u64::from(pages);
++    }
++    Some(songs_of(awc, &s, format, &opus, &marks))
++}
++
++/// What the catalog is doing.
++#[derive(Clone, Debug)]
++pub(super) enum Catalog {
++    /// Not asked for yet.
++    Idle,
++    /// Reading the archive: bytes done of all.
++    Looking(u64, u64),
++    Ready(Arc<Vec<Song>>),
++    Failed(String),
++}
++
++struct Shared {
++    catalog: Catalog,
++    names: HashMap<String, String>,
++}
++
++fn shared() -> &'static Mutex<Shared> {
++    static S: OnceLock<Mutex<Shared>> = OnceLock::new();
++    S.get_or_init(|| Mutex::new(Shared { catalog: Catalog::Idle, names: HashMap::new() }))
++}
++fn lock() -> std::sync::MutexGuard<'static, Shared> {
++    shared().lock().unwrap_or_else(|e| e.into_inner())
++}
++
++static GAME_DIR: OnceLock<PathBuf> = OnceLock::new();
++static LOOKED: AtomicU64 = AtomicU64::new(0);
++
++/// The game's folder (where `audio.rpf` is); set once at start.
++pub fn set_game_dir(dir: &Path) {
++    let _ = GAME_DIR.set(dir.to_owned());
++}
++
++/// Where the list and the names are kept.
++fn store() -> PathBuf {
++    if cfg!(test) {
++        return std::env::temp_dir().join(format!("leila-music-test-{}", std::process::id()));
++    }
++    let base = std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
++    base.join("victory").join("leila-music")
++}
++
++/// The catalog, as it is now (the first call starts looking).
++pub(super) fn catalog() -> Catalog {
++    let mut s = lock();
++    if let Catalog::Idle = s.catalog {
++        s.catalog = Catalog::Looking(0, 1);
++        drop(s);
++        let _ = std::thread::Builder::new().name("leila music catalog".into()).spawn(|| {
++            let result = find_songs();
++            let names = load_names();
++            let mut s = lock();
++            s.names = names;
++            s.catalog = match result {
++                Ok(songs) => Catalog::Ready(Arc::new(songs)),
++                Err(why) => Catalog::Failed(why),
++            };
++        });
++        return Catalog::Looking(0, 1);
++    }
++    if let Catalog::Looking(_, all) = s.catalog {
++        s.catalog = Catalog::Looking(LOOKED.load(Ordering::Relaxed), all);
++    }
++    s.catalog.clone()
++}
++
++/// Tests: the catalog as if these songs were found.
++#[cfg(test)]
++pub(super) fn set_songs_for_test(songs: Vec<Song>) {
++    lock().catalog = Catalog::Ready(Arc::new(songs));
++}
++
++/// The songs: from the kept list if the archive has not changed, else by reading it all.
++fn find_songs() -> Result<Vec<Song>, String> {
++    let dir = GAME_DIR.get().ok_or("the game's folder is not known")?;
++    let path = dir.join("audio.rpf");
++    let meta = std::fs::metadata(&path).map_err(|e| format!("audio.rpf: {e}"))?;
++    let stamp = format!("{} {}", meta.len(), meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs()));
++    let kept = store().join("songs.txt");
++    if let Ok(text) = std::fs::read_to_string(&kept) {
++        let mut lines = text.lines();
++        if lines.next() == Some(stamp.as_str()) {
++            let songs: Vec<Song> = lines.filter_map(Song::from_line).collect();
++            if !songs.is_empty() {
++                return Ok(songs);
++            }
++        }
++    }
++    {
++        let mut s = lock();
++        s.catalog = Catalog::Looking(0, meta.len());
++    }
++    let songs = scan(&path).map_err(|e| format!("reading audio.rpf: {e}"))?;
++    let _ = std::fs::create_dir_all(store());
++    let mut text = stamp + "\n";
++    for s in &songs {
++        text += &s.line();
++        text.push('\n');
++    }
++    let _ = std::fs::write(&kept, text);
++    Ok(songs)
++}
++
++/// Reads the archive from end to end, a container at a 2 KB boundary.
++pub(super) fn scan(path: &Path) -> std::io::Result<Vec<Song>> {
++    let mut f = File::open(path)?;
++    let mut headers = File::open(path)?;
++    let mut buf = vec![0u8; 16 << 20];
++    let mut at = 0u64;
++    let mut found = Vec::new();
++    loop {
++        let mut got = 0;
++        while got < buf.len() {
++            let n = f.read(&mut buf[got..])?;
++            if n == 0 {
++                break;
++            }
++            got += n;
++        }
++        if got == 0 {
++            break;
++        }
++        for o in (0..got.saturating_sub(15)).step_by(PAGE as usize) {
++            if header_len(&buf[o..o + 16]).is_some() {
++                found.push(at + o as u64);
++            }
++        }
++        at += got as u64;
++        LOOKED.store(at, Ordering::Relaxed);
++        if got < buf.len() {
++            break;
++        }
++    }
++    let mut songs = Vec::new();
++    for awc in found {
++        songs.extend(read_songs(&mut headers, awc).unwrap_or_default());
++    }
++    Ok(songs)
++}
++
++fn load_names() -> HashMap<String, String> {
++    std::fs::read_to_string(store().join("names.txt"))
++        .unwrap_or_default()
++        .lines()
++        .filter_map(|l| l.split_once('\t'))
++        .map(|(k, v)| (k.to_owned(), v.to_owned()))
++        .collect()
++}
++
++/// A song's name: the owner's, else its number, else where it is.
++pub(super) fn name(song: &Song, index: usize) -> String {
++    if let Some(n) = lock().names.get(&song.key()) {
++        return n.clone();
++    }
++    default_name(song, index)
++}
++
++pub(super) fn default_name(song: &Song, index: usize) -> String {
++    match song.track {
++        Some(t) => format!("Track {t}"),
++        None => format!("Song {}", index + 1),
++    }
++}
++
++/// Gives a song a name (an empty one gives it back its own), and keeps the names.
++pub(super) fn set_name(song: &Song, name: &str) {
++    let mut s = lock();
++    let name = name.trim();
++    if name.is_empty() {
++        s.names.remove(&song.key());
++    } else {
++        s.names.insert(song.key(), name.replace(['\t', '\n', '\r'], " "));
++    }
++    let mut keys: Vec<_> = s.names.iter().collect();
++    keys.sort();
++    let text: String = keys.into_iter().map(|(k, v)| format!("{k}\t{v}\n")).collect();
++    let _ = std::fs::create_dir_all(store());
++    let _ = std::fs::write(store().join("names.txt"), text);
++}
++
++/// What is playing: the song and the frames played of it.
++struct Playing {
++    song: Song,
++    stop: Arc<AtomicBool>,
++    played: Arc<AtomicU64>,
++    done: Arc<AtomicBool>,
++}
++
++fn playing() -> &'static Mutex<Option<Playing>> {
++    static P: OnceLock<Mutex<Option<Playing>>> = OnceLock::new();
++    P.get_or_init(|| Mutex::new(None))
++}
++
++/// The song playing and how far it is, in seconds.
++pub(super) fn now() -> Option<(Song, u64)> {
++    let p = playing().lock().unwrap_or_else(|e| e.into_inner());
++    p.as_ref().filter(|p| !p.done.load(Ordering::Relaxed)).map(|p| (p.song.clone(), p.played.load(Ordering::Relaxed) / 48_000))
++}
++
++pub(super) fn stop() {
++    if let Some(p) = playing().lock().unwrap_or_else(|e| e.into_inner()).take() {
++        p.stop.store(true, Ordering::Relaxed);
++    }
++}
++
++/// Plays a song (the one before stops).
++pub(super) fn play(song: &Song) {
++    stop();
++    let Some(dir) = GAME_DIR.get() else { return };
++    let path = dir.join("audio.rpf");
++    let (stop, played, done) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
++    let p = Playing { song: song.clone(), stop: stop.clone(), played: played.clone(), done: done.clone() };
++    let song = song.clone();
++    let _ = std::thread::Builder::new().name("leila music".into()).spawn(move || {
++        let r = out::play(&path, &song, &stop, &played);
++        if let Err(why) = r {
++            tracing::warn!("leila music: {why}");
++        }
++        done.store(true, Ordering::Relaxed);
++    });
++    *playing().lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
++}
++
++/// Decodes a song, calling `sink` with stereo 16-bit frames until it returns false.
++pub(super) fn decode(path: &Path, song: &Song, mut sink: impl FnMut(&[i16]) -> bool) -> Result<(), String> {
++    use opus_pure::OpusDecoder;
++    let mut f = File::open(path).map_err(|e| e.to_string())?;
++    let mut dec = OpusDecoder::new(48_000, 2).map_err(|e| format!("{e:?}"))?;
++    let mut pcm = vec![0f32; 5760 * 2];
++    let mut out = Vec::with_capacity(5760 * 2);
++    let mut pos = 0u64; // frames of the channel before the block
++    for k in 0..u64::from(song.blocks) {
++        let at = song.data + k * song.block;
++        let len = song.block.min(song.data_len.saturating_sub(k * song.block));
++        if len < PAGE {
++            break;
++        }
++        let head = read_at(&mut f, at, 0x18 * song.channels as usize).map_err(|e| e.to_string())?;
++        let (per, pages_at) = parse_block(&head, song.channels as usize).ok_or("a bad block")?;
++        let (pages, samples) = per[song.channel as usize];
++        let frames = u64::from(samples) / u64::from(song.opus);
++        if pos + frames <= song.start {
++            pos += frames;
++            continue;
++        }
++        let before: u64 = per[..song.channel as usize].iter().map(|&(p, _)| u64::from(p)).sum();
++        let bytes = read_at(&mut f, at + pages_at + before * PAGE, (u64::from(pages) * PAGE).min(len - pages_at - before * PAGE) as usize).map_err(|e| e.to_string())?;
++        for page in bytes.chunks(PAGE as usize) {
++            for packet in packets(page) {
++                let n = dec.decode(packet, 5760, &mut pcm).map_err(|e| format!("{e:?}"))?;
++                // Frames of this packet that are in the song.
++                let (lo, hi) = (song.start.saturating_sub(pos).min(n as u64) as usize, (song.end.saturating_sub(pos)).min(n as u64) as usize);
++                pos += n as u64;
++                if lo < hi {
++                    out.clear();
++                    out.extend(pcm[lo * 2..hi * 2].iter().map(|&s| (s.clamp(-1.0, 1.0) * 32767.0) as i16));
++                    if !sink(&out) {
++                        return Ok(());
++                    }
++                }
++                if pos >= song.end {
++                    return Ok(());
++                }
++            }
++        }
++    }
++    Ok(())
++}
++
++#[cfg(windows)]
++mod out {
++    //! The PC's sound: waveOut, 48 kHz stereo 16-bit, four buffers of 100 ms.
++    use super::*;
++    use windows_sys::Win32::Media::Audio::*;
++
++    const FRAMES: usize = 4800;
++    const BUFFERS: usize = 4;
++
++    pub(super) fn play(path: &Path, song: &Song, stop: &AtomicBool, played: &AtomicU64) -> Result<(), String> {
++        let format = WAVEFORMATEX { wFormatTag: WAVE_FORMAT_PCM as u16, nChannels: 2, nSamplesPerSec: 48_000, nAvgBytesPerSec: 48_000 * 4, nBlockAlign: 4, wBitsPerSample: 16, cbSize: 0 };
++        let mut wave: HWAVEOUT = std::ptr::null_mut();
++        // SAFETY: our format and handle; no callback.
++        let r = unsafe { waveOutOpen(&mut wave, WAVE_MAPPER, &format, 0, 0, CALLBACK_NULL) };
++        if r != 0 {
++            return Err(format!("waveOutOpen: {r}"));
++        }
++        let mut data: Vec<Vec<i16>> = (0..BUFFERS).map(|_| vec![0i16; FRAMES * 2]).collect();
++        // SAFETY: zeroed headers are valid until prepared.
++        let mut headers: Vec<WAVEHDR> = (0..BUFFERS).map(|_| unsafe { std::mem::zeroed() }).collect();
++        let mut queued = [false; BUFFERS];
++        let mut fill = Vec::with_capacity(FRAMES * 2);
++        let mut next = 0;
++        let size = std::mem::size_of::<WAVEHDR>() as u32;
++        let mut send = |fill: &mut Vec<i16>, last: bool| -> bool {
++            loop {
++                if stop.load(Ordering::Relaxed) {
++                    return false;
++                }
++                let h = &mut headers[next];
++                if !queued[next] || h.dwFlags & WHDR_DONE != 0 {
++                    if queued[next] {
++                        // SAFETY: a header we prepared, done playing.
++                        unsafe { waveOutUnprepareHeader(wave, h, size) };
++                        queued[next] = false;
++                    }
++                    if fill.is_empty() {
++                        return true;
++                    }
++                    let buf = &mut data[next];
++                    buf.clear();
++                    buf.extend_from_slice(fill);
++                    fill.clear();
++                    *h = WAVEHDR { lpData: buf.as_mut_ptr().cast(), dwBufferLength: (buf.len() * 2) as u32, ..unsafe { std::mem::zeroed() } };
++                    // SAFETY: the buffer lives in `data` until unprepared.
++                    unsafe {
++                        waveOutPrepareHeader(wave, h, size);
++                        waveOutWrite(wave, h, size);
++                    }
++                    queued[next] = true;
++                    next = (next + 1) % BUFFERS;
++                    return true;
++                }
++                if last {
++                    return true;
++                }
++                std::thread::sleep(Duration::from_millis(5));
++            }
++        };
++        let mut sent = 0u64;
++        let r = decode(path, song, |frames| {
++            fill.extend_from_slice(frames);
++            if fill.len() >= FRAMES * 2 {
++                if !send(&mut fill, false) {
++                    return false;
++                }
++                sent += FRAMES as u64;
++                played.store(sent.saturating_sub((FRAMES * BUFFERS) as u64), Ordering::Relaxed);
++            }
++            true
++        });
++        if !stop.load(Ordering::Relaxed) && !fill.is_empty() {
++            send(&mut fill, false);
++        }
++        // Wait for the last buffers, unless stopped.
++        while !stop.load(Ordering::Relaxed) && headers.iter().zip(queued).any(|(h, q)| q && h.dwFlags & WHDR_DONE == 0) {
++            std::thread::sleep(Duration::from_millis(20));
++        }
++        // SAFETY: our handle; reset returns every buffer, then they are unprepared before the
++        // memory goes.
++        unsafe {
++            waveOutReset(wave);
++            for (h, q) in headers.iter_mut().zip(queued) {
++                if q {
++                    waveOutUnprepareHeader(wave, h, size);
++                }
++            }
++            waveOutClose(wave);
++        }
++        r
++    }
++}
++
++#[cfg(not(windows))]
++mod out {
++    use super::*;
++    pub(super) fn play(_: &Path, _: &Song, _: &AtomicBool, _: &AtomicU64) -> Result<(), String> {
++        Err("no sound out here".into())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn tag(kind: u8, size: u32, at: u32) -> [u8; 8] {
++        ((u64::from(kind) << 56) | (u64::from(size) << 28) | u64::from(at)).to_le_bytes()
++    }
++
++    /// A container laid out as the title's: two streams, flags 0xFF25.
++    fn container() -> Vec<u8> {
++        let n = 2u32;
++        let mut h = b"ADAT".to_vec();
++        h.extend(1u16.to_le_bytes());
++        h.extend(0xFF25u16.to_le_bytes());
++        h.extend(n.to_le_bytes());
++        let start = 16 + 10 * 2 + 4;
++        h.extend(((start + 4 * 8) as u32).to_le_bytes());
++        h.extend([0u8, 0, 3, 0]); // chunk indices
++        h.extend([1, 2, 3, 4, 0, 0, 0, 0]); // ids
++        h.extend([0u8; 12]); // the 0x20 words
++        h.extend(tag(0x48, 0x1c, 0x400));
++        h.extend(tag(0x55, 0x3000, 0x800));
++        h.extend(tag(0xa3, 0x10, 0x48));
++        h.extend(tag(0xbd, 0x30, 0x41c));
++        h
++    }
++
++    #[test]
++    fn a_streamed_header_is_read() {
++        let h = container();
++        assert_eq!(header_len(&h[..16]), Some(h.len()));
++        let s = parse_header(&h).unwrap();
++        assert_eq!(s.format, (0x1c, 0x400));
++        assert_eq!(s.data, (0x3000, 0x800));
++        assert_eq!(s.markers, vec![(0x30, 0x41c)]);
++        let mut other = h.clone();
++        other[6] = 0x21;
++        assert_eq!(header_len(&other[..16]), None, "not streamed");
++    }
++
++    #[test]
++    fn format_markers_and_blocks() {
++        let mut c = Vec::new();
++        for v in [2u32, 0x80000, 1, 7, 9_600_000] {
++            c.extend(v.to_le_bytes());
++        }
++        c.extend([0x88u8, 0xff, 0x80, 0xbb, 0x0b, 0x02, 0xff, 0xff]);
++        assert_eq!(parse_format(&c), Some((2, 0x80000, vec![(9_600_000, 48_000)])));
++
++        let mut m = Vec::new();
++        for (h, v, at) in [(TRACKID, 1838.0f32, 624_000u32), (0xE89A_E78C, 4.0, 5), (TRACKID, 1830.0, 9_744_000)] {
++            m.extend(h.to_le_bytes());
++            m.extend(v.to_le_bytes());
++            m.extend(at.to_le_bytes());
++            m.extend(0u32.to_le_bytes());
++        }
++        assert_eq!(parse_markers(&m), vec![(1838, 624_000), (1830, 9_744_000)]);
++
++        let mut b = vec![0u8; 0x18 * 3];
++        for c in 0..3 {
++            b[0x18 * c + 4..0x18 * c + 8].copy_from_slice(&84u32.to_le_bytes());
++            b[0x18 * c + 12..0x18 * c + 16].copy_from_slice(&967_680u32.to_le_bytes());
++        }
++        assert_eq!(parse_block(&b, 3), Some((vec![(84, 967_680); 3], 0x800)));
++
++        let mut page = vec![0u8; 0x800];
++        page[0..2].copy_from_slice(&3u16.to_le_bytes());
++        page[2..5].copy_from_slice(&[0xfc, 1, 2]);
++        page[5..7].copy_from_slice(&2u16.to_le_bytes());
++        page[7..9].copy_from_slice(&[0xfc, 3]);
++        assert_eq!(packets(&page).collect::<Vec<_>>(), vec![&[0xfc, 1, 2][..], &[0xfc, 3][..]]);
++    }
++
++    #[test]
++    fn a_mix_is_cut_at_its_songs() {
++        let s = parse_header(&container()).unwrap();
++        let minute = 60 * 48_000u64;
++        let songs = songs_of(0x1000, &s, (2, 0x80000, vec![((10 * minute * 2) as u32, 48_000)]), &[2], &[(1838, minute / 2), (1830, 4 * minute), (6666, 4 * minute + 100)]);
++        let parts: Vec<_> = songs.iter().map(|s| (s.track, s.start, s.end)).collect();
++        // The 30 s before the first song is kept, the song of 100 frames is not.
++        assert_eq!(parts, vec![(None, 0, minute / 2), (Some(1838), minute / 2, 4 * minute), (Some(6666), 4 * minute + 100, 10 * minute)]);
++        assert_eq!(songs[1].data, 0x1800);
++        let line = songs[1].line();
++        assert_eq!(Song::from_line(&line).as_ref(), Some(&songs[1]));
++        assert_eq!(default_name(&songs[1], 4), "Track 1838");
++        assert_eq!(default_name(&songs[0], 4), "Song 5");
++    }
++
++    /// `VICTORY_MUSIC_RPF=<audio.rpf> VICTORY_MUSIC_AT=<a container's offset>`: decodes its first
++    /// song's first 10 s, says how loud it is, and writes it to `VICTORY_MUSIC_WAV` if set.
++    #[test]
++    #[ignore]
++    fn decodes_a_real_song() {
++        let path = PathBuf::from(std::env::var_os("VICTORY_MUSIC_RPF").expect("VICTORY_MUSIC_RPF"));
++        let at: u64 = std::env::var("VICTORY_MUSIC_AT").expect("VICTORY_MUSIC_AT").parse().unwrap();
++        let mut f = File::open(&path).unwrap();
++        let songs = read_songs(&mut f, at).expect("a streamed container");
++        for s in &songs {
++            println!("{} {:?} {}s opus {}ch", s.key(), s.track, s.seconds(), s.opus);
++        }
++        let song = songs.iter().find(|s| s.track.is_some()).unwrap_or(&songs[0]);
++        let mut pcm: Vec<i16> = Vec::new();
++        decode(&path, song, |f| {
++            pcm.extend_from_slice(f);
++            pcm.len() < 48_000 * 2 * 10
++        })
++        .unwrap();
++        let rms = (pcm.iter().map(|&s| f64::from(s) * f64::from(s)).sum::<f64>() / pcm.len() as f64).sqrt();
++        println!("decoded {} frames, rms {rms:.0}", pcm.len() / 2);
++        assert!(pcm.len() >= 48_000 * 2 * 10 && rms > 100.0);
++        if let Some(wav) = std::env::var_os("VICTORY_MUSIC_WAV") {
++            let mut w = Vec::new();
++            let bytes = (pcm.len() * 2) as u32;
++            w.extend(b"RIFF");
++            w.extend((36 + bytes).to_le_bytes());
++            w.extend(b"WAVEfmt ");
++            for v in [16u32, 0x0002_0001, 48_000, 192_000, 0x0010_0004] {
++                w.extend(v.to_le_bytes());
++            }
++            w.extend(b"data");
++            w.extend(bytes.to_le_bytes());
++            for s in pcm {
++                w.extend(s.to_le_bytes());
++            }
++            std::fs::write(wav, w).unwrap();
++        }
++    }
++
++    /// `VICTORY_MUSIC_RPF=<audio.rpf>`: the whole archive read, its songs counted.
++    #[test]
++    #[ignore]
++    fn finds_the_songs() {
++        let path = PathBuf::from(std::env::var_os("VICTORY_MUSIC_RPF").expect("VICTORY_MUSIC_RPF"));
++        let t = std::time::Instant::now();
++        let songs = scan(&path).unwrap();
++        let named = songs.iter().filter(|s| s.track.is_some()).count();
++        let hours = songs.iter().map(Song::seconds).sum::<u64>() / 3600;
++        println!("{} songs ({named} with a number), {hours} h, in {:?}", songs.len(), t.elapsed());
++        assert!(songs.len() > 100);
++    }
++}
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index 3d18f47f..257bc3fa 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -133,6 +133,10 @@ pub use host::on_failure;
+ #[cfg(windows)]
+ /// Leila's mod menu: the title's font, found in its image, for the menu to write in.
+ pub use host::aurora::install_font as install_leila_font;
++/// Leila's music player: the game's folder, where `audio.rpf` is.
++#[cfg(windows)]
++pub use host::music::set_game_dir as set_leila_music_dir;
++#[cfg(windows)]
+ pub use host::leila::{Actions as LeilaActions, Ask as LeilaAsk, Status as LeilaStatus, provide as provide_leila_actions};
+ /// Reserves the address space for memory shaders read by address; call it
+ /// first thing, before the process's other allocations can fill [4 GiB, 2^37).
+diff --git a/crates/victory-hle/src/lib.rs b/crates/victory-hle/src/lib.rs
+index 656a4994..ad087c09 100644
+--- a/crates/victory-hle/src/lib.rs
++++ b/crates/victory-hle/src/lib.rs
+@@ -17,7 +17,7 @@ mod image_watch;
+ pub use victory_gpu::frame_phase;
+ /// Leila's mod menu: what the engine lends it.
+ #[cfg(windows)]
+-pub use victory_gpu::{LeilaActions, LeilaAsk, LeilaStatus, install_leila_font, provide_leila_actions};
++pub use victory_gpu::{LeilaActions, LeilaAsk, LeilaStatus, install_leila_font, provide_leila_actions, set_leila_music_dir};
+ pub use victory_gpu::frames_begun;
+ 
+ pub mod modules;

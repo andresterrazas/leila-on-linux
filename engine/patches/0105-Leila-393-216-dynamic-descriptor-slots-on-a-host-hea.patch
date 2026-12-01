@@ -1,0 +1,84 @@
+From 7866f6aa3ff139bdbb0cdcc3e815fe207f600858 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 19:07:08 +0000
+Subject: [PATCH 105/156] Leila: 393,216 dynamic descriptor slots on a host
+ heap capped at 1,000,000 views (VICTORY_DYNAMIC_SLOTS=262144: as before)
+
+On NVIDIA the host view heap is capped at 1,000,000 (`PORTABLE_VIEWS`, the limit of resource binding tiers 1 and 2; the NVIDIA driver keeps it on tier 3 too) and `dynamic_slots` returned the fixed 262,144 whatever `VICTORY_DYNAMIC_SLOTS` said. Draws' fresh tables ran out ("no free dynamic descriptor slots": up to 1,900 draws dropped in five seconds, black ground patches); with 393,216 none were dropped on a recorded walk, and no title slot past 475,711 was asked for.
+
+Now a capped host gets 393,216 (`DYNAMIC + DYNAMIC / 2`), or `VICTORY_DYNAMIC_SLOTS` clamped to at least 262,144 and at most half the heap, rounded down to even. The heap keeps its size, since the dynamic slots come out of the title's slots, so there is no extra card memory (the view heap of 1,000,000 descriptors is allocated either way); the title keeps 606,783 slots instead of 737,855. A title view index past that reads the null slot, as on any slot beyond the heap. The refusal warning is logged at every power of two with its count and the pool size instead of once.
+
+Test: a_capped_host_gets_393216_dynamic_slots_unless_asked_otherwise.
+
+Ported from foxhound (readmet3xt-lab) 1660515, adapted to this base: the clamp is a pure function (`capped_dynamic_for`) so it can be tested; the uncapped branch is untouched. Foxhound's commit credits the measurement to trustno1-coder (VIctory-NVIDIA d7c2d8a7).
+---
+ crates/victory-gpu/src/descriptor/host.rs | 38 +++++++++++++++++++++--
+ 1 file changed, 35 insertions(+), 3 deletions(-)
+
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 9d7026a9..fa71bfab 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -2368,11 +2368,30 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
+             .unwrap_or(DYNAMIC << 2)
+     });
+     if null < PORTABLE_VIEWS {
+-        return DYNAMIC;
++        return capped_dynamic(null);
+     }
+     null.saturating_sub(count).min(most).max(DYNAMIC)
+ }
+ 
++/// [`dynamic_slots`] on a host heap capped at [`PORTABLE_VIEWS`] (NVIDIA):
++/// 393,216 (`VICTORY_DYNAMIC_SLOTS` in its place, at least [`DYNAMIC`], at
++/// most half the heap; `VICTORY_DYNAMIC_SLOTS=262144`: as before), leaving
++/// the title 606,783 slots. [`DYNAMIC`] ran out in play on NVIDIA ("no free
++/// dynamic descriptor slots", up to 1,900 draws dropped in five seconds,
++/// black ground patches); none were dropped with 393,216 on a recorded walk,
++/// and no title slot past 475,711 was asked for there. The heap keeps its
++/// size (the dynamic slots come out of the title's slots), so this costs no
++/// card memory.
++fn capped_dynamic(null: u32) -> u32 {
++    static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
++    let asked = *ASKED.get_or_init(|| std::env::var("VICTORY_DYNAMIC_SLOTS").ok().and_then(|v| v.trim().parse().ok()));
++    capped_dynamic_for(null, asked)
++}
++
++fn capped_dynamic_for(null: u32, asked: Option<u32>) -> u32 {
++    (asked.unwrap_or(DYNAMIC + (DYNAMIC >> 1)).clamp(DYNAMIC, (null / 2).max(DYNAMIC)) & !1).min(null)
++}
++
+ impl HostHeap {
+     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
+         let host = host()?;
+@@ -2695,8 +2714,11 @@ impl HostHeap {
+             DYNAMIC_LOW[0].fetch_min(self.free.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
+             DYNAMIC_LOW[1].store(self.dynamic, std::sync::atomic::Ordering::Relaxed);
+             self.note_room();
+-            static ONCE: std::sync::Once = std::sync::Once::new();
+-            ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
++            static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++            let times = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
++            if times.is_power_of_two() {
++                tracing::warn!(n, times, dynamic = end, "no free dynamic descriptor slots: a table is not made");
++            }
+             #[cfg(feature = "diagnostics")]
+             {
+                 use crate::copystat::{C, add};
+@@ -7544,6 +7566,16 @@ mod tests {
+         assert!(plain.take_out(40));
+     }
+ 
++    #[test]
++    fn a_capped_host_gets_393216_dynamic_slots_unless_asked_otherwise() {
++        let null = PORTABLE_VIEWS - 1;
++        assert_eq!(capped_dynamic_for(null, None), 393_216);
++        assert_eq!(capped_dynamic_for(null, Some(262_144)), DYNAMIC);
++        assert_eq!(capped_dynamic_for(null, Some(1)), DYNAMIC);
++        assert_eq!(capped_dynamic_for(null, Some(u32::MAX)), (null / 2) & !1);
++        assert_eq!(capped_dynamic_for(null, Some(300_001)), 300_000);
++    }
++
+     #[test]
+     fn dynamic_slots_are_held_until_released() {
+         let Some(heap) = HostHeap::new(false, 4) else {

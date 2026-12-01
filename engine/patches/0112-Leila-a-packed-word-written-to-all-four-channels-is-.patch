@@ -1,0 +1,144 @@
+From bd2cc9e4268e04c0af9bf4db2102f731cca4d6bd Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 19:13:19 +0000
+Subject: [PATCH 112/156] Leila: a packed word written to all four channels is
+ stored as an integer, not through a float
+
+A word put together from bit fields (v_or_b32, v_or3_b32, v_lshl_or_b32,
+v_and_or_b32, v_bfi_b32, v_perm_b32, v_alignbit_b32, through plain
+v_mov_b32 copies) and written to all four channels of an image store is a
+packed texel for a 32-bit integer view: the title's TAA resolve packs
+R9G9B9E5 into R32_UINT this way. The translator stored it through the
+float path, and words whose bits read as a NaN came out 0 on NVIDIA (black
+splotches on clothes in the opening, spread by the depth of field).
+
+Now such a store goes to the integer view as the console writes it, bit for
+bit (textureStore.i32 of the word to the four channels). d16 stores and
+stores whose channels differ are as before. No switch: the form only
+applies where the old one lost bits. The translator's source is in the
+shader cache key, so the old translations are not reused.
+
+Test: a_packed_word_is_stored_bit_for_bit (a word of 0x7F800001 to a uint
+texture, on the host card and WARP). It passes on the RTX 5070 with the old
+code as well: that card's driver does not lose the bits, the one upstream
+saw it on did.
+
+Ported from upstream VIctory-NVIDIA PR #4003 (Saul5662), adapted to this
+base: register numbers are u8 here, and the store's counter branch (which
+already writes integers) sits just before the new one.
+---
+ crates/victory-shader/src/emit/lower.rs      | 52 ++++++++++++++++++++
+ crates/victory-shader/src/emit/size_tests.rs | 30 +++++++++++
+ 2 files changed, 82 insertions(+)
+
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index f7804526..27378f38 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -6216,6 +6216,39 @@ impl<'a> Lower<'a> {
+         )
+     }
+ 
++    /// The value an image store at `inst` writes to all four channels from
++    /// VGPRs `reg..reg + 4`, if it is one word assembled from bit fields
++    /// (through plain `v_mov_b32` copies): see the store's notes.
++    fn packed_word(&self, inst: &Inst, reg: u8) -> Option<Value> {
++        let writer = |v: Value| {
++            self.x.p.blocks.iter().flat_map(|b| &b.insts).find(|i| i.writes.iter().any(|w| w.1 == v))
++        };
++        // Through copies to the value first computed.
++        let source = |mut v: Value| {
++            for _ in 0..8 {
++                let Some(w) = writer(v) else { return v };
++                let Fields::Valu(f) = &w.fields else { return v };
++                match (w.name(), f.src.first()) {
++                    ("v_mov_b32", Some(&Operand::Vector { reg, .. })) => match w.read(Reg::V(reg)) {
++                        Some(from) => v = from,
++                        None => return v,
++                    },
++                    _ => return v,
++                }
++            }
++            v
++        };
++        let first = source(inst.read(Reg::V(reg))?);
++        for k in 1..4u8 {
++            if source(inst.read(Reg::V(reg + k))?) != first {
++                return None;
++            }
++        }
++        const ASSEMBLY: [&str; 7] =
++            ["v_or_b32", "v_or3_b32", "v_lshl_or_b32", "v_and_or_b32", "v_bfi_b32", "v_perm_b32", "v_alignbit_b32"];
++        ASSEMBLY.contains(&writer(first)?.name()).then_some(first)
++    }
++
+     /// The float value of a register value.
+     fn float_of(&mut self, v: Value) -> Result<V, Why> {
+         if let Some(&f) = self.floats.get(&v) {
+@@ -12669,6 +12702,25 @@ impl<'a> Lower<'a> {
+                 self.end_guarded(at, &[]);
+                 return Ok(());
+             }
++            // One word put together from bit fields and written to all four
++            // channels is a packed texel for a 32-bit integer view (the TAA
++            // resolve's R9G9B9E5 into R32_UINT): the console writes its bits.
++            // Through the float store, words whose bits read as a NaN came out
++            // 0 on NVIDIA (black splotches on a hoodie in the opening, and the
++            // depth of field spread them).
++            if !*d16 && let Some(word) = self.packed_word(inst, reg) {
++                let x = self.i32_of(word)?;
++                let h = self.handle(site, src, false, (kind | 0x1000 | rov, 0x405))?;
++                let at = self.begin_guarded(guard);
++                let mut args = vec![h];
++                args.extend(cs);
++                args.extend([x; 4]);
++                args.push(self.s.m.i8(0xF));
++                let void = self.s.t.void;
++                self.s.op(self.cur, "textureStore.i32", Attr::NoUnwind, void, 67, &args);
++                self.end_guarded(at, &[]);
++                return Ok(());
++            }
+             let mut vals = Vec::new();
+             for k in 0..4u8 {
+                 // d16: two f16 channels per VGPR, low half first.
+diff --git a/crates/victory-shader/src/emit/size_tests.rs b/crates/victory-shader/src/emit/size_tests.rs
+index 9c78bf44..a3b67a89 100644
+--- a/crates/victory-shader/src/emit/size_tests.rs
++++ b/crates/victory-shader/src/emit/size_tests.rs
+@@ -268,6 +268,36 @@ fn a_counter_texture_is_set_by_a_store_of_one_channel() {
+     assert!(program([0xF020_1308, 0x0002_0300], 0x7E06_0289).is_err());
+ }
+ 
++/// A word put together from bit fields and stored to all four channels (a
++/// packed texel, as the TAA resolve packs R9G9B9E5 into R32_UINT) reaches a
++/// uint texture bit for bit, also when its bits read as a float NaN: through
++/// a float store such words came out 0 on NVIDIA (2026-11-30).
++#[test]
++fn a_packed_word_is_stored_bit_for_bit() {
++    let words = [
++        0xF40C_0201u32, // s_load_dwordx8 s[8:15], s[2:3], 0
++        0xFA00_0000,
++        0x7E00_0280, // v_mov_b32 v0, 0
++        0x7E02_0280, // v_mov_b32 v1, 0
++        0x7E0C_02FF, // v_mov_b32 v6, 0x7f800000
++        0x7F80_0000,
++        0x3806_0C81, // v_or_b32 v3, 1, v6
++        0x7E08_0303, // v_mov_b32 v4, v3
++        0x7E0A_0303, // v_mov_b32 v5, v3
++        0x7E0C_0303, // v_mov_b32 v6, v3
++        0xF020_1F08, // image_store v[3:6], v[0:1], s[8:15] dmask:0xf 2D
++        0x0002_0300,
++        0xBE84_0380, // s_mov_b32 s4, 0
++        0xBE85_0380, // s_mov_b32 s5, 0
++    ];
++    let shader = build(&[TABLE, &words, STORE].concat(), (8, 0)).expect("translates");
++    let texel = [[0.0; 4]; 1];
++    let views = [View::UintTextureUav(1, 1), View::Texture(1, 1, &texel), View::RawUav(2)];
++    for (label, got) in run(&shader, &views) {
++        assert_eq!(got[0], 0x7F80_0001, "{label}");
++    }
++}
++
+ /// A load past the wave's cache (GLC) of a buffer other groups write: its
+ /// view is globally coherent on the host, as is every access to it.
+ #[test]

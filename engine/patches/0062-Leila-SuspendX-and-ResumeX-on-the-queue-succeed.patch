@@ -1,0 +1,92 @@
+From 9bc466c0daf4eef1199db0d1fb11fc12d33f4fbb Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 22:14:14 +0000
+Subject: [PATCH 062/156] Leila: SuspendX and ResumeX on the queue succeed
+
+Slots 0xb8 and 0xc0 of the title's queue (SuspendX `(flags)` and ResumeX) fell through to the logging stubs and returned E_NOTIMPL, and the runtime calls the title's suspend path on quit, so the title's own SuspendX got a failure on its way out. The title suspends its queue when the system asks it to and resumes it after, and expects both to succeed.
+
+- queue.rs: both are bound to a method that returns S_OK, at the older layout's slots 21 and 22 (two earlier, as everything from 0x70 does). There is nothing of ours to suspend: the frame clock restarts at the title's next SetFrameIntervalX and ScheduleFrameEventX, which the title issues again after a resume.
+
+Not done: SuspendX is not made to settle everything in flight, and a wait for a frame event on another thread is not woken with a device-removed error.
+
+Unverified in game: what the title does on a quit or a suspend now that the call succeeds.
+
+Tests: the_table_reaches_wait_x_and_suspend_succeeds (both succeed through the queue's own table, whichever layout it has).
+---
+ crates/victory-gpu/src/queue.rs | 34 ++++++++++++++++++++++++---------
+ 1 file changed, 25 insertions(+), 9 deletions(-)
+
+diff --git a/crates/victory-gpu/src/queue.rs b/crates/victory-gpu/src/queue.rs
+index bf4740d7..93a72234 100644
+--- a/crates/victory-gpu/src/queue.rs
++++ b/crates/victory-gpu/src/queue.rs
+@@ -1378,7 +1378,13 @@ fn page_mapping_call(this: This, batches: &[PageBatch], pool: u64, pool_pages: u
+     in_queue_order(this, runs);
+     S_OK
+ }
+-
++/// `SuspendX(flags)` and `ResumeX()`: the title suspends its queue when the
++/// system asks it to (and on the way out) and resumes it after. Nothing of
++/// ours is left to suspend, its frame clock restarts at the title's next
++/// `SetFrameIntervalX`, and the title expects both to succeed.
++extern "system" fn suspend_resume(_: This) -> HRESULT {
++    S_OK
++}
+ 
+ extern "system" fn desc(this: This, out: *mut QueueDesc) {
+     if !out.is_null() {
+@@ -1390,7 +1396,7 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
+ /// The queue methods by their slot in older titles' queues (the 2020-era
+ /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
+ /// then console ones).
+-const METHODS: [(usize, *const ()); 19] = [
++const METHODS: [(usize, *const ()); 21] = [
+     (0, query as *const ()),
+     (2, release as *const ()),
+     (7, object::parent_device as *const ()), // 0x38
+@@ -1401,7 +1407,8 @@ const METHODS: [(usize, *const ()); 19] = [
+     (14, signal as *const ()),               // 0x70
+     (15, wait as *const ()),                 // 0x78
+     (16, timestamp_frequency as *const ()),  // 0x80
+-
++    (21, suspend_resume as *const ()),       // 0xa8 SuspendX (0xb8 in newer layouts)
++    (22, suspend_resume as *const ()),       // 0xb0 ResumeX
+     (26, desc as *const ()),                 // 0xd0
+     (27, copy_page_mappings_one as *const ()), // 0xd8 page mapping copy
+     (28, clear_page_mappings as *const ()),  // 0xe0
+@@ -1514,20 +1521,29 @@ mod tests {
+         assert_eq!(new[35], execute_x as *const ()); // 0x118
+     }
+ 
+-    /// The table is as long as the newest layout, and holds the last two
+-    /// methods.
++    /// The table is as long as the newest layout, and the methods the title
++    /// calls on its queue that only need to succeed do.
+     #[test]
+-    fn the_table_reaches_wait_x() {
++    fn the_table_reaches_wait_x_and_suspend_succeeds() {
+         assert_eq!(queue_table(true).len(), 38);
+         assert_eq!(FUNCTIONS.0.len(), 38);
+         assert_eq!(NEWER_FUNCTIONS.0.len(), 38);
+         let (old, new) = (queue_table(false), queue_table(true));
+-        // EnableLiveDebuggingX 0x120, WaitX 0x128.
+-        for (slot, old_slot) in [(36, 34), (37, 35)] {
++        // SuspendX 0xb8, ResumeX 0xc0, EnableLiveDebuggingX 0x120, WaitX 0x128.
++        for (slot, old_slot) in [(23, 21), (24, 22), (36, 34), (37, 35)] {
+             assert_ne!(new[slot], object::missing_table::<QUEUE, SLOTS>()[slot], "slot {slot}");
+             assert_eq!(new[slot], old[old_slot]);
+         }
+-
++        let q = new_queue();
++        let table = unsafe { *q.cast::<*const *const ()>() };
++        // (Another test may switch layouts: the queue's own table decides.)
++        let first = if table == NEWER_FUNCTIONS.0.as_ptr() { 23 } else { 21 };
++        for slot in [first, first + 1] {
++            // SAFETY: slots of one of our tables, called as the title does.
++            let f: extern "system" fn(This, u32) -> HRESULT = unsafe { std::mem::transmute(*table.add(slot)) };
++            assert_eq!(f(q, 0), S_OK, "slot {slot}");
++        }
++        title_release(q);
+     }
+ 
+     /// The copy and clear methods are in the table at the slots the title

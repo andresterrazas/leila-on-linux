@@ -1,0 +1,166 @@
+From 9b70344d3f090c6630ffdb387a6a6ad28b2fdb33 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 01:35:32 +0000
+Subject: [PATCH 087/156] Leila: ray tests miss inverted boxes, as the
+ console's do (VICTORY_BVH_INVERTED_MISS=1)
+
+The emulated box test is the same for a box and its mirror, so a child whose
+minimum is above its maximum on an axis was entered as the box between its
+corners, and one with inverted infinite bounds (+inf/-inf, which the title's
+structure builder writes) at minus infinity. With VICTORY_BVH_INVERTED_MISS=1
+such a child is a miss, in the reference test (bvh.rs) and in the emitted
+code (emit/intersect.rs) alike. The switch is part of the shader cache key
+while on, and is on in the play settings. Upstream measured +57 % fps with
+ray tracing on (RTX 5090, 6-minute runs), frames over 50 ms 1,606 -> 96.
+
+Ported from upstream VIctory-NVIDIA PR #3067 (HQasper), adapted to this base:
+the settings line and the cache key were placed by hand, and the card test
+scene gained inverted children with real ids.
+---
+ apps/victory/src/play.rs                      |  4 ++
+ crates/victory-gpu/src/shader_cache.rs        |  7 ++++
+ crates/victory-shader/src/bvh.rs              | 37 ++++++++++++++++++-
+ crates/victory-shader/src/emit/intersect.rs   | 12 ++++++
+ .../src/emit/intersect_tests.rs               |  7 ++++
+ 5 files changed, 66 insertions(+), 1 deletion(-)
+
+diff --git a/apps/victory/src/play.rs b/apps/victory/src/play.rs
+index 8b39e6ce..64b1ee5b 100644
+--- a/apps/victory/src/play.rs
++++ b/apps/victory/src/play.rs
+@@ -125,6 +125,10 @@ const SETTINGS: &[(&str, &str)] = &[
+     ("VICTORY_AMBIENT_SPECULAR", "1"),
+     // Pixel programs keep the console's early depth test
+     ("VICTORY_EARLY_DEPTH", "1"),
++    // Ray tests miss inverted boxes, as the console's own software form of the test does: the
++    // title's builder writes them, and walking them cost a quarter of the frame rate with ray
++    // tracing (upstream PR #3067)
++    ("VICTORY_BVH_INVERTED_MISS", "1"),
+     // Left out: the decal heap's defragmentation and the heat-haze pass
+     ("VICTORY_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
+     // Pipelines the title makes are written down, for `victory warm`
+diff --git a/crates/victory-gpu/src/shader_cache.rs b/crates/victory-gpu/src/shader_cache.rs
+index 093958c5..f6ff0d59 100644
+--- a/crates/victory-gpu/src/shader_cache.rs
++++ b/crates/victory-gpu/src/shader_cache.rs
+@@ -110,6 +110,13 @@ fn build() -> [u8; 32] {
+             bytes.extend_from_slice(b"VICTORY_BVH_MISS=1");
+             bytes.push(0);
+         }
++        // So is whether inverted boxes are missed (`VICTORY_BVH_INVERTED_MISS`),
++        // only when on.
++        if victory_shader::bvh::inverted_miss() {
++            tracing::warn!("VICTORY_BVH_INVERTED_MISS: ray tests miss boxes whose minimum is above their maximum");
++            bytes.extend_from_slice(b"VICTORY_BVH_INVERTED_MISS=1");
++            bytes.push(0);
++        }
+         // And which clean-up passes ran over the translated code.
+         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
+         bytes
+diff --git a/crates/victory-shader/src/bvh.rs b/crates/victory-shader/src/bvh.rs
+index 3f79f822..1e809d35 100644
+--- a/crates/victory-shader/src/bvh.rs
++++ b/crates/victory-shader/src/bvh.rs
+@@ -174,10 +174,27 @@ pub fn triangle_vertices(words: &[u32; 28], k: u32) -> [[f32; 3]; 3] {
+     })
+ }
+ 
++/// Whether a box whose minimum is above its maximum on an axis is missed
++/// (`VICTORY_BVH_INVERTED_MISS=1`). The test below is the same for a box and
++/// its mirror, so without it such a box is entered as the box between its
++/// two corners (and one with inverted infinite bounds at minus infinity,
++/// first of the sorted children). An experiment: the console's own software
++/// form of the test misses such boxes.
++pub fn inverted_miss() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("VICTORY_BVH_INVERTED_MISS").is_ok_and(|v| v.trim() == "1"))
++}
++
+ /// The box test: child pointers of the boxes the ray enters, `NONE` for
+ /// the others; sorted by entry distance when `sort`, in child order
+ /// otherwise.
+ pub fn boxes(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: bool) -> [u32; 4] {
++    boxes_as(children, boxes, ray, sort, inverted_miss())
++}
++
++/// [`boxes`], with inverted boxes missed as `inverted_miss` says
++/// ([`inverted_miss`]). Pure, for testing.
++pub fn boxes_as(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: bool, inverted_miss: bool) -> [u32; 4] {
+     // An infinite inverse (a direction component of 0) would turn an
+     // origin exactly on a box's face into a NaN. (Maximum then minimum, as
+     // the emitted code: a NaN becomes the lower bound, where `clamp` would
+@@ -200,7 +217,8 @@ pub fn boxes(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: bool)
+         // there may have inverted infinite bounds, which every ray enters at
+         // minus infinity: it would be first of the sorted children and end
+         // the walk before them (DexNom/VIctory bc3cd4b0).
+-        if children[n] != NONE && !b[0].is_nan() && leave >= enter.max(0.0) && enter < ray.extent {
++        let inverted = inverted_miss && (b[0] > b[3] || b[1] > b[4] || b[2] > b[5]);
++        if children[n] != NONE && !b[0].is_nan() && !inverted && leave >= enter.max(0.0) && enter < ray.extent {
+             ids[n] = children[n];
+             distances[n] = enter;
+         }
+@@ -301,6 +319,23 @@ pub(crate) mod tests {
+         assert_eq!(boxes(&[8, NONE, 16, NONE], &bounds, &ray, true), [16, 8, NONE, NONE]);
+     }
+ 
++    /// A child whose box is inverted on one axis is entered as the box
++    /// between its corners, or with `VICTORY_BVH_INVERTED_MISS` missed; a
++    /// flat box (minimum equal to maximum) is entered either way.
++    #[test]
++    fn an_inverted_box_is_missed_only_when_asked() {
++        let inside = |x: f32| [x - 1.0, -1.0, -1.0, x + 1.0, 1.0, 1.0];
++        let inverted = [21.0, 1.0, -1.0, 19.0, -1.0, 1.0];
++        let (up, down) = (f32::INFINITY, f32::NEG_INFINITY);
++        let flat = [40.0, -1.0, -1.0, 40.0, 1.0, 1.0];
++        let bounds = [inside(30.0), inverted, [up, up, up, down, down, down], flat];
++        let ray = Ray::new([0.0; 3], [1.0, 0.0, 0.0], 100.0);
++        let children = [8, 16, 24, 32];
++        assert_eq!(boxes_as(&children, &bounds, &ray, true, false), [24, 16, 8, 32]);
++        assert_eq!(boxes_as(&children, &bounds, &ray, true, true), [8, 32, NONE, NONE]);
++        assert_eq!(boxes_as(&children, &bounds, &ray, false, true), [8, NONE, NONE, 32]);
++    }
++
+     /// The smallest 16-bit float not below `x` (`up`) or not above it.
+     pub(crate) fn f32_to_half(x: f32, up: bool) -> u16 {
+         let mut best: Option<u16> = None;
+diff --git a/crates/victory-shader/src/emit/intersect.rs b/crates/victory-shader/src/emit/intersect.rs
+index 79d8b32a..11796070 100644
+--- a/crates/victory-shader/src/emit/intersect.rs
++++ b/crates/victory-shader/src/emit/intersect.rs
+@@ -558,6 +558,18 @@ impl<'a> Lower<'a> {
+             let on = self.s.m.bin(c, Bin::Xor, off, on);
+             let hit = self.s.m.bin(c, Bin::And, through, before);
+             let hit = self.s.m.bin(c, Bin::And, hit, on);
++            // An inverted box, missed when asked ([`bvh::inverted_miss`]).
++            let hit = if bvh::inverted_miss() {
++                let mut inverted = self.s.m.cmp(c, pred::OGT, bx[0], bx[3]);
++                for a in 1..3 {
++                    let past = self.s.m.cmp(c, pred::OGT, bx[a], bx[3 + a]);
++                    inverted = self.s.m.bin(c, Bin::Or, inverted, past);
++                }
++                let ordered = self.s.m.bin(c, Bin::Xor, inverted, on);
++                self.s.m.bin(c, Bin::And, hit, ordered)
++            } else {
++                hit
++            };
+             let child = self.s.m.cmp(c, pred::NE, children[n], none);
+             let hit = self.s.m.bin(c, Bin::And, hit, child);
+             let hit = match there {
+diff --git a/crates/victory-shader/src/emit/intersect_tests.rs b/crates/victory-shader/src/emit/intersect_tests.rs
+index ac69c7b8..4b006c75 100644
+--- a/crates/victory-shader/src/emit/intersect_tests.rs
++++ b/crates/victory-shader/src/emit/intersect_tests.rs
+@@ -307,6 +307,13 @@ fn scene() -> (Scene, Vec<Vec<Case>>) {
+     empty[1] = [f32::INFINITY, f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+     let ids3 = [0x105, bvh::NONE, 0x304, 0x400];
+     box_nodes.push((s.add(nodes::box32(ids3, empty), 32), 5));
++    // Children that are there but inverted, on one axis and on all (missed with
++    // `VICTORY_BVH_INVERTED_MISS=1`, entered as the box between their corners otherwise).
++    let mut flipped = lined;
++    flipped[1] = [21.0, 1.0, -1.0, 19.0, -1.0, 1.0];
++    flipped[2] = [f32::INFINITY, f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
++    box_nodes.push((s.add(nodes::box32(ids, flipped), 32), 5));
++    box_nodes.push((s.add(nodes::box16(ids, flipped), 16), 4));
+     // Random boxes.
+     for n in 0..6 {
+         let boxes: [[f32; 6]; 4] = std::array::from_fn(|_| {

@@ -1,0 +1,213 @@
+From 98b119f87b6df227a29ac5eef4f5faa0d5d55a7d Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 19:11:26 +0000
+Subject: [PATCH 111/156] Leila: dword scalar and buffer accesses drop the two
+ low address bits, as the console does (VICTORY_VMEM_ALIGN4=0: buffer accesses
+ keep them)
+
+On the console a dword or wider access ignores the two low bits of its
+final address (RDNA2 ISA 7 for scalar loads, 8.1.7 for buffer loads and
+stores in DWORD alignment mode). The translator kept them, so a title
+that computes an address 4k+2 read or wrote at a misaligned byte of the
+host's raw buffer, which a D3D12 device with the debug layer or a crash
+dump tool (Aftermath) reports as a misaligned address.
+
+Now the final address of s_load_dword* (title memory), s_buffer_load_dword*
+and of every untyped buffer_load/store of a dword or more has its two low
+bits cleared (a constant is folded; a raw buffer's index and offset are
+added first). Byte and 16-bit accesses, atomics and typed (format) accesses
+are not touched. VICTORY_VMEM_ALIGN4=0 turns the buffer part off, for a
+console set to UNALIGNED mode; the scalar part is as upstream's, always on.
+The switch is in the shader cache key; so is the translator's source.
+
+Test: scalar_load_clears_the_two_low_address_bits (a load at offset 0x12;
+a lowering hook, INSPECT_OFFSETS, and Module::call_args / clears_low_bits
+look at the address the load reads).
+
+Ported from upstream VIctory-NVIDIA PR #3894 (eleboucher), adapted to this
+base: the same three sites at their places in this lower.rs, the test
+hook added to lower.rs's tests module, the switch listed with the cache's
+keyed switches.
+---
+ crates/victory-gpu/src/shader_cache.rs    |  1 +
+ crates/victory-shader/src/emit/bitcode.rs | 20 ++++++
+ crates/victory-shader/src/emit/lower.rs   | 81 +++++++++++++++++++++++
+ 3 files changed, 102 insertions(+)
+
+diff --git a/crates/victory-gpu/src/shader_cache.rs b/crates/victory-gpu/src/shader_cache.rs
+index dd52236a..0b33ca98 100644
+--- a/crates/victory-gpu/src/shader_cache.rs
++++ b/crates/victory-gpu/src/shader_cache.rs
+@@ -87,6 +87,7 @@ fn build() -> [u8; 32] {
+             "VICTORY_NULL_VIEW_SIZE",
+             "VICTORY_HDR_CLAMP",
+             "VICTORY_SHADOW_RAYS_LIT",
++            "VICTORY_VMEM_ALIGN4",
+         ] {
+             bytes.extend_from_slice(name.as_bytes());
+             bytes.push(b'=');
+diff --git a/crates/victory-shader/src/emit/bitcode.rs b/crates/victory-shader/src/emit/bitcode.rs
+index c2fa5965..fb15bd3e 100644
+--- a/crates/victory-shader/src/emit/bitcode.rs
++++ b/crates/victory-shader/src/emit/bitcode.rs
+@@ -335,6 +335,26 @@ impl Module {
+         }
+     }
+ 
++    /// The argument lists of the calls to the function `name`.
++    #[cfg(test)]
++    pub(super) fn call_args<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [V]> {
++        self.insts.iter().filter_map(move |inst| match &inst.op {
++            Op::Call(f, args) if self.funcs[*f as usize].name == name => Some(args.as_slice()),
++            _ => None,
++        })
++    }
++
++    /// Whether `v` is computed from a value masked with `!3` (a test's look at an address).
++    #[cfg(test)]
++    pub(super) fn clears_low_bits(&self, v: V) -> bool {
++        let V::Inst(i) = v else { return false };
++        match &self.insts[i as usize].op {
++            Op::Bin(Bin::And, _, b) if self.int_value(*b) == Some(-4) => true,
++            Op::Bin(_, a, b) => self.clears_low_bits(*a) || self.clears_low_bits(*b),
++            _ => false,
++        }
++    }
++
+     /// Gives constant `old` the content of `new` (both stay valid).
+     pub fn replace_const(&mut self, old: V, new: V) {
+         if let (V::Const(o), V::Const(n)) = (old, new) {
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index b53ed457..f7804526 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -1771,6 +1771,17 @@ pub(super) fn host_rdna() -> u32 {
+     if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
+ }
+ 
++/// Whether dword-or-wider `buffer_load_*`/`buffer_store_*` clear the two low
++/// bits of their byte address, as the console does in DWORD alignment mode
++/// (RDNA2 ISA 8.1.7). `VICTORY_VMEM_ALIGN4=0`: off. A console that runs
++/// with UNALIGNED mode (SH_MEM_CONFIG) reads a dword at any byte, so the
++/// switch tells the two apart. Part of the translation: the shader cache
++/// keys on it.
++pub(crate) fn vmem_align4() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_VMEM_ALIGN4").is_none_or(|v| v != "0"))
++}
++
+ /// The refusal of a first half of an interpolation whose result is read
+ /// as data ([`Lower::interp`]).
+ pub(super) const FIRST_HALF: &str = "the first half of an interpolation";
+@@ -3190,6 +3201,10 @@ impl<'a> Lower<'a> {
+             }
+             self.fill_phis()?;
+         }
++        #[cfg(test)]
++        if let Some(inspect) = tests::INSPECT_OFFSETS.take() {
++            inspect(&self.s.m);
++        }
+         let user_data = self.user_reads.values().copied().collect();
+         self.s.samplers = self.samplers.len() as u32;
+         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
+@@ -3886,6 +3901,18 @@ impl<'a> Lower<'a> {
+         Some((lo, hi))
+     }
+ 
++    /// `byte` with its two low bits cleared, as the console's dword
++    /// accesses ignore them (RDNA2 ISA 7: "The two LSBs of V#.base and of the
++    /// final address are ignored to force Dword alignment"; 8.1.7 for buffer
++    /// loads and stores in DWORD alignment mode). A constant is folded.
++    fn align4(&mut self, byte: V) -> V {
++        if let Some(k) = self.s.m.int_value(byte) {
++            return if k & 3 == 0 { byte } else { self.s.m.i32(k as u32 & !3) };
++        }
++        let mask = self.s.m.i32(!3);
++        self.s.m.bin(self.cur, Bin::And, byte, mask)
++    }
++
+     /// `lo`, `hi` plus the instruction's byte offset `off`, with the carry.
+     fn address_plus(&mut self, lo: V, hi: V, off: i32) -> (V, V) {
+         if off == 0 {
+@@ -4552,6 +4579,8 @@ impl<'a> Lower<'a> {
+         for first in (0..count).step_by(4) {
+             let n = (count - first).min(4);
+             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
++            // The console drops the two low bits of the final address.
++            let lo = self.align4(lo);
+             let (h, byte) = self.memory(lo, hi, None, false);
+             let c = self.cur;
+             let mask = self.s.m.i8((1u8 << n) - 1);
+@@ -7797,6 +7826,8 @@ impl<'a> Lower<'a> {
+             let so = self.operand(inst, soffset)?;
+             addr = self.s.m.bin(c, Bin::Add, addr, so);
+         }
++        // The console drops the two low bits of the final address.
++        addr = self.align4(addr);
+         if matches!(src, Source::Built { address, .. } if address.param == CODE) {
+             // A descriptor built around a table in the code.
+             for k in 0..count {
+@@ -13652,6 +13683,19 @@ impl<'a> Lower<'a> {
+             }
+             return Ok(());
+         }
++        if !typed && format.is_none() && vmem_align4() {
++            // A dword or wider access in DWORD alignment mode drops the two
++            // low bits of the final byte address (ISA 8.1.7): the sum of a
++            // raw buffer's index and offset, or the offset of a structured
++            // one (its stride is a multiple of 4).
++            if let Some(i) = index
++                && used.is_some_and(|u| u.stride == 1)
++            {
++                off = self.s.m.bin(self.cur, Bin::Add, i, off);
++                index = None;
++            }
++            off = self.align4(off);
++        }
+         if store {
+             let regs = if d16 { count.div_ceil(2) } else { count };
+             let mut vals =
+@@ -14578,6 +14622,43 @@ mod tests {
+ 
+     const S_ENDPGM: u32 = 0xBF81_0000;
+ 
++    thread_local! {
++        /// A test's look at the module a program lowers to, taken once when the
++        /// lowering is done.
++        pub(super) static INSPECT_OFFSETS: std::cell::Cell<Option<fn(&super::super::bitcode::Module)>> =
++            const { std::cell::Cell::new(None) };
++    }
++
++    /// A scalar load at an offset of 4k+2 reads the dword the console reads:
++    /// the final address loses its two low bits (RDNA2 ISA 7).
++    #[test]
++    fn scalar_load_clears_the_two_low_address_bits() {
++        let words = [
++            0xF400_0180,
++            0xFA00_0012, // s_load_dword s6, s[0:1], 0x12
++            0xBF8C_007F, // s_waitcnt lgkmcnt(0)
++            0x7E02_0206, // v_mov_b32 v1, s6
++            0xD834_0000,
++            0x0000_0100, // ds_write_b32 v0, v1
++            S_ENDPGM,
++        ];
++        INSPECT_OFFSETS.set(Some(|m| {
++            let loads: Vec<_> = m.call_args("dx.op.rawBufferLoad.f32").collect();
++            // The first read is the page directory's; the last one is the title's data.
++            assert!(m.clears_low_bits(loads.last().unwrap()[2]));
++        }));
++        lower_with(
++            &words,
++            vec![RootParam {
++                sgprs: 2,
++                ..root(RootType::Constants, 0, 0)
++            }],
++            vec![],
++        )
++        .unwrap();
++        assert!(INSPECT_OFFSETS.get().is_none());
++    }
++
+     #[test]
+     fn a_load_or_store_past_the_wave_cache_is_found_and_an_atomic_return_is_not() {
+         use super::past_wave_cache;

@@ -1,0 +1,277 @@
+From b067ef97fe8c929cbeeeaf349ee89255cf852d96 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 22:07:52 +0000
+Subject: [PATCH 059/156] Leila: pages mapped into a reservation of 2 MiB pages
+ take a number a cluster
+
+XMemMapPhysicalPages into a reservation of 2 MiB pages takes the first 64 KiB page number of each 2 MiB cluster, and its count is of clusters. It was read as 64 KiB pages one for one, so only 1/32 of the range was mapped (and the reservation, not being a placeholder, could not be mapped into at all).
+
+- XMemVirtualAlloc: a reservation of 2 MiB pages that is mappable (reserved, not committed, the mappable flag) is made a placeholder as the 64 KiB ones are, rounded up to whole 2 MiB, and noted (`LARGE_RESERVATIONS`). A new reservation over an address forgets what was noted there; a release from the base does too.
+- XMemMapPhysicalPages and the scatter form: in a noted reservation each number stands for its cluster's 32 consecutive pages (`cluster_pages`), and the count, also for unmapping with no numbers, is of clusters. The side-by-side scatter path leaves such addresses to the one-by-one path.
+- XMemAllocatePhysicalPages: pages are numbered in sequence, so whole clusters are made up of them already; a cluster request with a count that is not whole clusters is said once.
+
+Page mapping copies on the GPU queue (CopyPageMappingsBatchX) with the 2 MiB flag set are read as 64 KiB pages as before, and said once. What a range's start and count mean for such a copy is not written down in anything we have, so it is not guessed.
+
+Unverified in game: whether the title makes 2 MiB reservations to map into at all (its calls seen so far are 64 KiB), and the 2 MiB flag on copies.
+
+Tests: a_large_page_number_stands_for_a_cluster, pages_map_into_large_page_reservations_a_cluster_at_a_time (same bytes through a 64 KiB reservation, unmapping a cluster, scatter, size rounding, forgetting).
+---
+ crates/victory-gpu/src/queue.rs        |  14 ++-
+ crates/victory-hle/src/modules/xmem.rs | 152 ++++++++++++++++++++++++-
+ 2 files changed, 162 insertions(+), 4 deletions(-)
+
+diff --git a/crates/victory-gpu/src/queue.rs b/crates/victory-gpu/src/queue.rs
+index 1b36bce2..6ab5a907 100644
+--- a/crates/victory-gpu/src/queue.rs
++++ b/crates/victory-gpu/src/queue.rs
+@@ -1232,6 +1232,10 @@ pub(crate) struct PageBatch {
+ /// Bytes per mapped page.
+ const PAGE: u64 = 64 << 10;
+ 
++/// The flag of a page mapping copy that asks for 2 MiB GPU pages (1 asks
++/// not to wait for the GPU to be idle first).
++const LARGE_PAGES: u32 = 2;
++
+ /// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: maps
+ /// pages of a pool (memory the title mapped physical pages into) at the
+ /// batches' addresses. The title streams textures into pool pages
+@@ -1244,11 +1248,19 @@ extern "system" fn copy_page_mappings(
+     batches: *const PageBatch,
+     pool: u64,
+     pool_pages: u32,
+-    _flags: u32,
++    flags: u32,
+ ) -> HRESULT {
+     let Some(map) = crate::resource::page_mapper() else {
+         return E_INVALIDARG;
+     };
++    if flags & LARGE_PAGES != 0 {
++        // shortcut: the ranges are read as 64 KiB pages whatever the flag
++        // says. What a range's start and count are then (pages of 2 MiB,
++        // or 64 KiB pages still) is not written down anywhere we have, so
++        // a title that asks is said once instead of guessed at.
++        static ONCE: std::sync::Once = std::sync::Once::new();
++        ONCE.call_once(|| tracing::warn!(flags, "a page mapping copy asks for 2 MiB GPU pages; read as 64 KiB pages"));
++    }
+     if batches.is_null() && count > 0 {
+         return E_INVALIDARG;
+     }
+diff --git a/crates/victory-hle/src/modules/xmem.rs b/crates/victory-hle/src/modules/xmem.rs
+index b14b41ab..24d19062 100644
+--- a/crates/victory-hle/src/modules/xmem.rs
++++ b/crates/victory-hle/src/modules/xmem.rs
+@@ -65,6 +65,47 @@ const HOST_PROTECTION: u32 = 0x1ff;
+ const GRAPHICS: u64 = 3;
+ /// XMem flag bit of 32-bit graphics memory.
+ const ADDRESS_32BIT: u64 = 4;
++/// XMem flag of a reservation that takes physical pages later
++/// (`XMemMapPhysicalPages`).
++const MAPPABLE: u64 = 0x20;
++/// Bytes of a large page, and how many 64 KiB pages one holds: in a
++/// reservation of large pages a page number stands for a whole such cluster.
++const LARGE_PAGE: usize = 2 * MIB;
++const CLUSTER: usize = LARGE_PAGE / (64 << 10);
++
++/// Whether a reservation (`kind`, XMem `flags`) is one of large pages that
++/// pages are mapped into: reserved and not committed, large pages without
++/// the 64 KiB bit, and mappable. A large reservation committed at once, or
++/// not mappable, is ordinary memory.
++fn large_mappable(kind: u32, flags: u64) -> bool {
++    kind & PAGES_64K == PAGES_2M && kind & (MEM_RESERVE | MEM_COMMIT) == MEM_RESERVE && flags & MAPPABLE != 0
++}
++
++/// The reservations of large pages mapped into, as base and bytes.
++static LARGE_RESERVATIONS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
++
++/// Notes that `[at, at + size)` is a new reservation: whatever was noted
++/// there before is gone (memory freed behind our back), and `large` says
++/// it holds large pages.
++fn note_reservation(at: usize, size: usize, large: bool) {
++    let mut all = LARGE_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
++    all.retain(|&(base, len)| base + len <= at || at + size <= base);
++    if large {
++        all.push((at, size));
++    }
++}
++
++/// Whether `address` lies in a reservation of large pages.
++fn in_large_reservation(address: usize) -> bool {
++    let all = LARGE_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
++    all.iter().any(|&(base, len)| base <= address && address < base + len)
++}
++
++/// The 64 KiB page numbers a list of large-page numbers (the first page of
++/// each cluster) stands for: each page of its cluster, in order.
++fn cluster_pages(first_pages: &[usize]) -> Vec<usize> {
++    first_pages.iter().flat_map(|&page| (0..CLUSTER).map(move |k| page + k * FRAMES)).collect()
++}
+ /// The host's write watching (not in windows-sys' memory module).
+ const MEM_WRITE_WATCH: u32 = 0x20_0000;
+ 
+@@ -96,6 +137,9 @@ pub extern "system" fn XMemVirtualAlloc(
+         materialize_for(base as usize, size, Touch::TitleCall);
+     }
+     let (lowest, highest) = address_range(flags);
++    // A reservation of large pages takes whole pages.
++    let large = large_mappable(kind, flags);
++    let size = if large { size.next_multiple_of(LARGE_PAGE) } else { size };
+     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+         LowestStartingAddress: lowest as *mut c_void,
+         HighestEndingAddress: highest as *mut c_void,
+@@ -115,7 +159,9 @@ pub extern "system" fn XMemVirtualAlloc(
+     // shortcut: committing part of such a reservation later would fail
+     // (the title's 23 calls never do); replace that part of the
+     // placeholder then.
+-    let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
++    // A reservation of large pages takes them the same way, a page number
++    // standing for a whole cluster of 64 KiB pages ([`XMemMapPhysicalPages`]).
++    let placeholder = (kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0) || large;
+     if placeholder {
+         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
+             // Part of a placeholder the title split: it stays one.
+@@ -181,6 +227,9 @@ pub extern "system" fn XMemVirtualAlloc(
+             "XMemVirtualAlloc"
+         );
+     }
++    if !at.is_null() {
++        note_reservation(at as usize, size, large);
++    }
+     if !at.is_null() && !placeholder {
+         victory_gpu::title_memory_allocated(at as usize, size);
+     }
+@@ -735,6 +784,12 @@ pub extern "system" fn XMemAllocatePhysicalPages(
+     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
+         return 0;
+     };
++    // Clusters of 32 pages, asked for whole. Our pages are numbered in
++    // sequence, so a run of whole clusters is made up of them as it is.
++    if flags & u64::from(PAGES_2M) != 0 && !n.is_multiple_of(CLUSTER) {
++        static SAID: std::sync::Once = std::sync::Once::new();
++        SAID.call_once(|| tracing::warn!(n, "XMemAllocatePhysicalPages: clusters asked for, a count that is not whole clusters"));
++    }
+     // A pagefile-backed section of `size` bytes, its pages committed when
+     // first mapped or written (`commit`): the title asks for 6.1
+     // GiB at once, which a busy host often cannot commit (error 1450).
+@@ -1343,6 +1398,17 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
+     // the mapping call that holds them.
+     // SAFETY: the title passes `n` page numbers, or null.
+     let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
++    // In a reservation of large pages a number is the first page of a
++    // cluster of 64 KiB pages, and `n` counts clusters, with or without
++    // numbers (null unmaps `n` of them).
++    let (n, pages) = if in_large_reservation(base) {
++        let Some(n) = n.checked_mul(CLUSTER) else {
++            return std::ptr::null_mut();
++        };
++        (n, pages.map(|first| cluster_pages(&first)))
++    } else {
++        (n, pages)
++    };
+     if port_on()
+         && let Some(pages) = &pages
+     {
+@@ -1424,7 +1490,8 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
+             // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
+             .map(|i| unsafe { (*addresses.add(i) as usize, if pages.is_null() { 0 } else { *pages.add(i) }) })
+             .collect();
+-        if wanted.iter().all(|w| w.0 % PAGE == 0) {
++        // (Large reservations take their pages a cluster at a time, below.)
++        if wanted.iter().all(|w| w.0 % PAGE == 0 && !in_large_reservation(w.0)) {
+             return scatter(&wanted).into();
+         }
+     }
+@@ -2860,7 +2927,12 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
+         victory_gpu::title_memory_freed(address as usize, size);
+     }
+     // SAFETY: the title's own arguments.
+-    unsafe { VirtualFree(address, size, kind) }
++    let freed = unsafe { VirtualFree(address, size, kind) };
++    if freed != 0 && kind & MEM_RELEASE != 0 && kind & MEM_PRESERVE_PLACEHOLDER == 0 {
++        // A release takes the whole reservation from its base.
++        LARGE_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(base, _)| base != address as usize);
++    }
++    freed
+ }
+ 
+ /// The title's own `VirtualQuery`, while views are kept in the books alone
+@@ -3080,6 +3152,80 @@ mod tests {
+         assert_eq!((p >> 4 & 0x1f_ffff) << 4, p);
+     }
+ 
++    #[test]
++    fn a_large_page_number_stands_for_a_cluster() {
++        let first = FIRST_PAGE;
++        let pages = cluster_pages(&[first, first + 32 * FRAMES]);
++        assert_eq!(pages.len(), 2 * CLUSTER);
++        assert_eq!(pages[0], first);
++        assert_eq!(pages[31], first + 31 * FRAMES);
++        assert_eq!(pages[32], first + 32 * FRAMES);
++        assert_eq!(pages[63], first + 63 * FRAMES);
++        assert!(cluster_pages(&[]).is_empty());
++        let mappable = 0x20;
++        let reserve = MEM_RESERVE | PAGES_2M;
++        assert!(large_mappable(reserve, mappable));
++        // Not mappable, committed at once, or 64 KiB pages: not these.
++        assert!(!large_mappable(reserve, 0));
++        assert!(!large_mappable(reserve | MEM_COMMIT, mappable));
++        assert!(!large_mappable(MEM_RESERVE | PAGES_64K, mappable));
++        assert!(!large_mappable(MEM_RESERVE, mappable));
++    }
++
++    /// Pages mapped into a reservation of large pages: one number a
++    /// cluster of 32 pages and a count of clusters, the same bytes through
++    /// a reservation of 64 KiB pages, and null unmaps clusters.
++    #[test]
++    fn pages_map_into_large_page_reservations_a_cluster_at_a_time() {
++        let mut pages = [0usize; 64];
++        let mut n = 64;
++        assert_eq!(XMemAllocatePhysicalPages(PAGES_2M.into(), &mut n, pages.as_mut_ptr()), 1);
++        assert_eq!(n, 64);
++        let small = XMemVirtualAlloc(std::ptr::null_mut(), 4 * MIB, MEM_RESERVE | PAGES_64K, MAPPABLE, PAGE_READWRITE);
++        // A size short of whole pages is rounded up to them.
++        let large = XMemVirtualAlloc(std::ptr::null_mut(), 3 * MIB, MEM_RESERVE | PAGES_2M, MAPPABLE, PAGE_READWRITE);
++        assert!(!small.is_null() && !large.is_null());
++        assert_eq!(large as usize % LARGE_PAGE, 0);
++        assert_eq!(query(large).host.RegionSize, 4 * MIB);
++        assert_eq!(XMemMapPhysicalPages(small, 64, pages.as_ptr()), small);
++        // SAFETY: mapped read-write, 4 MiB.
++        unsafe {
++            for (i, at) in [0, PAGE, 31 * PAGE, 32 * PAGE, 63 * PAGE + 5].into_iter().enumerate() {
++                small.cast::<u8>().add(at).write(i as u8 + 1);
++            }
++        }
++        // The first page of each cluster, two clusters.
++        let firsts = [pages[0], pages[32]];
++        assert_eq!(XMemMapPhysicalPages(large, 2, firsts.as_ptr()), large);
++        let at = |p: *mut c_void, page: usize| p.wrapping_byte_add(page * PAGE);
++        assert_eq!(query(large).host.State, MEM_COMMIT);
++        assert_eq!(query(at(large, 63)).host.State, MEM_COMMIT);
++        // SAFETY: both mapped.
++        unsafe {
++            for (i, from) in [0, PAGE, 31 * PAGE, 32 * PAGE, 63 * PAGE + 5].into_iter().enumerate() {
++                assert_eq!(large.cast::<u8>().add(from).read(), i as u8 + 1, "byte {from:#x}");
++            }
++        }
++        // One cluster by number, then null for it: the pages of that cluster only.
++        assert_eq!(XMemMapPhysicalPages(at(large, 32), 1, std::ptr::null()), at(large, 32));
++        assert_eq!(query(at(large, 31)).host.State, MEM_COMMIT);
++        assert_eq!(query(at(large, 32)).host.State, MEM_RESERVE);
++        assert_eq!(query(at(large, 63)).host.State, MEM_RESERVE);
++        // The scatter form takes a cluster an address too.
++        let to = [at(large, 32)];
++        assert_eq!(XMemMapPhysicalPagesScatter(to.as_ptr(), 1, firsts[1..].as_ptr()), 1);
++        // SAFETY: mapped again.
++        assert_eq!(unsafe { at(large, 63).cast::<u8>().add(5).read() }, 5);
++
++        assert_eq!(XMemMapPhysicalPages(large, 2, std::ptr::null()), large);
++        // (Placeholders the mappings split are not released whole, as in
++        // the other tests.) A new reservation there forgets the old one.
++        assert!(in_large_reservation(at(large, 40) as usize));
++        note_reservation(large as usize, 4 * MIB, false);
++        assert!(!in_large_reservation(large as usize));
++        assert_eq!(XMemFreePhysicalPages(64, pages.as_ptr()), 1);
++    }
++
+     #[test]
+     fn physical_pages_map_alias_and_unmap() {
+         let mut pages = [0usize; 3];

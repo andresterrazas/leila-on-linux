@@ -1,0 +1,199 @@
+From c46b8dadd5cdd75cadb9c371459b4340ed4faa5f Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 19:08:15 +0000
+Subject: [PATCH 101/156] Leila: texture pool pieces take the tightest hole,
+ and resting pieces are not room (VICTORY_POOL_BEST_FIT=0,
+ VICTORY_POOL_RESTING_ROOM=1: old behaviour)
+
+Two changes to the pool of texture blocks (pool.rs):
+
+1. A piece took the lowest free range of a block that held it (first fit), so small pieces were cut from a block's big ranges while its small holes stayed; the holes never joined into a whole block for `Pool::reclaim` to give back, and 1.1 to 1.9 GB stood free in blocks while new textures went to the PC's memory (foxhound's run of 2026-11-28, RTX 4070 SUPER). Now `Ranges::place` takes the tightest range: the least left over after the alignment, the lowest on a tie, and an exact fit ends the look. The big ranges stay whole for big pieces. VICTORY_POOL_BEST_FIT=0 takes the lowest as before. (Whichever block is picked still follows VICTORY_POOL_FULLEST; this is the choice of range inside it.)
+2. `texture_room`, the free part of the blocks every room check credits (the queue, first uploads, slot eviction, the sweep), counted the pieces given back and resting for 2.5 s as free, though none can be taken before it has rested, so the queue could fill the card past its budget on holes it could not use. `Pool::resting_bytes` now tracks them and `texture_room` leaves them out. VICTORY_POOL_RESTING_ROOM=1 counts them as before. Slot eviction's own settling term (`settling`, 4 s) used to be taken off on top of the resting pieces being counted free; now it stands for them alone, and the room credit of a first upload is smaller for 2.5 s after a sweep or a pass.
+
+No lock is added: `texture_room` took the pool's mutex already, and it does not touch a texture's Made lock.
+
+Tests: a_small_piece_takes_the_tightest_hole (first fit against best fit, the tie, the alignment), resting_pieces_are_not_room_until_they_have_rested.
+
+Ported from foxhound (readmet3xt-lab) b90bb90, the GPU memory part of foxhound PR #54 (hatefulpineapple), adapted to this base: a switch for each part; Leila's ranges have no running free total, so only the search changes. Not ported: the PR's `back_to_card` room-line gate (Leila has no back_to_card: PC-memory textures are not handed back to the card here) and its controller part.
+---
+ crates/victory-gpu/src/pool.rs | 116 ++++++++++++++++++++++++++++++---
+ 1 file changed, 107 insertions(+), 9 deletions(-)
+
+diff --git a/crates/victory-gpu/src/pool.rs b/crates/victory-gpu/src/pool.rs
+index 2e7a352c..c1e97464 100644
+--- a/crates/victory-gpu/src/pool.rs
++++ b/crates/victory-gpu/src/pool.rs
+@@ -293,6 +293,21 @@ impl Ripe {
+ /// Pieces cut from blocks that were not ripe, for want of a ripe one.
+ static UNRIPE: AtomicU64 = AtomicU64::new(0);
+ 
++/// Whether a piece takes the tightest free range of a block that holds it
++/// (on by default; `VICTORY_POOL_BEST_FIT=0`: the lowest, as before).
++/// Foxhound PR #54.
++fn best_fit() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_BEST_FIT").is_none_or(|v| v != "0"))
++}
++
++/// Whether the pieces that rest are not counted as room ([`texture_room`]; on
++/// by default; `VICTORY_POOL_RESTING_ROOM=1`: counted, as before).
++fn resting_not_room() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_RESTING_ROOM").is_none_or(|v| v != "1"))
++}
++
+ /// The free ranges of a block: start and length, never two that touch.
+ struct Ranges(BTreeMap<u64, u64>);
+ 
+@@ -301,12 +316,40 @@ impl Ranges {
+         Ranges(BTreeMap::from([(0, size)]))
+     }
+ 
+-    /// The lowest place for `len` bytes at a multiple of `align`.
+-    fn take(&mut self, len: u64, align: u64) -> Option<u64> {
+-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
++    /// The place for `len` bytes at a multiple of `align`: the free range's
++    /// start and length, and the place. The tightest one (`best_fit`: the
++    /// range with the least left over after the alignment, the lowest such
++    /// on a tie; an exact fit ends the look), else the lowest that fits.
++    /// First-fit cut small pieces from a block's big ranges while its small
++    /// holes stayed: the holes never joined into a whole block to give back
++    /// while new textures went to the PC's memory.
++    fn place(&self, len: u64, align: u64, best_fit: bool) -> Option<(u64, u64, u64)> {
++        let mut best: Option<(u64, u64, u64, u64)> = None;
++        for (&start, &size) in self.0.iter() {
+             let at = start.next_multiple_of(align);
+-            (at + len <= start + size).then_some((start, size, at))
+-        })?;
++            if at + len > start + size {
++                continue;
++            }
++            let leftover = start + size - at - len;
++            if !best_fit || leftover == 0 {
++                return Some((start, size, at));
++            }
++            // Ascending starts: a strict less keeps the lowest on a tie.
++            if best.is_none_or(|(left, ..)| leftover < left) {
++                best = Some((leftover, start, size, at));
++            }
++        }
++        best.map(|(_, start, size, at)| (start, size, at))
++    }
++
++    /// Takes the place [`Ranges::place`] says (`VICTORY_POOL_BEST_FIT=0`:
++    /// the lowest).
++    fn take(&mut self, len: u64, align: u64) -> Option<u64> {
++        self.take_with(len, align, best_fit())
++    }
++
++    fn take_with(&mut self, len: u64, align: u64, best_fit: bool) -> Option<u64> {
++        let (start, size, at) = self.place(len, align, best_fit)?;
+         self.0.remove(&start);
+         if at > start {
+             self.0.insert(start, at - start);
+@@ -368,6 +411,9 @@ struct Pool<B> {
+     blocks: Vec<Option<Block<B>>>,
+     /// Pieces given back, and when each may be used again.
+     resting: VecDeque<(u64, Piece)>,
++    /// Bytes of the pieces resting: free in the blocks, but not to be taken
++    /// until each has rested ([`REST`]).
++    resting_bytes: u64,
+     /// The empty blocks it was last told to keep, and the most it keeps.
+     spare: usize,
+     most: usize,
+@@ -383,7 +429,7 @@ struct Pool<B> {
+ 
+ impl<B: Clone> Pool<B> {
+     const fn new(most: usize) -> Pool<B> {
+-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, no_fit: None, given: 0 }
++        Pool { blocks: Vec::new(), resting: VecDeque::new(), resting_bytes: 0, spare: 0, most, retry_growth_at: 0, no_fit: None, given: 0 }
+     }
+ 
+     /// A piece of `len` bytes and the memory it lies in, and whether that
+@@ -515,6 +561,7 @@ impl<B: Clone> Pool<B> {
+     }
+ 
+     fn give(&mut self, piece: Piece, now: u64) {
++        self.resting_bytes += piece.len;
+         self.resting.push_back((now + REST, piece));
+     }
+ 
+@@ -530,6 +577,7 @@ impl<B: Clone> Pool<B> {
+             && ready <= now
+         {
+             self.resting.pop_front();
++            self.resting_bytes -= piece.len;
+             if let Some(block) = self.blocks[piece.block].as_mut() {
+                 block.free.give(piece.start, piece.len);
+                 block.room += piece.len;
+@@ -615,10 +663,16 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
+ /// Bytes of the pieces textures hold now.
+ static HELD: AtomicU64 = AtomicU64::new(0);
+ 
+-/// Bytes of the texture blocks no texture holds: the card's memory in use
+-/// by us that new textures take first.
++/// Bytes of the texture blocks no texture holds and no piece lies resting
++/// in: the card's memory in use by us that new textures take first. Resting
++/// pieces are not counted: they are free only once each has rested
++/// ([`REST`]), and crediting them as room let the queue fill the card past
++/// its budget while the holes they left could not be taken yet
++/// (`VICTORY_POOL_RESTING_ROOM=1`: counted, as before).
+ pub(crate) fn texture_room() -> u64 {
+-    (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
++    let pool = lock(&TEXTURES);
++    let free = (pool.blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed));
++    if resting_not_room() { free.saturating_sub(pool.resting_bytes) } else { free }
+ }
+ 
+ /// For the memory line: blocks of textures and of staging buffers, in MiB.
+@@ -1142,6 +1196,50 @@ mod tests {
+         assert!(r.whole(1024));
+     }
+ 
++    /// A small piece takes the tightest hole, not the lowest range that fits:
++    /// the big ranges stay whole for big pieces, and the holes can join into
++    /// a whole block to give back.
++    #[test]
++    fn a_small_piece_takes_the_tightest_hole() {
++        let mut r = Ranges::new(4096);
++        assert_eq!(r.take_with(2048, 1, true), Some(0));
++        assert_eq!(r.take_with(256, 1, true), Some(2048));
++        assert_eq!(r.take_with(1536, 1, true), Some(2304));
++        r.give(0, 2048);
++        // Free: the big [0, 2048) and the exact hole [3840, 4096).
++        let mut first = Ranges(r.0.clone());
++        assert_eq!(first.take_with(256, 1, false), Some(0), "first-fit takes the lowest");
++        assert_eq!(r.take_with(256, 1, true), Some(3840));
++        // The big range is untouched.
++        assert_eq!(r.take_with(2048, 1, true), Some(0));
++        // A tie goes to the lowest: three equal holes, the first taken.
++        let mut t = Ranges::new(1024);
++        for _ in 0..3 {
++            t.take_with(256, 1, true);
++        }
++        t.give(0, 256);
++        t.give(512, 256);
++        assert_eq!(t.take_with(128, 1, true), Some(0));
++        // Alignment counts in what is left over: the hole at 100 (100 long)
++        // holds 64 at 128 with nothing left, the one at 1000 does not.
++        let mut a = Ranges(BTreeMap::from([(100, 92), (1000, 200)]));
++        assert_eq!(a.take_with(64, 64, true), Some(128));
++    }
++
++    /// Pieces resting are not room: they are free only once each has rested.
++    #[test]
++    fn resting_pieces_are_not_room_until_they_have_rested() {
++        let mut pool: Pool<u32> = Pool::new(SPARE_KEPT);
++        let (p, _, _) = pool.take(BLOCK / 4, 1, 0, || Some(1)).unwrap();
++        assert_eq!(pool.resting_bytes, 0);
++        pool.give(p, 0);
++        assert_eq!(pool.resting_bytes, BLOCK / 4);
++        pool.reclaim(REST - 1, SPARE_KEPT, false);
++        assert_eq!(pool.resting_bytes, BLOCK / 4);
++        pool.reclaim(REST, SPARE_KEPT, false);
++        assert_eq!(pool.resting_bytes, 0);
++    }
++
+     #[test]
+     fn the_census_counts_what_is_free_resting_and_how_full_blocks_are() {
+         let mut pool: Pool<u32> = Pool::new(2);

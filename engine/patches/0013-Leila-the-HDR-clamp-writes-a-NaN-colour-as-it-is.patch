@@ -1,8 +1,8 @@
-From c4dbf379e229c83c575c76cab1a5e0b747406837 Mon Sep 17 00:00:00 2001
+From 571316d384b136c7fbfcd40d653b49a286f4dabf Mon Sep 17 00:00:00 2001
 From: ALi <159044754+tshadofr@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 03:25:49 +0300
-Subject: [PATCH 13/19] =?UTF-8?q?=EF=BB=BFLeila:=20the=20HDR=20clamp=20wri?=
- =?UTF-8?q?tes=20a=20NaN=20colour=20as=20it=20is?=
+Subject: [PATCH 013/156] =?UTF-8?q?=EF=BB=BFLeila:=20the=20HDR=20clamp=20w?=
+ =?UTF-8?q?rites=20a=20NaN=20colour=20as=20it=20is?=
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
@@ -19,7 +19,7 @@ written unchanged, as before the clamp; finite values are still held to
  1 file changed, 6 insertions(+), 4 deletions(-)
 
 diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
-index 74c563f..478a732 100644
+index 74c563fc..478a732b 100644
 --- a/crates/victory-shader/src/emit/lower.rs
 +++ b/crates/victory-shader/src/emit/lower.rs
 @@ -13881,9 +13881,11 @@ impl<'a> Lower<'a> {

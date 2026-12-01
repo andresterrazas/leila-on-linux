@@ -1,0 +1,1519 @@
+From 3e1a43131be85dade1b54996a547cb528cd2e9e3 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 00:19:56 +0000
+Subject: [PATCH 072/156] Leila: structure sizes the title reads are raised to
+ what the structure takes (VICTORY_BVH_SIZES), and VICTORY_RT_LOG=1 logs
+ sizes, places and overlaps
+
+With the structure builder on (`VICTORY_BVH_BUILDER=1`) the title's dynamic structures overlap: it asks the builder for a structure's size made smaller (a program of one thread that stores it in a small title buffer, the slot), reads the slot a frame or two later, takes memory of that size and has the structure copied there. A slot that holds less than the structure takes (the card's answer landed late, was computed before the structure's header was final, or never came back) puts the next structure inside this one. No build call and no size query of the runtime reaches the layer, so the size cannot be known before the card has run the builder; the earlier `VICTORY_BVH_SIZES_WAIT=1` (hold the title until the asking list has landed) did not mend it, so the late landing is not the whole cause.
+
+The answer (`rtlog::landed`, called from `read_backs`, so in the order flights land and before the fence signals and writes that tell the title a list is done): the slot is read, the structure's header is read from the card's copy of its memory (`memory::headers`, one small read for all the asks of a landing, `Host::read_card`), and a slot that holds less than the header says (its size in nodes, if its element count can hold that and it is at most 64 MiB) is raised to the header's size. Never lowered; a slot that holds the header's own node count is left alone (it counts nodes); a header that does not make sense is left alone. A slot is raised to at most 16 MiB, and at most 256 MiB are raised in a frame, so a header read while the card writes it cannot make the title take more. Nothing is allocated.
+
+`VICTORY_BVH_SIZES` is on with the builder; `=0` is as before (slots as the card stored them). `VICTORY_BVH_SIZES_WAIT` is as before (off).
+
+`VICTORY_RT_LOG=1` (off) logs, with every table bounded:
+- `rt frame N`: the builder's, resolve (`CS_RaytracingResolve`) and `CS_RayMiss` dispatches, size asks (and those whose slot is not in a small title buffer, which are not brought back at all), landings, raised, headers not usable, copies of structures, copies that read the slot before its answer landed, copies that took less than the structure needs, overlaps, the title thread's time recording and the submitting thread's time landing structure memory (and reading headers), and the device and list methods the title called that the layer does not have (any call to a ray-tracing one means the title uses that API: the runtime's size query, builds, DispatchRays, rehydration).
+- `rt size ask`, `rt size landed` (frames late, what the card stored, what the header says, what the slot holds now, whether the title had copied the structure), `rt copy` (the place the title took, `read before landed`), `rt overlap` (a structure placed over a live one, with the sources), `rt memory` (the kind and protection of the memory a structure lies in), `rt buffer` (a buffer the title made in the state of an acceleration structure: heap type, page property, pool, flags).
+`VICTORY_BVH_SIZES=0 VICTORY_RT_LOG=1` only looks.
+
+The menu's RAY TRACING item is now "RAY TRACING (TEST)". The builder stays off by default. Structure memory is still landed and copied back as before (stage 2).
+
+Unverified in game: whether slots are raised at all (`raised` in the frame line; the first lines of `rt size landed` say by how much and what the header held), whether the title reads some slots before they land (`read before landed`), and whether overlaps stop.
+
+Tests: a_header_is_read_from_its_dwords, a_header_that_cannot_hold_its_size_is_not_believed, a_slot_that_holds_less_than_the_header_says_is_raised, a_slot_that_holds_enough_is_left_as_it_is, a_slot_without_a_usable_header_is_left_as_it_is, a_slot_that_counts_nodes_is_not_raised_to_bytes, a_raise_is_bounded_for_the_slot_and_for_the_frame, the_answer_is_never_less_than_what_the_card_stored, the_answer_is_never_more_than_the_header_says_unless_the_card_said_more, the overlap detector's (a_structure_placed_inside_others_is_an_overlap_with_each, a_structure_that_starts_before_another_and_reaches_into_it_is_found, a_structure_that_needs_more_than_its_place_is_found_when_that_is_known, a_place_given_again_replaces_what_was_there, structures_placed_long_ago_are_not_live, the_places_held_are_bounded), a_dispatch_has_the_shape_of_a_size_ask_by_its_threads_and_constants, a_list_holds_the_size_asks_up_to_a_bound_and_gives_them_up_once, the_card_is_read_where_a_copy_is (on the card).
+---
+ README.md                           |   2 +-
+ crates/victory-gpu/src/draw.rs      |   4 +
+ crates/victory-gpu/src/host.rs      | 136 ++++
+ crates/victory-gpu/src/host/menu.rs |   2 +-
+ crates/victory-gpu/src/lib.rs       |   2 +
+ crates/victory-gpu/src/memory.rs    | 117 +++-
+ crates/victory-gpu/src/object.rs    |   3 +
+ crates/victory-gpu/src/resource.rs  |  14 +
+ crates/victory-gpu/src/rtlog.rs     | 984 ++++++++++++++++++++++++++++
+ docs/fork-ray-tracing.md            |  29 +-
+ 10 files changed, 1288 insertions(+), 5 deletions(-)
+ create mode 100644 crates/victory-gpu/src/rtlog.rs
+
+diff --git a/README.md b/README.md
+index 29f9b109..acb6cf6b 100644
+--- a/README.md
++++ b/README.md
+@@ -282,7 +282,7 @@ foxhound's own measurements, on an RTX 4070 SUPER, are in its README.
+ What is known to be wrong:
+ 
+ - **No ray tracing.** The title's own is off (`VICTORY_BVH_BUILDER=1`, or the
+-  menu's RAY TRACING, turns it on: slow and with a broken picture on this
++  menu's RAY TRACING (TEST), turns it on: slow and with a broken picture on this
+   base). An estimate stands in for indirect light and reflections.
+ - **Frame generation needs room in the card's memory.** The layer fills the
+   card with textures up to its budget; with frame generation on from the start
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 220d8b37..9310682c 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -4124,6 +4124,7 @@ impl State {
+                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
+             }
+         }
++        crate::rtlog::dispatched(&p.name, crate::pipeline::is_builder(self.pipeline as This));
+         // SAFETY: an open list with everything set.
+         unsafe { list.list.Dispatch(x, y, z) };
+         self.buffers_written();
+@@ -5728,6 +5729,9 @@ impl State {
+             self.fill_left_out(list, p);
+             return false;
+         }
++        if kind == DISPATCH {
++            crate::rtlog::dispatched(&p.name, crate::pipeline::is_builder(self.pipeline as This));
++        }
+         // Indirect rectangles (the title's tiled lighting, 256
+         // indirect draws a frame, makes their corners from the vertex
+         // number) are completed by the pipeline's geometry stage: the
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 09fdba4a..2b053a77 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -1108,6 +1108,50 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
+ 
+ #[cfg(test)]
+ mod tests {
++    /// A list keeps the sizes the structure builder was asked for in it, up
++    /// to a bound, and gives them up once (at its landing).
++    #[test]
++    fn a_list_holds_the_size_asks_up_to_a_bound_and_gives_them_up_once() {
++        let Some(host) = super::host() else {
++            return; // no host GPU here
++        };
++        let Ok(list) = host.make_list() else {
++            return;
++        };
++        let ask = |n: u64| crate::rtlog::Ask { frame: 1, structure: 0x1_0000_0000 + n * 64, slot: 0x2_0000_0000, mode: 1, was: 0 };
++        assert!(list.take_size_asks().is_empty());
++        for n in 0..(crate::rtlog::MOST_ASKS as u64 + 10) {
++            list.note_size_ask(ask(n));
++        }
++        let taken = list.take_size_asks();
++        assert_eq!(taken.len(), crate::rtlog::MOST_ASKS);
++        assert_eq!(taken[0], ask(0));
++        assert!(list.take_size_asks().is_empty());
++    }
++
++    /// The card's copies are read for the headers of structures: the spans
++    /// come back in order, whole, and the reader serves another call.
++    #[test]
++    fn the_card_is_read_where_a_copy_is() {
++        let Some(host) = super::host() else {
++            return; // no host GPU here
++        };
++        let Some(at) = crate::upload::reserve(1 << 16) else {
++            return;
++        };
++        let Some(shadow) = crate::shadow::by_address(at as u64, 1 << 16) else {
++            return;
++        };
++        let spans = [(shadow.clone(), 0, 64), (shadow.clone(), 128, 192), (shadow, 4096, 4160)];
++        let Some(bytes) = host.read_card(&spans) else {
++            panic!("the card could not be read");
++        };
++        assert_eq!(bytes.len(), 192);
++        // And again, with another size: the buffer is made again if need be.
++        assert_eq!(host.read_card(&spans[..1]).map(|b| b.len()), Some(64));
++        assert_eq!(host.read_card(&[]).map(|b| b.len()), Some(0));
++    }
++
+     /// A list of ours is found by its name, with the debug layer's note or not.
+     #[cfg(feature = "diagnostics")]
+     #[test]
+@@ -2777,6 +2821,9 @@ struct Deferred {
+     back_wanted: Vec<crate::texback::Target>,
+     /// Those copies, whose texels go to title memory once the list has run.
+     texture_backs: Vec<crate::texback::Back>,
++    /// Sizes the structure builder was asked for, which the list's landing
++    /// looks at ([`crate::rtlog`]).
++    size_asks: Vec<crate::rtlog::Ask>,
+     /// Whether the indirect-work budget is zeroed for this recording (a
+     /// step on the CPU, or in the list for the card's copy).
+     budget_zeroed: bool,
+@@ -4268,6 +4315,15 @@ struct RelayFetch {
+     had: crate::land::Had,
+ }
+ 
++/// What [`Host::read_card`] reads with, made when it is first used.
++struct CardReader(RelayFetch);
++
++// SAFETY: D3D12 objects (free-threaded) and an event handle, touched under
++// the lock.
++unsafe impl Send for CardReader {}
++
++static CARD_READER: Mutex<Option<CardReader>> = Mutex::new(None);
++
+ /// The thread that lands flights ([`relay`]): as soon as the card has run
+ /// the first flights of the line it takes them, with what follows them,
+ /// and does what they left to do ([`Host::relay_land`]); else it waits for
+@@ -4748,6 +4804,9 @@ fn read_backs(list: &HostList) {
+             }
+         }
+     }
++    // The sizes the structure builder was asked for in it are in title
++    // memory now.
++    crate::rtlog::landed(list);
+ }
+ 
+ /// After the card ran what declared `back`: what shaders wrote there goes
+@@ -8555,6 +8614,20 @@ impl HostList {
+         self.deferred().copies.push(Step::Host(Box::new(work), (0, 0)));
+     }
+ 
++    /// A size the structure builder is asked for: looked at when the list
++    /// lands ([`crate::rtlog::landed`]).
++    pub(crate) fn note_size_ask(&self, ask: crate::rtlog::Ask) {
++        let mut deferred = self.deferred();
++        if deferred.size_asks.len() < crate::rtlog::MOST_ASKS {
++            deferred.size_asks.push(ask);
++        }
++    }
++
++    /// The sizes asked for in this list, taken.
++    pub(crate) fn take_size_asks(&self) -> Vec<crate::rtlog::Ask> {
++        std::mem::take(&mut self.deferred().size_asks)
++    }
++
+     /// As [`HostList::defer_host`], for work that reads `len` bytes of title
+     /// memory at `from`.
+     pub(crate) fn defer_host_read(&self, from: usize, len: usize, work: impl Fn() + Send + 'static) {
+@@ -12079,6 +12152,69 @@ impl Host {
+         .map(|((buffer, data), size)| (buffer, data as usize, size))
+     }
+ 
++    /// Bytes of copies in the card's memory, read now: `from..to` of each
++    /// span's buffer, one after the other. For the headers of structures
++    /// ([`crate::memory::headers`]), a few dozen bytes at a landing, on a list,
++    /// fence and event of their own (the relay's are the relay thread's).
++    /// `None` if they could not be read; the caller then goes without.
++    pub(crate) fn read_card(&self, spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) -> Option<Vec<u8>> {
++        let total: u64 = spans.iter().map(|s| (s.2 - s.1) as u64).sum();
++        if total == 0 {
++            return Some(Vec::new());
++        }
++        let mut reader = CARD_READER.lock().unwrap_or_else(|e| e.into_inner());
++        if reader.is_none() {
++            *reader = self.make_relay_fetch().map(CardReader);
++        }
++        let f = &mut reader.as_mut()?.0;
++        if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
++            f.buffer = None;
++            f.buffer = self.fetch_buffer(total);
++        }
++        let (buffer, data, _) = f.buffer.clone()?;
++        f.sent += 1;
++        let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
++        let copy_queue = f.queue.clone();
++        // SAFETY: this list, fence and event are used here alone and under
++        // the lock, and the last use was waited for; the copies are held by
++        // `spans`.
++        let waited = unsafe {
++            (|| -> windows::core::Result<bool> {
++                allocator.Reset()?;
++                list.Reset(&allocator, None)?;
++                let mut at = 0u64;
++                for (shadow, from, to) in spans {
++                    list.CopyBufferRegion(&buffer, at, &shadow.buffer, *from as u64, (*to - *from) as u64);
++                    at += (*to - *from) as u64;
++                }
++                list.Close()?;
++                let lists = [Some(list.cast::<ID3D12CommandList>()?)];
++                if let Some(queue) = &copy_queue {
++                    queue.ExecuteCommandLists(&lists);
++                    queue.Signal(&fence, sent)?;
++                } else {
++                    // In the order of the queue, as the relay's own fetch.
++                    let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
++                    self.queue.ExecuteCommandLists(&lists);
++                    drop(order);
++                    self.card_sent();
++                    self.queue.Signal(&fence, sent)?;
++                }
++                fence.SetEventOnCompletion(sent, event)?;
++                Ok(WaitForSingleObject(event, 5000) == WAIT_OBJECT_0)
++            })()
++        };
++        if !matches!(waited, Ok(true)) {
++            tracing::warn!(?waited, "the headers of structures could not be read from the card's memory; their sizes are left as the card stored them");
++            // Not used again: it may still be on the card.
++            *reader = None;
++            return None;
++        }
++        // SAFETY: the mapping of the buffer, `total` bytes of it written by
++        // the copy that was waited for.
++        Some(unsafe { std::slice::from_raw_parts(data as *const u8, total as usize) }.to_vec())
++    }
++
+     /// A buffer in system memory that the CPU maps (write-back, so reading
+     /// it is fast too) and shaders read and write: for host copies of title
+     /// memory that shaders write, which upload memory cannot be. Starts in
+diff --git a/crates/victory-gpu/src/host/menu.rs b/crates/victory-gpu/src/host/menu.rs
+index 241ca032..8ea23cdc 100644
+--- a/crates/victory-gpu/src/host/menu.rs
++++ b/crates/victory-gpu/src/host/menu.rs
+@@ -196,7 +196,7 @@ const ITEMS: &[Item] = &[
+     Item { var: "VICTORY_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
+     Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION ESTIMATE", values: ON_UNSET, live: false },
+     Item { var: "VICTORY_AMBIENT_AIR", label: "FOG CAP", values: &[("1.5", "1.5"), ("1", "1"), ("2", "2"), ("", "NONE")], live: false },
+-    Item { var: "VICTORY_BVH_BUILDER", label: "RAY TRACING (SLOW, BROKEN)", values: UNSET_ON, live: false },
++    Item { var: "VICTORY_BVH_BUILDER", label: "RAY TRACING (TEST)", values: UNSET_ON, live: false },
+     // On unless "0": a file saved by an earlier version holds an empty value (its OFF) or "1",
+     // and both start it on, so nobody keeps it off from before by accident (2026-11-27).
+     Item { var: "VICTORY_WATER_LIGHT", label: "WATER LIGHT", values: &[("", "ON"), ("0", "OFF")], live: false },
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index 56a52ea5..55f69c9b 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -103,6 +103,8 @@ pub mod shader_cache;
+ #[cfg(windows)]
+ mod memory;
+ #[cfg(windows)]
++mod rtlog;
++#[cfg(windows)]
+ mod pairmiss;
+ #[cfg(windows)]
+ mod shadow;
+diff --git a/crates/victory-gpu/src/memory.rs b/crates/victory-gpu/src/memory.rs
+index 6304e13a..96f725b9 100644
+--- a/crates/victory-gpu/src/memory.rs
++++ b/crates/victory-gpu/src/memory.rs
+@@ -1180,6 +1180,61 @@ fn asks_size(written: &[u64], constants: &[u32], threads: Option<[u32; 3]>) -> b
+         && written.first().is_some_and(|&at| crate::shadow::in_buffer(at, 1).is_some_and(|b| b.1 <= BACK))
+ }
+ 
++/// Whether a dispatch looks like the builder's program of a structure's
++/// size in all but where it stores (a log of those the slot test turns
++/// down, `crate::rtlog::ask_off`).
++fn asks_shape(constants: &[u32], threads: Option<[u32; 3]>) -> bool {
++    threads == Some([1, 1, 1]) && matches!(*constants, [_, hi, 1..=3, ..] if (1..0x20).contains(&hi))
++}
++
++/// How a slot's page is held, for the log.
++fn slot_found(slot: u64) -> String {
++    let above = if slot >= 1 << 32 { "above" } else { "BELOW" };
++    match crate::shadow::in_buffer(slot, 1) {
++        Some((start, len)) => format!("slot {above} 4 GiB, in a title buffer {start:#x}+{len:#x}"),
++        None => format!("slot {above} 4 GiB, in no title buffer"),
++    }
++}
++
++/// The headers (first 64 bytes) of the structures at `at`, read from the
++/// card's copies of title memory where they are whole (the builder's stores
++/// stay on the card). One read for all. `None` for a structure whose page
++/// has no copy, or when the card could not be read.
++pub(crate) fn headers(at: &[u64]) -> Vec<Option<crate::rtlog::Header>> {
++    /// Bytes of a header.
++    const HEADER: usize = 64;
++    let mut out = vec![None; at.len()];
++    let mut spans = Vec::new();
++    let mut who = Vec::new();
++    {
++        let guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
++        let Some(m) = guard.as_ref() else { return out };
++        for (i, &a) in at.iter().enumerate() {
++            let page = a / PAGE;
++            // (Structures lie at 64-byte places: a header is in one page.)
++            if !a.is_multiple_of(HEADER as u64) || page >= u64::from(MEMORY_PAGES) {
++                continue;
++            }
++            let Some(copy) = m.copy_of(page) else { continue };
++            // SAFETY: an entry of the directory: the page's place in the copy.
++            let base = unsafe { m.entry(page).add(1).read() } as usize;
++            let from = base + (a % PAGE) as usize;
++            spans.push((m.copies[copy].clone(), from, from + HEADER));
++            who.push(i);
++        }
++    }
++    if spans.is_empty() {
++        return out;
++    }
++    let Some(bytes) = host().and_then(|h| h.read_card(&spans)) else {
++        return out;
++    };
++    for (n, &i) in who.iter().enumerate() {
++        out[i] = bytes.get(n * HEADER..(n + 1) * HEADER).and_then(crate::rtlog::Header::parse);
++    }
++    out
++}
++
+ /// Whether one of `lists` asks for sizes.
+ pub(crate) fn asked_sizes<'a>(lists: impl Iterator<Item = &'a HostList>) -> bool {
+     let mut lists = lists;
+@@ -1286,6 +1341,25 @@ pub(crate) fn ready(
+     constants: &[u32],
+     use_: Use,
+     threads: Option<[u32; 3]>,
++) -> Option<Ready> {
++    let started = crate::rtlog::log_on().then(std::time::Instant::now);
++    let ready = ready_inside(list, heap, addresses, written, constants, use_, threads);
++    if let Some(started) = started
++        && use_ != Use::Reads
++    {
++        crate::rtlog::record_time(started);
++    }
++    ready
++}
++
++fn ready_inside(
++    list: &HostList,
++    heap: &HostHeap,
++    addresses: &[u64],
++    written: &[u64],
++    constants: &[u32],
++    use_: Use,
++    threads: Option<[u32; 3]>,
+ ) -> Option<Ready> {
+     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+     if guard.is_none() {
+@@ -1308,8 +1382,30 @@ pub(crate) fn ready(
+         m.trace.dispatch(frame, list, addresses, written, constants, threads);
+     }
+     let builds = use_ != Use::Reads;
+-    if builds && sizes_wait() && asks_size(written, constants, threads) {
+-        list.first_use(SIZES);
++    if builds && (sizes_wait() || crate::rtlog::watching()) {
++        if asks_size(written, constants, threads) {
++            if sizes_wait() {
++                list.first_use(SIZES);
++            }
++            if crate::rtlog::watching()
++                && let (&[lo, hi, mode, ..], Some(&slot)) = (constants, written.first())
++            {
++                let mut was = [0u8; 4];
++                crate::host::copy_mapped(was.as_mut_ptr(), slot as *const u8, 4, false);
++                let found = if crate::rtlog::log_on() { slot_found(slot) } else { String::new() };
++                crate::rtlog::asked(list, u64::from(lo) | u64::from(hi) << 32, slot, mode, u32::from_le_bytes(was), &found);
++            }
++        } else if crate::rtlog::log_on() && asks_shape(constants, threads) {
++            crate::rtlog::ask_off(written.first().copied(), &constants[..constants.len().min(4)]);
++        }
++    }
++    if builds
++        && crate::rtlog::log_on()
++        && threads == Some([32, 1, 1])
++        && let [from, to] = *written
++        && [from, to].iter().all(|&a| a >= 1 << 32 && crate::shadow::in_buffer(a, 1).is_none())
++    {
++        crate::rtlog::copied(from, to);
+     }
+     while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
+     m.stats.uses[usize::from(builds)] += 1;
+@@ -1365,9 +1461,11 @@ pub(crate) fn ready(
+                 m.bring(at / PAGE, (at + len - 1) / PAGE + 1);
+             }
+             list.defer_host(move || {
++                let started = std::time::Instant::now();
+                 if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                     m.land(at);
+                 }
++                crate::rtlog::land_time(started);
+             });
+             m.bring_up(list);
+         }
+@@ -1694,6 +1792,21 @@ mod tests {
+         assert_eq!(goes_first([0, 3]), 1);
+     }
+ 
++    #[test]
++    fn a_dispatch_has_the_shape_of_a_size_ask_by_its_threads_and_constants() {
++        // One thread; the structure's address in two constants; what to store.
++        assert!(asks_shape(&[0x1000, 3, 1, 9], Some([1, 1, 1])));
++        assert!(asks_shape(&[0x1000, 0x1f, 3], Some([1, 1, 1])));
++        // The high half of the address is not one; a mode that is not 1 to 3;
++        // more threads; none known.
++        assert!(!asks_shape(&[0x1000, 0, 1], Some([1, 1, 1])));
++        assert!(!asks_shape(&[0x1000, 0x20, 1], Some([1, 1, 1])));
++        assert!(!asks_shape(&[0x1000, 3, 4], Some([1, 1, 1])));
++        assert!(!asks_shape(&[0x1000, 3, 1], Some([32, 1, 1])));
++        assert!(!asks_shape(&[0x1000, 3, 1], None));
++        assert!(!asks_shape(&[0x1000, 3], Some([1, 1, 1])));
++    }
++
+     #[test]
+     fn a_page_wanted_is_counted_once() {
+         let mut bits = vec![0u64; 4];
+diff --git a/crates/victory-gpu/src/object.rs b/crates/victory-gpu/src/object.rs
+index 736e6501..c0468da3 100644
+--- a/crates/victory-gpu/src/object.rs
++++ b/crates/victory-gpu/src/object.rs
+@@ -301,6 +301,9 @@ static REPORTED: [[AtomicBool; MAX_SLOTS]; KINDS.len()] =
+ /// image for title calls). Wrong for a slot that returns a value instead of
+ /// an `HRESULT`.
+ extern "system" fn missing<const KIND: usize, const SLOT: usize>() -> HRESULT {
++    // (The ray-tracing log counts every call, not the first only.)
++    #[cfg(windows)]
++    crate::rtlog::method(KIND, SLOT);
+     if !REPORTED[KIND][SLOT].swap(true, Ordering::Relaxed) {
+         tracing::warn!(
+             object = KINDS[KIND],
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index caf5c802..495a9a90 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -3838,6 +3838,20 @@ fn hand_out_resource(
+ ) -> HRESULT {
+     #[cfg(not(windows))]
+     let _ = (state, clear);
++    #[cfg(windows)]
++    crate::rtlog::resource(
++        desc.dimension == BUFFER,
++        desc.width,
++        desc.flags,
++        [heap.kind, heap.cpu_pages, heap.pool],
++        heap_flags,
++        state,
++        match backing {
++            Backing::Committed(_) => "committed",
++            Backing::Placed { .. } => "placed in a heap",
++            Backing::Address(_) => "at an address",
++        },
++    );
+     let resource = Box::new(Resource {
+         object: Object::new(&RESOURCE_FUNCTIONS),
+         desc,
+diff --git a/crates/victory-gpu/src/rtlog.rs b/crates/victory-gpu/src/rtlog.rs
+new file mode 100644
+index 00000000..4976fb0d
+--- /dev/null
++++ b/crates/victory-gpu/src/rtlog.rs
+@@ -0,0 +1,984 @@
++//! What the title's ray-tracing structure builder does with sizes and
++//! places, logged (`VICTORY_RT_LOG=1`, off by default), and the answers to
++//! its size asks made safe (`VICTORY_BVH_SIZES`, on; `=0` the old way).
++//!
++//! **The path.** The title builds a structure with the builder's compute
++//! programs (`VICTORY_BVH_BUILDER=1`), asks for the size the structure will
++//! take once it is made smaller (a program of one thread that stores it in
++//! a small title buffer, the "slot"), reads the slot on the CPU a frame or
++//! two later, takes memory of that size and has the structure copied into
++//! it. No build call reaches the layer, and the title's own calculation of
++//! sizes is CPU code in its own process, so the layer cannot know a
++//! structure's size before the card has run the builder. The slot is the
++//! only place the size is told, and the runtime's own query for it (a device
++//! method) is not one the layer has: [`method`] counts calls to it.
++//!
++//! **Why a size can be wrong.** The slot holds what the card stored there,
++//! as it reached title memory. If it holds less than the structure needs (it
++//! landed late, or the size program ran before the builder's last stage had
++//! written the structure's own header, or it did not come back at all), the
++//! title places the next structure inside this one's bytes. That is the
++//! overlap of the dynamic structures.
++//!
++//! **The answer** ([`landed`], at the landing of the list that asked, in the
++//! order the flights land, before the fence signals and writes that tell the
++//! title the list is done): the slot is read, the header of the structure is
++//! read from the card's copy of its memory ([`crate::memory::headers`]), and
++//! the slot is raised to what the header says the structure takes, if it
++//! holds less ([`size_answer`]). The header is the structure's own account
++//! of its size, written by the builder, so the answer is never smaller than
++//! what the card has made, and it is not raised past that: a structure is
++//! not given more than its own bytes. What the card computed for the slot is
++//! kept when it is not smaller. The header must also make sense (a size its
++//! number of elements can hold, at most [`MOST_STRUCTURE`]) or it is left
++//! alone. The raise is bounded too: [`MOST_RAISED`] for a slot and
++//! [`MOST_RAISED_FRAME`] a frame in all (a header read while the card is
++//! writing it cannot make the title take more), and nothing here asks for
++//! memory.
++//!
++//! **What this does not do**: it cannot answer before the card has run the
++//! list that builds the structure, and a title that reads the slot before
++//! that list has landed reads what was there. The log says whether that
++//! happens (`read before landed`). `VICTORY_BVH_SIZES_WAIT=1` (memory.rs)
++//! holds the title until such a list has landed.
++//!
++//! **The log** (a line a frame, and the lines of the events below: the first
++//! ones all, then one in so many):
++//!
++//! - `rt frame N`: the builder's, the resolve and the `CS_RayMiss`
++//!   dispatches, the size asks and what became of them, the copies of
++//!   structures, the time of the title's thread recording and of the
++//!   submitting thread landing, the overlaps found, and the ray-tracing
++//!   methods of the device and of lists that the title called and the layer
++//!   does not have (a call to one means the title does use that API);
++//! - `rt size ask`: a size asked for: the structure, the slot and what it
++//!   held, in which frame;
++//! - `rt size landed`: the answer reached title memory: how many frames
++//!   after the ask, what the card stored, what the header says, what the
++//!   slot holds now, and whether the title had already copied the structure;
++//! - `rt copy`: the title put a structure in a place (the copy it records
++//!   once it has read the slot): the place, the size it took, whether the
++//!   answer had landed;
++//! - `rt overlap`: a structure placed over another that is still live;
++//! - `rt memory`: the kind of title memory a structure lies in (type,
++//!   protection, size of the allocation), and `rt buffer`: a buffer the title
++//!   made in the state a structure is read in.
++//!
++//! Every table here is bounded ([`MOST_TRACKED`], [`MOST_PLACED`]); nothing
++//! the log holds grows with the run.
++
++use std::collections::{BTreeMap, HashMap};
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::{Mutex, OnceLock};
++use std::time::Instant;
++
++use crate::host::HostList;
++
++/// Frames a placed structure counts as live: the title frees such memory
++/// some frames after it was placed, and an address given again later is not
++/// an overlap.
++const LIVE_FRAMES: u64 = 3;
++/// Placed structures held, at most.
++const MOST_PLACED: usize = 1 << 15;
++/// Structures whose ask is followed, at most.
++const MOST_TRACKED: usize = 1 << 14;
++/// The biggest structure taken for one (the biggest packed one too).
++pub(crate) const MOST_STRUCTURE: u64 = 64 << 20;
++/// What an element of a structure may take at most, bytes (a leaf is one
++/// node of 64 bytes; the nodes above it and the tables take about as much
++/// again): a header that says more is not believed.
++const MOST_PER_ELEMENT: u64 = 1024;
++/// Added to that for the header and the tables.
++const SLACK: u64 = 64 << 10;
++/// The most a slot is raised to, bytes, and the most that is raised in a
++/// frame in all: a header that passes for one and is not (the card's memory
++/// is read while it is being written) cannot make the title take more than
++/// that. A header that says more is left alone, and the log says so.
++const MOST_RAISED: u32 = 16 << 20;
++const MOST_RAISED_FRAME: u64 = 256 << 20;
++/// Asks one list may note, at most.
++pub(crate) const MOST_ASKS: usize = 4096;
++
++/// `VICTORY_RT_LOG=1`: the log. Read once.
++pub(crate) fn log_on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_LOG").is_some_and(|v| v == "1"))
++}
++
++/// `VICTORY_BVH_SIZES` (on; `=0` the old way), and only with the builder
++/// (`VICTORY_BVH_BUILDER=1`): the slots are answered at their landing.
++pub(crate) fn sizes_on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
++        let sizes = std::env::var_os("VICTORY_BVH_SIZES").is_none_or(|v| v != "0");
++        builder && sizes
++    })
++}
++
++/// Whether the layer looks at the size asks at all.
++pub(crate) fn watching() -> bool {
++    log_on() || sizes_on()
++}
++
++/// Whether the `n`th (from 1) of a kind of line is said: the first ones all,
++/// then one in `every`.
++fn said(n: u64, first: u64, every: u64) -> bool {
++    n <= first || n.is_multiple_of(every)
++}
++
++/// A size asked for: noted in the list that asks, read when it lands.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct Ask {
++    /// The title's frame when the ask was recorded.
++    pub(crate) frame: u64,
++    /// The structure, the slot (title address), what to store (1: the size
++    /// of the structure made smaller), and the slot's low dword when asked.
++    pub(crate) structure: u64,
++    pub(crate) slot: u64,
++    pub(crate) mode: u32,
++    pub(crate) was: u32,
++}
++
++/// The first dwords of a structure that the answer needs.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct Header {
++    /// Dword 0: the version in the low half, marks in the high.
++    pub(crate) flags: u32,
++    /// Dword 1: the structure's size in 64-byte nodes, less one.
++    pub(crate) nodes_less_one: u32,
++    /// Dword 3: how many elements (leaves, instances) it holds.
++    pub(crate) elements: u32,
++}
++
++impl Header {
++    /// The header from its first 16 bytes (at least).
++    pub(crate) fn parse(bytes: &[u8]) -> Option<Header> {
++        let dword = |i: usize| bytes.get(i * 4..i * 4 + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
++        Some(Header { flags: dword(0)?, nodes_less_one: dword(1)?, elements: dword(3)? })
++    }
++
++    /// The bytes the header says the structure takes, if that is a size the
++    /// elements can hold.
++    pub(crate) fn bytes(&self) -> Option<u64> {
++        let bytes = (u64::from(self.nodes_less_one) + 1) * 64;
++        let room = u64::from(self.elements) * MOST_PER_ELEMENT + SLACK;
++        (self.elements > 0 && bytes <= MOST_STRUCTURE && bytes <= room).then_some(bytes)
++    }
++}
++
++/// What the answer to a size ask is, and why.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Kind {
++    /// What the card stored holds the structure.
++    Kept,
++    /// It held less than the header says: the header's size.
++    Raised,
++    /// No header could be read, or it does not make sense: left alone.
++    NoHeader,
++    /// What the card stored is the header's count of nodes, not bytes: left
++    /// alone.
++    Nodes,
++    /// It held less, but the header's size is more than a slot is raised to
++    /// ([`MOST_RAISED`], [`MOST_RAISED_FRAME`] a frame): left alone.
++    Refused,
++}
++
++/// What has been raised in the frame being landed.
++#[derive(Default)]
++struct Budget {
++    frame: u64,
++    taken: u64,
++}
++
++impl Budget {
++    /// Whether `bytes` more may be raised to in `frame`; if so, they are
++    /// counted.
++    fn take(&mut self, frame: u64, bytes: u64) -> bool {
++        if frame != self.frame {
++            *self = Budget { frame, taken: 0 };
++        }
++        if bytes > u64::from(MOST_RAISED) || self.taken + bytes > MOST_RAISED_FRAME {
++            return false;
++        }
++        self.taken += bytes;
++        true
++    }
++}
++
++static BUDGET: Mutex<Budget> = Mutex::new(Budget { frame: 0, taken: 0 });
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct Answer {
++    pub(crate) value: u32,
++    pub(crate) kind: Kind,
++}
++
++/// The answer for a slot that holds `stored` (bytes), of a structure whose
++/// header is `header`: never less than `stored`, and never less than the
++/// header's size.
++pub(crate) fn size_answer(stored: u32, header: Option<Header>) -> Answer {
++    let Some((header, bytes)) = header.and_then(|h| h.bytes().map(|b| (h, b))) else {
++        return Answer { value: stored, kind: Kind::NoHeader };
++    };
++    if u64::from(stored) >= bytes {
++        return Answer { value: stored, kind: Kind::Kept };
++    }
++    // A slot that holds the header's own count of nodes is in nodes: raising
++    // it to bytes would hand the title sixty-four times what it needs.
++    if stored != 0 && (stored == header.nodes_less_one || u64::from(stored) == u64::from(header.nodes_less_one) + 1) {
++        return Answer { value: stored, kind: Kind::Nodes };
++    }
++    // (At most MOST_STRUCTURE: it fits.)
++    Answer { value: bytes as u32, kind: Kind::Raised }
++}
++
++/// A structure placed in memory: where the title had it copied to.
++#[derive(Clone, Copy, Debug)]
++struct Placed {
++    /// The bytes the title took for it (the size it read).
++    size: u64,
++    /// The bytes it needs, once known (the answer's), 0 until then.
++    needed: u64,
++    frame: u64,
++    /// The structure it was copied from.
++    source: u64,
++}
++
++impl Placed {
++    fn end(&self, base: u64) -> u64 {
++        base + self.size.max(self.needed)
++    }
++}
++
++/// A structure placed over another that is still live.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct Overlap {
++    pub(crate) base: u64,
++    pub(crate) end: u64,
++    pub(crate) other: u64,
++    pub(crate) other_end: u64,
++    pub(crate) other_frame: u64,
++    /// The structures the two were copied from.
++    pub(crate) sources: [u64; 2],
++}
++
++/// The structures placed in the last frames, to find one placed over
++/// another. A place given again (the same base) replaces what was there.
++#[derive(Default)]
++pub(crate) struct Placements {
++    by_base: BTreeMap<u64, Placed>,
++}
++
++impl Placements {
++    /// Structure `source` is copied to `base`, in a place of `size` bytes, at
++    /// `frame`: the live structures it overlaps.
++    pub(crate) fn place(&mut self, base: u64, size: u64, frame: u64, source: u64) -> Vec<Overlap> {
++        self.prune(frame);
++        self.by_base.insert(base, Placed { size, needed: 0, frame, source });
++        self.overlaps(base, frame)
++    }
++
++    /// What `base`'s structure needs is now known: the live structures it
++    /// overlaps, if it needs more than its place.
++    pub(crate) fn grow(&mut self, base: u64, needed: u64, frame: u64) -> Vec<Overlap> {
++        let Some(placed) = self.by_base.get_mut(&base) else { return Vec::new() };
++        placed.needed = needed;
++        self.overlaps(base, frame)
++    }
++
++    #[cfg(test)]
++    fn holds(&self, base: u64) -> bool {
++        self.by_base.contains_key(&base)
++    }
++
++    fn live(placed: &Placed, now: u64) -> bool {
++        placed.frame + LIVE_FRAMES >= now
++    }
++
++    fn prune(&mut self, frame: u64) {
++        if self.by_base.len() >= MOST_PLACED {
++            self.by_base.retain(|_, p| Self::live(p, frame));
++        }
++        // Still too many (a title that places more than that in a few
++        // frames): the oldest go.
++        while self.by_base.len() >= MOST_PLACED {
++            let Some((&oldest, _)) = self.by_base.iter().min_by_key(|(_, p)| p.frame) else { break };
++            self.by_base.remove(&oldest);
++        }
++    }
++
++    fn overlaps(&self, base: u64, now: u64) -> Vec<Overlap> {
++        let Some(mine) = self.by_base.get(&base) else { return Vec::new() };
++        let end = mine.end(base);
++        let mut found = Vec::new();
++        let mut note = |other: u64, p: &Placed| {
++            let other_end = p.end(other);
++            if other != base && other < end && base < other_end && Self::live(p, now) {
++                found.push(Overlap { base, end, other, other_end, other_frame: p.frame, sources: [mine.source, p.source] });
++            }
++        };
++        // The one that starts before this one and may reach into it.
++        if let Some((&other, p)) = self.by_base.range(..base).next_back() {
++            note(other, p);
++        }
++        // Those that start inside it.
++        for (&other, p) in self.by_base.range(base + 1..end.max(base + 1)) {
++            note(other, p);
++        }
++        found
++    }
++}
++
++/// What the log knows of a structure whose size was asked for.
++#[derive(Clone, Copy, Debug)]
++struct Track {
++    asked: u64,
++    slot: u64,
++    landed: Option<u64>,
++    /// The frame the title had it copied in, where to, and the size in the
++    /// slot when it did.
++    copied: Option<(u64, u64, u32)>,
++}
++
++#[derive(Default)]
++struct Ledger {
++    tracks: HashMap<u64, Track>,
++    placed: Placements,
++    bases: std::collections::HashSet<usize>,
++}
++
++static LEDGER: Mutex<Option<Ledger>> = Mutex::new(None);
++
++fn ledger() -> std::sync::MutexGuard<'static, Option<Ledger>> {
++    LEDGER.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++// Counters of the frame being counted (the frame line takes them).
++static BUILDER: AtomicU64 = AtomicU64::new(0);
++static RESOLVE: AtomicU64 = AtomicU64::new(0);
++static MISS: AtomicU64 = AtomicU64::new(0);
++static ASKS: AtomicU64 = AtomicU64::new(0);
++static LANDED: AtomicU64 = AtomicU64::new(0);
++static RAISED: AtomicU64 = AtomicU64::new(0);
++static COPIES: AtomicU64 = AtomicU64::new(0);
++static BEFORE_LANDED: AtomicU64 = AtomicU64::new(0);
++static UNDERSIZED: AtomicU64 = AtomicU64::new(0);
++static OVERLAPS: AtomicU64 = AtomicU64::new(0);
++static RECORD_US: AtomicU64 = AtomicU64::new(0);
++static LAND_US: AtomicU64 = AtomicU64::new(0);
++static HEADER_US: AtomicU64 = AtomicU64::new(0);
++static NO_HEADER: AtomicU64 = AtomicU64::new(0);
++static OFF: AtomicU64 = AtomicU64::new(0);
++static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
++/// Of the run, to say the first lines and then one in so many.
++const ASKED: usize = 0;
++const LANDINGS: usize = 1;
++const RAISES: usize = 2;
++const COPIED: usize = 3;
++const READS_EARLY: usize = 4;
++const SHORT: usize = 5;
++const OVERLAPPED: usize = 6;
++const OFF_SEAT: usize = 7;
++const REFUSED: usize = 8;
++static TOTALS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
++/// Unimplemented methods called since the frame line: the device's and the
++/// list's, by slot.
++static METHODS: [[AtomicU64; 160]; 2] = [const { [const { AtomicU64::new(0) }; 160] }; 2];
++
++/// Counts an event for the frame and the run; the run's count after it.
++fn count(counter: &AtomicU64, total: usize) -> u64 {
++    counter.fetch_add(1, Relaxed);
++    TOTALS[total].fetch_add(1, Relaxed) + 1
++}
++/// A dispatch (`builder`: of the builder's program), by the program's name:
++/// counted for the frame line, which is made when the title's frame has
++/// moved on.
++pub(crate) fn dispatched(name: &str, builder: bool) {
++    if !log_on() {
++        return;
++    }
++    tick(crate::frame::current());
++    if builder {
++        BUILDER.fetch_add(1, Relaxed);
++    } else if name.contains("CS_RaytracingResolve") {
++        RESOLVE.fetch_add(1, Relaxed);
++    } else if name.contains("CS_RayMiss") {
++        MISS.fetch_add(1, Relaxed);
++    }
++}
++
++/// The time the title's thread took in [`crate::memory::ready`] of a builder
++/// dispatch.
++pub(crate) fn record_time(started: Instant) {
++    if log_on() {
++        RECORD_US.fetch_add(started.elapsed().as_micros() as u64, Relaxed);
++    }
++}
++
++/// The time the submitting thread took landing a structure
++/// ([`crate::memory`]'s step at the submission).
++pub(crate) fn land_time(started: Instant) {
++    if log_on() {
++        LAND_US.fetch_add(started.elapsed().as_micros() as u64, Relaxed);
++    }
++}
++
++/// A method the layer does not have was called: `kind` is the object's
++/// ([`crate::object::DEVICE`], [`crate::object::LIST`]).
++pub(crate) fn method(kind: usize, slot: usize) {
++    if !log_on() {
++        return;
++    }
++    let which = match kind {
++        crate::object::DEVICE => 0,
++        crate::object::LIST => 1,
++        _ => return,
++    };
++    if let Some(counter) = METHODS[which].get(slot) {
++        counter.fetch_add(1, Relaxed);
++    }
++}
++
++/// What a ray-tracing method of a list or of the device is, by its slot (as
++/// the vtable offset divided by eight): our names for what the slots do, for
++/// the slots the title's list has when it asks for the interface of the
++/// console's own numbering (a title with the newer list interface has some
++/// slots two further on: the offset is in the line too).
++fn method_name(which: usize, slot: usize) -> Option<&'static str> {
++    Some(match (which, slot) {
++        (0, 116) => "device: the runtime's query for what a build takes",
++        (1, 119) => "list: build a structure",
++        (1, 120) => "list: write a structure's size after the build",
++        (1, 121) => "list: copy or compact a structure",
++        (1, 123) => "list: DispatchRays",
++        (1, 125) => "list: build from a tree the title made",
++        (1, 133) => "list: build a batch of structures",
++        (1, 134) => "list: DispatchRays, extended form",
++        (1, 149) => "list: rehydrate a batch of structures",
++        _ => return None,
++    })
++}
++
++/// The frame line of the frame that ended, when the title's frame has moved
++/// on since the last one.
++fn tick(frame: u64) {
++    let last = LAST_FRAME.load(Relaxed);
++    if frame <= last || LAST_FRAME.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
++        return;
++    }
++    let take = |c: &AtomicU64| c.swap(0, Relaxed);
++    let (builder, resolve, miss) = (take(&BUILDER), take(&RESOLVE), take(&MISS));
++    let (asks, landed, raised, copies) = (take(&ASKS), take(&LANDED), take(&RAISED), take(&COPIES));
++    let (before, short, overlaps, no_header) =
++        (take(&BEFORE_LANDED), take(&UNDERSIZED), take(&OVERLAPS), take(&NO_HEADER));
++    let off = take(&OFF);
++    let (record, land, header) = (take(&RECORD_US), take(&LAND_US), take(&HEADER_US));
++    let mut methods = String::new();
++    for (which, row) in METHODS.iter().enumerate() {
++        for (slot, counter) in row.iter().enumerate() {
++            let n = counter.swap(0, Relaxed);
++            if n > 0 {
++                let name = method_name(which, slot).unwrap_or("not one we know for ray tracing");
++                methods += &format!(" [{} {:#x} x{n}: {name}]", ["device", "list"][which], slot * 8);
++            }
++        }
++    }
++    // A frame with nothing in it is not said, after the first few.
++    static EMPTY: AtomicU64 = AtomicU64::new(0);
++    let quiet = builder + resolve + miss + asks + landed + copies + overlaps == 0 && methods.is_empty();
++    if quiet && EMPTY.fetch_add(1, Relaxed) >= 20 {
++        return;
++    }
++    tracing::info!(
++        "rt frame {}: builder {builder}, resolve {resolve}, CS_RayMiss {miss} dispatches; size asks {asks} (and {off} whose slot is not in a small title buffer), landed {landed} (raised {raised}, header not usable {no_header}); \
++         structure copies {copies} (read before landed {before}, needing more than they took {short}); overlaps {overlaps}; \
++         structure memory: title thread {:.2} ms recording, submit thread {:.2} ms landing (headers {:.2} ms of it); \
++         ray-tracing methods called that we do not have:{}",
++        frame.saturating_sub(1),
++        record as f64 / 1e3,
++        land as f64 / 1e3,
++        header as f64 / 1e3,
++        if methods.is_empty() { " none".to_owned() } else { methods }
++    );
++}
++
++/// The kind of title memory `address` lies in, said the first time for each
++/// allocation.
++fn memory_kind(address: u64) {
++    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
++    // SAFETY: a plain query about an address, any address.
++    let info = unsafe {
++        let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
++        let n = VirtualQuery(address as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>());
++        (n != 0).then_some(info)
++    };
++    let Some(info) = info else {
++        tracing::info!(address = format_args!("{address:#x}"), "rt memory: a structure at an address Windows knows nothing of");
++        return;
++    };
++    let mut guard = ledger();
++    let ledger = guard.get_or_insert_with(Ledger::default);
++    if ledger.bases.len() >= 256 || !ledger.bases.insert(info.AllocationBase as usize) {
++        return;
++    }
++    let kind = match info.Type {
++        0x20000 => "private (VirtualAlloc)",
++        0x40000 => "mapped (a section)",
++        0x100_0000 => "an image",
++        _ => "of a type we do not know",
++    };
++    tracing::info!(
++        structure = format_args!("{address:#x}"),
++        allocation = format_args!("{:#x}", info.AllocationBase as usize),
++        allocation_protect = format_args!("{:#x}", info.AllocationProtect),
++        protect_now = format_args!("{:#x}", info.Protect),
++        region_bytes = info.RegionSize,
++        state = format_args!("{:#x}", info.State),
++        "rt memory: a structure lies in memory that is {kind}"
++    );
++}
++
++/// A buffer the title made (`resource.rs`): said if it is one the title
++/// reads structures from (made in the state of an acceleration structure).
++pub(crate) fn resource(buffer: bool, width: u64, flags: u32, heap: [u32; 3], heap_flags: u32, state: u32, how: &str) {
++    const STRUCTURE_STATE: u32 = 0x40_0000;
++    if !log_on() || !buffer || state & STRUCTURE_STATE == 0 {
++        return;
++    }
++    static N: AtomicU64 = AtomicU64::new(0);
++    let n = N.fetch_add(1, Relaxed) + 1;
++    if said(n, 64, 100) {
++        tracing::info!(
++            n,
++            bytes = width,
++            resource_flags = format_args!("{flags:#x}"),
++            heap_type = heap[0],
++            cpu_page_property = heap[1],
++            memory_pool = heap[2],
++            heap_flags = format_args!("{heap_flags:#x}"),
++            state = format_args!("{state:#x}"),
++            how,
++            "rt buffer: the title made a buffer in the state of an acceleration structure"
++        );
++    }
++}
++
++/// A size is asked for, at the recording of the builder's program that asks
++/// (`memory::ready`): noted in the list, to be looked at when it lands.
++/// `found`: how the slot's page is held, for the log.
++pub(crate) fn asked(list: &HostList, structure: u64, slot: u64, mode: u32, was: u32, found: &str) {
++    let frame = crate::frame::current();
++    let n = count(&ASKS, ASKED);
++    list.note_size_ask(Ask { frame, structure, slot, mode, was });
++    if !log_on() {
++        return;
++    }
++    if mode == 1 {
++        let mut guard = ledger();
++        let ledger = guard.get_or_insert_with(Ledger::default);
++        if ledger.tracks.len() >= MOST_TRACKED {
++            let oldest = ledger.tracks.iter().min_by_key(|(_, t)| t.asked).map(|(&k, _)| k);
++            if let Some(oldest) = oldest {
++                ledger.tracks.remove(&oldest);
++            }
++        }
++        ledger.tracks.insert(structure, Track { asked: frame, slot, landed: None, copied: None });
++    }
++    if said(n, 500, 25) {
++        tracing::info!(
++            n,
++            frame,
++            structure = format_args!("{structure:#x}"),
++            slot = format_args!("{slot:#x}"),
++            mode,
++            there = format_args!("{was:#x}"),
++            found,
++            "rt size ask: a size asked of the builder"
++        );
++    }
++    if n == 1 || n.is_multiple_of(4096) {
++        memory_kind(structure);
++    }
++}
++/// A dispatch that has the shape of the builder's program of a structure's
++/// size, but whose slot is not in a small title buffer: what it stores does
++/// not come back to title memory at all, so the title reads what was there.
++/// `constants`: the first of its root constants.
++pub(crate) fn ask_off(slot: Option<u64>, constants: &[u32]) {
++    let n = count(&OFF, OFF_SEAT);
++    if said(n, 20, 200) {
++        tracing::warn!(
++            n,
++            frame = crate::frame::current(),
++            slot = ?slot.map(|s| format!("{s:#x}")),
++            constants = ?constants,
++            "rt size ask not followed: a program that asks the builder for a size stores it where the layer brings nothing back (not in a small title buffer): the title reads what was there"
++        );
++    }
++}
++
++/// The list's asks have run and been written into title memory: look at
++/// each slot, raise the ones that hold too little, say what happened. Called
++/// where the list's read-backs land, in the order the lists land and before
++/// the title is told they are done.
++pub(crate) fn landed(list: &HostList) {
++    let asks = list.take_size_asks();
++    if asks.is_empty() {
++        return;
++    }
++    let started = Instant::now();
++    let frame = crate::frame::current();
++    let read = |at: u64| {
++        let mut b = [0u8; 4];
++        crate::host::copy_mapped(b.as_mut_ptr(), at as *const u8, 4, false);
++        u32::from_le_bytes(b)
++    };
++    // Only the asks for a structure's size are answered.
++    let want: Vec<Ask> = asks.into_iter().filter(|a| a.mode == 1).collect();
++    let headers = if sizes_on() && !want.is_empty() {
++        let at: Vec<u64> = want.iter().map(|a| a.structure).collect();
++        let reading = Instant::now();
++        let headers = crate::memory::headers(&at);
++        if log_on() {
++            HEADER_US.fetch_add(reading.elapsed().as_micros() as u64, Relaxed);
++        }
++        headers
++    } else {
++        vec![None; want.len()]
++    };
++    for (ask, header) in want.into_iter().zip(headers) {
++        let stored = read(ask.slot);
++        let mut answer = if sizes_on() { size_answer(stored, header) } else { Answer { value: stored, kind: Kind::NoHeader } };
++        if answer.kind == Kind::Raised && !BUDGET.lock().unwrap_or_else(|e| e.into_inner()).take(frame, u64::from(answer.value)) {
++            answer = Answer { value: stored, kind: Kind::Refused };
++        }
++        if answer.kind == Kind::Raised {
++            crate::host::copy_mapped(ask.slot as *mut u8, answer.value.to_le_bytes().as_ptr(), 4, true);
++        }
++        if !log_on() {
++            continue;
++        }
++        let raised = answer.kind == Kind::Raised;
++        if raised {
++            count(&RAISED, RAISES);
++        }
++        if sizes_on() && header.is_none_or(|h| h.bytes().is_none()) {
++            NO_HEADER.fetch_add(1, Relaxed);
++        }
++        let n = count(&LANDED, LANDINGS);
++        let mut copied = None;
++        let mut found = Vec::new();
++        {
++            let mut guard = ledger();
++            let ledger = guard.get_or_insert_with(Ledger::default);
++            if let Some(track) = ledger.tracks.get_mut(&ask.structure) {
++                track.landed = Some(frame);
++                copied = track.copied;
++            }
++            // A copy recorded before the landing took the size that was
++            // there then.
++            if let Some((_, to, believed)) = copied
++                && answer.value > believed
++            {
++                count(&UNDERSIZED, SHORT);
++                found = ledger.placed.grow(to, u64::from(answer.value), frame);
++            }
++        }
++        let short = copied.is_some_and(|(_, _, believed)| answer.value > believed);
++        let refused = answer.kind == Kind::Refused;
++        if refused {
++            count(&NO_HEADER, REFUSED);
++        }
++        let anomalies = TOTALS[RAISES].load(Relaxed) + TOTALS[SHORT].load(Relaxed) + TOTALS[REFUSED].load(Relaxed);
++        if ((raised || short || refused) && said(anomalies, 400, 20)) || said(n, 300, 25) {
++            tracing::info!(
++                structure = format_args!("{:#x}", ask.structure),
++                asked_in = ask.frame,
++                landed_in = frame,
++                frames_late = frame.saturating_sub(ask.frame),
++                card_stored = format_args!("{stored:#x}"),
++                slot_had = format_args!("{:#x}", ask.was),
++                header_bytes = ?header.and_then(|h| h.bytes()).map(|b| format!("{b:#x}")),
++                header_elements = ?header.map(|h| h.elements),
++                header_flags = ?header.map(|h| format!("{:#x}", h.flags)),
++                slot_now = format_args!("{:#x}", answer.value),
++                answer = ?answer.kind,
++                title_copied = ?copied.map(|(f, to, believed)| format!("frame {f} to {to:#x} with {believed:#x} bytes")),
++                "rt size landed: the answer reached title memory{}",
++                if raised {
++                    " (raised: the card stored less than the structure's header says)"
++                } else if refused {
++                    " (not raised: the header's size is more than a slot is raised to in a frame)"
++                } else if short {
++                    " (too late: the title had copied the structure into a place smaller than it needs)"
++                } else {
++                    ""
++                }
++            );
++        }
++        say_overlaps(&found);
++    }
++    land_time(started);
++}
++
++/// The title had `from` copied to `to`: the size it read, when its answer
++/// landed, and the overlap check (`memory::ready`, the program that copies a
++/// structure).
++pub(crate) fn copied(from: u64, to: u64) {
++    if !log_on() {
++        return;
++    }
++    let frame = crate::frame::current();
++    let n = count(&COPIES, COPIED);
++    let mut guard = ledger();
++    let ledger = guard.get_or_insert_with(Ledger::default);
++    let Some(track) = ledger.tracks.get_mut(&from) else {
++        if said(n, 50, 50) {
++            tracing::info!(
++                frame,
++                from = format_args!("{from:#x}"),
++                to = format_args!("{to:#x}"),
++                "rt copy: a structure copied that no size ask was seen for (its size is not known to the log)"
++            );
++        }
++        return;
++    };
++    let mut believed = [0u8; 4];
++    crate::host::copy_mapped(believed.as_mut_ptr(), track.slot as *const u8, 4, false);
++    let believed = u32::from_le_bytes(believed);
++    let (landed, asked, slot) = (track.landed, track.asked, track.slot);
++    track.copied = Some((frame, to, believed));
++    let early = landed.is_none();
++    let early_n = if early { count(&BEFORE_LANDED, READS_EARLY) } else { TOTALS[READS_EARLY].load(Relaxed) };
++    let found = ledger.placed.place(to, u64::from(believed), frame, from);
++    drop(guard);
++    if (early && said(early_n, 100, 25)) || said(n, 100, 50) {
++        tracing::info!(
++            frame,
++            from = format_args!("{from:#x}"),
++            to = format_args!("{to:#x}"),
++            slot = format_args!("{slot:#x}"),
++            size_in_slot = format_args!("{believed:#x}"),
++            asked_in = asked,
++            landed_in = ?landed,
++            "rt copy: the title put a structure in a place{}",
++            if early { " (read before landed: the slot had not got the card's answer when the copy was recorded)" } else { "" }
++        );
++    }
++    say_overlaps(&found);
++}
++
++fn say_overlaps(found: &[Overlap]) {
++    for o in found {
++        let n = count(&OVERLAPS, OVERLAPPED);
++        if said(n, 32, 100) {
++            tracing::warn!(
++                n,
++                structure = format_args!("{:#x}..{:#x}", o.base, o.end),
++                over = format_args!("{:#x}..{:#x}", o.other, o.other_end),
++                placed_in = o.other_frame,
++                copied_from = format_args!("{:#x} and {:#x}", o.sources[0], o.sources[1]),
++                frame = crate::frame::current(),
++                bytes = o.end.min(o.other_end) - o.base.max(o.other),
++                "rt overlap: a structure lies over another that is still live"
++            );
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn header(nodes_less_one: u32, elements: u32) -> Header {
++        Header { flags: 0x8006, nodes_less_one, elements }
++    }
++
++    #[test]
++    fn a_header_is_read_from_its_dwords() {
++        let mut bytes = [0u8; 64];
++        bytes[0..4].copy_from_slice(&0x8006u32.to_le_bytes());
++        bytes[4..8].copy_from_slice(&2123u32.to_le_bytes());
++        bytes[12..16].copy_from_slice(&900u32.to_le_bytes());
++        let h = Header::parse(&bytes).unwrap();
++        assert_eq!(h, header(2123, 900));
++        // 2,124 nodes of 64 bytes: the size the runs showed.
++        assert_eq!(h.bytes(), Some(0x21300));
++        assert_eq!(Header::parse(&bytes[..15]), None);
++    }
++
++    #[test]
++    fn a_header_that_cannot_hold_its_size_is_not_believed() {
++        // No elements: a structure that was not made.
++        assert_eq!(header(100, 0).bytes(), None);
++        // More than the elements can take, and more than the most.
++        assert_eq!(header(u32::MAX, 10).bytes(), None);
++        assert_eq!(header((MOST_STRUCTURE / 64) as u32, 1 << 20).bytes(), None);
++        assert_eq!(header((MOST_STRUCTURE / 64) as u32 - 1, 1 << 20).bytes(), Some(MOST_STRUCTURE));
++        assert_eq!(header(63, 1).bytes(), Some(4096));
++    }
++
++    #[test]
++    fn a_slot_that_holds_less_than_the_header_says_is_raised() {
++        let h = Some(header(2123, 900));
++        // The size of another structure, or nothing.
++        assert_eq!(size_answer(0x8000, h), Answer { value: 0x21300, kind: Kind::Raised });
++        assert_eq!(size_answer(0, h), Answer { value: 0x21300, kind: Kind::Raised });
++        // One that is smaller by a node.
++        assert_eq!(size_answer(0x212C0, h), Answer { value: 0x21300, kind: Kind::Raised });
++    }
++
++    #[test]
++    fn a_slot_that_holds_enough_is_left_as_it_is() {
++        let h = Some(header(2123, 900));
++        assert_eq!(size_answer(0x21300, h), Answer { value: 0x21300, kind: Kind::Kept });
++        // More than the header: never lowered.
++        assert_eq!(size_answer(0x30000, h), Answer { value: 0x30000, kind: Kind::Kept });
++    }
++
++    #[test]
++    fn a_slot_without_a_usable_header_is_left_as_it_is() {
++        assert_eq!(size_answer(0x40, None), Answer { value: 0x40, kind: Kind::NoHeader });
++        assert_eq!(size_answer(0x40, Some(header(5, 0))), Answer { value: 0x40, kind: Kind::NoHeader });
++        assert_eq!(size_answer(0x40, Some(header(u32::MAX, 3))), Answer { value: 0x40, kind: Kind::NoHeader });
++    }
++
++    #[test]
++    fn a_slot_that_counts_nodes_is_not_raised_to_bytes() {
++        // 2,124 nodes in the slot (or one less), 0x21300 bytes in the header.
++        let h = Some(header(2123, 900));
++        assert_eq!(size_answer(2124, h), Answer { value: 2124, kind: Kind::Nodes });
++        assert_eq!(size_answer(2123, h), Answer { value: 2123, kind: Kind::Nodes });
++        // A small size in bytes that is not that count is raised.
++        assert_eq!(size_answer(2000, h).kind, Kind::Raised);
++        assert_eq!(size_answer(100, h).kind, Kind::Raised);
++    }
++
++    #[test]
++    fn a_raise_is_bounded_for_the_slot_and_for_the_frame() {
++        let mut budget = Budget::default();
++        // Over the most for one: refused, and not counted.
++        assert!(!budget.take(7, u64::from(MOST_RAISED) + 64));
++        assert_eq!(budget.taken, 0);
++        // Up to the frame's most.
++        let mut taken = 0;
++        while budget.take(7, u64::from(MOST_RAISED)) {
++            taken += u64::from(MOST_RAISED);
++        }
++        assert_eq!(taken, MOST_RAISED_FRAME);
++        assert!(!budget.take(7, 64));
++        // A new frame starts again.
++        assert!(budget.take(8, 64));
++        assert_eq!(budget.taken, 64);
++    }
++
++    #[test]
++    fn the_answer_is_never_less_than_what_the_card_stored() {
++        for stored in [0u32, 1, 63, 64, 0x1000, 0x21300, 0x21301, u32::MAX] {
++            for h in [None, Some(header(0, 1)), Some(header(2123, 900)), Some(header(100_000, 10))] {
++                assert!(size_answer(stored, h).value >= stored, "{stored:#x} {h:?}");
++            }
++        }
++    }
++
++    #[test]
++    fn the_answer_is_never_more_than_the_header_says_unless_the_card_said_more() {
++        let h = header(2123, 900);
++        for stored in [0u32, 0x40, 0x8000, 0x212C0, 0x21300, 0x40000] {
++            let a = size_answer(stored, Some(h));
++            assert!(a.value == stored || u64::from(a.value) == h.bytes().unwrap(), "{stored:#x} {a:?}");
++        }
++    }
++
++    #[test]
++    fn a_structure_placed_inside_others_is_an_overlap_with_each() {
++        let mut p = Placements::default();
++        assert!(p.place(0x1000, 0x1000, 10, 1).is_empty());
++        // Next to it, not over it.
++        assert!(p.place(0x2000, 0x1000, 10, 2).is_empty());
++        // Over the end of the first and the start of the second.
++        let found = p.place(0x1800, 0x1000, 10, 3);
++        assert_eq!(found.len(), 2, "{found:?}");
++        assert!(found.iter().any(|o| o.other == 0x1000 && o.sources == [3, 1]));
++        assert!(found.iter().any(|o| o.other == 0x2000 && o.sources == [3, 2]));
++        // Only inside the first.
++        assert_eq!(p.place(0x1400, 0x100, 10, 4).len(), 1);
++    }
++
++    #[test]
++    fn a_structure_that_starts_before_another_and_reaches_into_it_is_found() {
++        let mut p = Placements::default();
++        p.place(0x4000, 0x1000, 10, 1);
++        let found = p.place(0x3800, 0x1000, 10, 2);
++        assert_eq!(
++            found,
++            vec![Overlap { base: 0x3800, end: 0x4800, other: 0x4000, other_end: 0x5000, other_frame: 10, sources: [2, 1] }]
++        );
++    }
++
++    #[test]
++    fn a_structure_that_needs_more_than_its_place_is_found_when_that_is_known() {
++        let mut p = Placements::default();
++        p.place(0x1000, 0x800, 10, 1);
++        p.place(0x1800, 0x800, 10, 2);
++        // The size the title read was too small for what the card made.
++        let found = p.grow(0x1000, 0x1000, 10);
++        assert_eq!(found.len(), 1);
++        assert_eq!((found[0].base, found[0].other), (0x1000, 0x1800));
++        assert_eq!(found[0].end.min(found[0].other_end) - found[0].other, 0x800);
++        // Enough: nothing.
++        assert!(p.grow(0x1000, 0x800, 10).is_empty());
++        // Unknown base.
++        assert!(p.grow(0x9000, 0x800, 10).is_empty());
++    }
++
++    #[test]
++    fn a_place_given_again_replaces_what_was_there() {
++        let mut p = Placements::default();
++        p.place(0x1000, 0x4000, 10, 1);
++        // The same base, smaller: no overlap with its own earlier self.
++        assert!(p.place(0x1000, 0x100, 11, 2).is_empty());
++        assert!(p.place(0x1200, 0x100, 11, 3).is_empty());
++    }
++
++    #[test]
++    fn structures_placed_long_ago_are_not_live() {
++        let mut p = Placements::default();
++        p.place(0x1000, 0x1000, 10, 1);
++        assert!(p.place(0x1800, 0x400, 10 + LIVE_FRAMES + 1, 2).is_empty());
++        let mut q = Placements::default();
++        q.place(0x1000, 0x1000, 10, 1);
++        assert_eq!(q.place(0x1800, 0x400, 10 + LIVE_FRAMES, 2).len(), 1);
++    }
++
++    #[test]
++    fn the_places_held_are_bounded() {
++        let mut p = Placements::default();
++        for i in 0..(MOST_PLACED as u64 + 100) {
++            p.place(0x1_0000 + i * 0x100, 0x80, i / 1000, i);
++        }
++        assert!(p.by_base.len() <= MOST_PLACED);
++        assert!(p.holds(0x1_0000 + (MOST_PLACED as u64 + 99) * 0x100));
++        // All in one frame: the oldest go.
++        let mut q = Placements::default();
++        for i in 0..(MOST_PLACED as u64 + 100) {
++            q.place(0x1_0000 + i * 0x100, 0x80, 5, i);
++        }
++        assert!(q.by_base.len() <= MOST_PLACED);
++    }
++
++    #[test]
++    fn the_first_lines_are_all_said_and_then_one_in_so_many() {
++        assert!(said(1, 3, 10) && said(3, 3, 10));
++        assert!(!said(4, 3, 10) && !said(9, 3, 10));
++        assert!(said(10, 3, 10) && said(20, 3, 10));
++    }
++
++    #[test]
++    fn the_names_of_methods_are_ours() {
++        assert_eq!(method_name(1, 123), Some("list: DispatchRays"));
++        assert!(method_name(0, 116).is_some());
++        assert_eq!(method_name(1, 5), None);
++    }
++}
+\ No newline at end of file
+diff --git a/docs/fork-ray-tracing.md b/docs/fork-ray-tracing.md
+index bbca8717..ed5a7487 100644
+--- a/docs/fork-ray-tracing.md
++++ b/docs/fork-ray-tracing.md
+@@ -94,6 +94,8 @@ after it was given them as an unordered access view.
+ | `VICTORY_BVH_BUILDER=1` | the builder's stages run |
+ | `VICTORY_BVH_FENCES=0` | no fences around the builder's buffer atomics (beloooo's 72e748ea has them too) |
+ | `VICTORY_BVH_SIZES_WAIT=1` | submissions that ask for structures' sizes are waited for (off: no help, slow) |
++| `VICTORY_BVH_SIZES=0` | with the builder, the size a structure's slot holds is raised at its landing to what the structure's own header says it takes (on; `=0`: as the card stored it) |
++| `VICTORY_RT_LOG=1` | logs the builder's sizes and places, overlaps, dispatches and ray-tracing calls (below; off) |
+ | `VICTORY_BVH_BOUNDS=0` | the builder's accesses are not bounded |
+ | `VICTORY_BVH_TRACE=1` | logs what sizes are asked, when they came, and the copies (diagnostics) |
+ | `VICTORY_BVH_QUARANTINE=1` | nothing it stores comes back to title memory |
+@@ -104,10 +106,35 @@ after it was given them as an unordered access view.
+ Every ten seconds the log has a line "title memory by address: ..." with pages,
+ dispatches, faults and what came.
+ 
++## The sizes and places (`VICTORY_BVH_SIZES`, `VICTORY_RT_LOG=1`)
++
++The title asks for a structure's compacted size with a builder program of one
++thread that stores it in a small title buffer (the slot), reads the slot a frame
++or two later and takes memory of that size for the structure's copy. The module
++comment of `crates/victory-gpu/src/rtlog.rs` has the whole account. In short:
++
++- At the landing of the list that asked (before the title is told it is done),
++  the slot is read, the structure's header is read from the card's copy of its
++  memory, and a slot that holds less than the header says is raised to that.
++  Never lowered; a header that does not fit its element count is not believed.
++- `VICTORY_RT_LOG=1` says, in the log: a line a frame (`rt frame N`: the
++  builder's, the resolve and the `CS_RayMiss` dispatches, asks, landings,
++  copies, the time on structure memory, and the ray-tracing device and list
++  methods the title called that the layer does not have), `rt size ask`, `rt
++  size landed` (frames late, what the card stored, what the header says, what
++  the slot holds now), `rt copy` (the place the title took, and whether it read
++  the slot before the answer landed: `read before landed`), `rt overlap` (a
++  structure placed over a live one), `rt memory` (the kind of memory a
++  structure lies in) and `rt buffer`.
++- `VICTORY_BVH_SIZES=0 VICTORY_RT_LOG=1` only looks, for comparing runs.
++
+ ## Known gaps
+ 
+ - Dynamic structures overlap each other (8 of 65 good in run light-10, 48 of
+-  275 in light-15). Part of the cause, run light-11's trace (`VICTORY_BVH_TRACE=1`): the title asks for a new
++  275 in light-15). Since `VICTORY_BVH_SIZES` the slot is raised at landing to
++  the structure's own size, and `VICTORY_RT_LOG=1` finds the copies that read
++  the slot too early and the overlaps that are left: not tried in the game yet.
++  Part of the cause, run light-11's trace (`VICTORY_BVH_TRACE=1`): the title asks for a new
+   structure's compacted size, reads it one or two frames later without looking
+   whether it is there, takes memory of that size and has the structure copied
+   into it. Our submissions land up to two frames late; the title read what the

@@ -1,0 +1,79 @@
+From c3c21188941a70fa230c5bac3b42cce9832148bb Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 22:01:56 +0000
+Subject: [PATCH 058/156] Leila: count the texture uploads refused for an XOR
+ swizzle mode (the modes are not detiled)
+
+Textures a title fills in the pipe-XOR swizzle modes (`_T`, `_X`) are not uploaded: the address pattern of those modes depends on the console GPU's pipe configuration, and nothing available here gives it, so a detiler written now would be a guess and would scramble the texture where it now merely stays black. Left as it is, and not guessed.
+
+What changes is that the cost is now measurable: each refused upload is counted by swizzle mode, with a warning at the first and at every power of two ("texture uploads refused for an XOR swizzle mode"). If a run shows a mode that matters, the count says which, and a layout checked against real data can then be added for that mode.
+
+Render targets and depth in those modes are untouched: the host renders them and never reads them back from title memory.
+
+Test: xor_refusals_are_counted_by_mode.
+---
+ crates/victory-gpu/src/texture.rs | 37 +++++++++++++++++++++++++++++++
+ 1 file changed, 37 insertions(+)
+
+diff --git a/crates/victory-gpu/src/texture.rs b/crates/victory-gpu/src/texture.rs
+index 9a9ee55a..6a70739d 100644
+--- a/crates/victory-gpu/src/texture.rs
++++ b/crates/victory-gpu/src/texture.rs
+@@ -2145,6 +2145,32 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
+     there
+ }
+ 
++/// How many texture uploads each XOR swizzle mode (by mode number) has
++/// refused; the pipe-XOR addressing of those modes depends on the console
++/// GPU's configuration, which nothing here pins down, so they are counted
++/// before they are built.
++static XOR_SKIPPED: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
++
++/// Counts one refused upload of `mode` and returns the count; says so at
++/// the first and at every power of two after it.
++fn note_xor_skip(mode: u32) -> u64 {
++    let mut seen = XOR_SKIPPED.lock().unwrap_or_else(|e| e.into_inner());
++    let n = match seen.iter_mut().find(|(m, _)| *m == mode) {
++        Some((_, n)) => {
++            *n += 1;
++            *n
++        }
++        None => {
++            seen.push((mode, 1));
++            1
++        }
++    };
++    if n.is_power_of_two() {
++        tracing::warn!(mode, count = n, "texture uploads refused for an XOR swizzle mode");
++    }
++    n
++}
++
+ /// The staging state of a title texture, made on first use.
+ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
+     let texture = &copy.texture;
+@@ -2169,6 +2195,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
+         return None;
+     };
+     if layout.desc.swizzle.xor() {
++        note_xor_skip(layout.desc.swizzle.0);
+         once!(?desc, "texture contents in an XOR mode not uploaded");
+         return None;
+     }
+@@ -2287,6 +2314,16 @@ mod title_memory_tests {
+         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+     }
+ 
++    /// Refused XOR-mode uploads are counted per mode.
++    #[test]
++    fn xor_refusals_are_counted_by_mode() {
++        // Modes no real texture asks for here, so parallel tests cannot add.
++        assert_eq!(crate::texture::note_xor_skip(0x7001), 1);
++        assert_eq!(crate::texture::note_xor_skip(0x7001), 2);
++        assert_eq!(crate::texture::note_xor_skip(0x7002), 1);
++        assert_eq!(crate::texture::note_xor_skip(0x7001), 3);
++    }
++
+     /// Title memory whose tail is reserved and not committed reads through
+     /// the copy as its bytes and then zeros, without a fault; so does
+     /// memory a page of which is taken away between two reads, and the

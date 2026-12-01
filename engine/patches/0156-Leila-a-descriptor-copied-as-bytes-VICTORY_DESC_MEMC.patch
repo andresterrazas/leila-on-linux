@@ -1,0 +1,47 @@
+From 241585afc0c7e5550dc0d7ab747518da5ca8be12 Mon Sep 17 00:00:00 2001
+From: HungrySharkNet <HungrySharkNet@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 01:58:50 +0300
+Subject: [PATCH 156/156] Leila: a descriptor copied as bytes
+ (VICTORY_DESC_MEMCPY=1, off by default)
+
+---
+ crates/victory-gpu/src/descriptor/host.rs | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 3c3655ca..f118ee9a 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -134,6 +134,12 @@ impl Made {
+ 
+ static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+ 
++/// Whether a descriptor is copied as bytes (`VICTORY_DESC_MEMCPY=1`).
++fn memcpy_descriptors() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_DESC_MEMCPY").is_some_and(|v| v == "1"))
++}
++
+ pub(crate) struct HostHeap {
+     /// Identity of this host heap instance, checked by [`release`] so a stale
+     /// list resetting after a title heap was replaced at the same address does
+@@ -4119,6 +4125,19 @@ impl HostHeap {
+         if let Some(written) = self.written.get(to as usize) {
+             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+         }
++        // A descriptor is `step` bytes of CPU-visible memory; copying it
++        // straight is the same write `CopyDescriptorsSimple` makes, without
++        // the call, which the world's draws pay tens of thousands of times a
++        // frame. `VICTORY_DESC_MEMCPY=1`; off by default.
++        if memcpy_descriptors() && !self.sampler {
++            // SAFETY: slot `to` of our heap and `from` a slot of this
++            // thread's heap, `step` bytes each; the card does not read the
++            // heap while a list is being made for it.
++            unsafe {
++                std::ptr::copy_nonoverlapping(from.ptr as *const u8, self.cpu(to).ptr as *mut u8, self.step as usize)
++            };
++            return;
++        }
+         let Some(host) = host() else { return };
+         // SAFETY: a slot of our heap, and one of this thread's heap.
+         unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };

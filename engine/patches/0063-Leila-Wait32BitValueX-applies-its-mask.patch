@@ -1,0 +1,133 @@
+From f73624e36bd324bfee0df27211683985aea448b7 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 22:15:47 +0000
+Subject: [PATCH 063/156] Leila: Wait32BitValueX applies its mask
+
+A list's 32-bit wait for a memory value `(address, comparison, reference, mask, flags)` was taken as `(address, comparison, reference)`: the mask was dropped, so a wait for some bits of a word (a flag a pass sets in a counter or a bit field) compared the whole word and was met too late, never, or too early.
+
+- list.rs: wait_value takes the reference as 32 bits and the mask, ValueWait keeps the mask, and holds_for compares the value with the mask's bits kept (the rest zero) against the reference. holds_for is what every check goes through (a read of the memory, and the values the card is going to write), so they all follow. The 64-bit wait has no mask and compares whole.
+- list/thin.rs: the recording of the call, which the lists replay later, carries the mask too.
+
+Unverified in game: which waits the title makes with a mask other than all ones, and whether any of them were being held or let through wrongly.
+
+Tests: a_32_bit_wait_compares_the_masked_bits (equal, not equal, ordered, high bits, an empty mask, the 64-bit form).
+---
+ crates/victory-gpu/src/list.rs      | 49 ++++++++++++++++++++++++++---
+ crates/victory-gpu/src/list/thin.rs |  2 +-
+ 2 files changed, 45 insertions(+), 6 deletions(-)
+
+diff --git a/crates/victory-gpu/src/list.rs b/crates/victory-gpu/src/list.rs
+index 92027c3d..5d8cf7ea 100644
+--- a/crates/victory-gpu/src/list.rs
++++ b/crates/victory-gpu/src/list.rs
+@@ -2105,6 +2105,9 @@ pub(crate) struct ValueWait {
+     comparison: u32,
+     reference: u64,
+     wide: bool,
++    /// Of a 32-bit wait: the bits of the value that are compared (the rest
++    /// are taken as zero). All of them for a 64-bit wait, which has none.
++    mask: u32,
+ }
+ 
+ impl ValueWait {
+@@ -2169,7 +2172,7 @@ impl ValueWait {
+         let (value, reference) = if self.wide {
+             (value, self.reference)
+         } else {
+-            (value & 0xFFFF_FFFF, self.reference & 0xFFFF_FFFF)
++            (value & u64::from(self.mask), self.reference & 0xFFFF_FFFF)
+         };
+         match self.comparison {
+             1 => false,
+@@ -2228,12 +2231,13 @@ pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
+     by
+ }
+ 
+-fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
++fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool, mask: u32) {
+     let wait = ValueWait {
+         address,
+         comparison,
+         reference,
+         wide,
++        mask,
+     };
+     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+     if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+@@ -2242,6 +2246,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
+             comparison,
+             reference,
+             wide,
++            mask = format_args!("{mask:#x}"),
+             met = wait.met(),
+             "a list waits for a memory value"
+         );
+@@ -2266,11 +2271,14 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
+         .unwrap_or_else(|e| e.into_inner())
+         .push((this as usize, wait));
+ }
+-extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
+-    wait_for(this, address, comparison, reference, false);
++/// `Wait32BitValueX(address, comparison, reference, mask, flags)`: the wait
++/// is met when the value at `address` with only the bits of `mask` kept
++/// compares as asked with `reference`.
++extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u32, mask: u32) {
++    wait_for(this, address, comparison, u64::from(reference), false, mask);
+ }
+ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
+-    wait_for(this, address, comparison, reference, true);
++    wait_for(this, address, comparison, reference, true, u32::MAX);
+ }
+ 
+ /// The enhanced barriers `(group count, groups)`: buffer, texture and
+@@ -2525,6 +2533,37 @@ mod tests {
+     use super::*;
+     use crate::object::slot;
+ 
++    /// A 32-bit wait for a value compares only the bits of its mask; a
++    /// 64-bit one has none.
++    #[test]
++    fn a_32_bit_wait_compares_the_masked_bits() {
++        let wait = |comparison, reference, mask| ValueWait {
++            address: 0x1000,
++            comparison,
++            reference,
++            wide: false,
++            mask,
++        };
++        // == : only the low byte of 0x1234_5601 counts.
++        assert!(wait(3, 0x01, 0xff).holds_for(0x1234_5601));
++        assert!(!wait(3, 0x01, 0xffff).holds_for(0x1234_5601));
++        assert!(wait(3, 0x1234_5601, u32::MAX).holds_for(0x1234_5601));
++        // != and the ordered ones see the masked value too.
++        assert!(!wait(6, 0x01, 0xff).holds_for(0x1234_5601));
++        assert!(wait(7, 0x10, 0xf0).holds_for(0xabcd_ef12), "0x10 >= 0x10");
++        assert!(!wait(5, 0x10, 0xf0).holds_for(0xabcd_ef12), "0x10 > 0x10");
++        assert!(wait(2, 0x20, 0xf0).holds_for(0xabcd_ef12), "0x10 < 0x20");
++        // Bits above 32 of what was read are not looked at.
++        assert!(wait(3, 0x01, 0xff).holds_for(0xffff_ffff_0000_0001));
++        // A mask that keeps nothing compares zero.
++        assert!(wait(3, 0, 0).holds_for(0xffff_ffff));
++        assert!(!wait(3, 1, 0).holds_for(0xffff_ffff));
++        // 64 bits: whole, whatever the mask field says.
++        let wide = ValueWait { wide: true, reference: 0x1_0000_0000, comparison: 3, mask: 0, ..wait(3, 0, 0) };
++        assert!(wide.holds_for(0x1_0000_0000));
++        assert!(!wide.holds_for(0));
++    }
++
+     /// Only the oldest idle lists, those past the age, are stale (memory
+     /// stack by skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0).
+     #[cfg(windows)]
+diff --git a/crates/victory-gpu/src/list/thin.rs b/crates/victory-gpu/src/list/thin.rs
+index 70e9956e..c5b92b02 100644
+--- a/crates/victory-gpu/src/list/thin.rs
++++ b/crates/victory-gpu/src/list/thin.rs
+@@ -613,7 +613,7 @@ plain! {
+     EXECUTE_INDIRECT execute_indirect = super::execute_indirect, (signature: This, max: u32, arguments: This, offset: u64, count: This, count_offset: u64);
+     WRITE32 write32 = super::write32, (address: u64, value: u32, flush: u32, flags: u32);
+     WRITE64 write64 = super::write64, (address: u64, value: u64, flush: u32, flags: u32);
+-    WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u64);
++    WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u32, mask: u32);
+     WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64);
+     SYNC sync = super::sync, (flags: u32, control: u32, address: u64, size: u64);
+ }

@@ -1,8 +1,8 @@
-From bac033adc6908ff1cf09fdbfe017271e545223d6 Mon Sep 17 00:00:00 2001
+From 16fdadb4f07fc51f234ef329c0b596e53a0e0937 Mon Sep 17 00:00:00 2001
 From: ALi <159044754+tshadofr@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 14:26:31 +0300
-Subject: [PATCH 24/25] Leila: the indirect-light stand-in clears NaN, infinite
- and negative light per channel
+Subject: [PATCH 024/156] Leila: the indirect-light stand-in clears NaN,
+ infinite and negative light per channel
 
 ---
  crates/victory-gpu/src/ambient.rs | 14 ++++++++++++++

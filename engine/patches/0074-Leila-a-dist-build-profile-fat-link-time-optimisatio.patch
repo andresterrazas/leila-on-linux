@@ -1,0 +1,35 @@
+From e514cabeea121223feb5e505aa67369f72a67374 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 00:26:40 +0000
+Subject: [PATCH 074/156] Leila: a `dist` build profile (fat link-time
+ optimisation, one codegen unit) for builds given out
+
+`cargo build --profile dist -p victory` builds the release code with `lto = "fat"` and `codegen-units = 1`; the exe is in `target\dist`. Miranda measured about 2 ms less of the submitting thread a frame with it (31.2 against 33.1 ms, one measurement); the build takes minutes longer, so day-to-day builds stay on `cargo build --release --locked`. Nothing else changes: the profile inherits `release` and is used only when named; there is no runtime switch. To build without it, leave out `--profile dist` and use `--release`.
+
+Ported from miranda (OBERON-gg/miranda, GPL-3.0).
+
+Tests: none of its own (a build setting); the manifest is read by `cargo metadata --locked` and the exe is built with the profile.
+---
+ Cargo.toml | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 4e21b692..5f4c2d69 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -72,6 +72,15 @@ opt-level = 2
+ [profile.release]
+ debug = "line-tables-only"
+ 
++# The release build with link-time optimisation, for builds given out
++# (`cargo build --profile dist -p victory`; output in `target\dist`). About 2 ms
++# less of the submitting thread a frame in miranda's cell-block run (31.2 against
++# 33.1 ms; OBERON-gg/miranda, GPL-3.0); a build takes minutes longer, so
++# day-to-day builds stay on `--release`. Without it: `cargo build --release`.
++[profile.dist]
++inherits = "release"
++lto = "fat"
++codegen-units = 1
+ # The development build: release code generation plus the `diagnostics`
+ # feature (`cargo build --profile diag -p victory --features diagnostics`),
+ # kept in its own folder so it does not evict the plain release build.

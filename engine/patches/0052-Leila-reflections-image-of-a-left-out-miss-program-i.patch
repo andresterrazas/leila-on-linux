@@ -1,0 +1,405 @@
+From 6b52743ba2f97dae8711878cf67372b7bd518008 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 19:29:11 +0000
+Subject: [PATCH 052/156] Leila: reflections' image of a left-out miss program
+ is cleared and given the stand-in's estimate (VICTORY_RAYMISS_ZERO)
+
+Patch 0021 leaves out the reflections' opaque and alpha CS_RayMiss dispatch (sky_miss_left_out, the sky's light on a grazing floor is a white grain). Left out, the program's R11G11B10 image kept the bytes of earlier frames, and the screen-space resolve that follows writes only the rays it resolves: on glass and windows the rest showed as square patches of stale reflection that the title's temporal denoise spread and slowly faded.
+
+The image is now set to zero by a small compute pass (ambient::zero) and, where the stand-in is on and has the frame's light and depth, given its Role::Miss estimate over that (State::fill_left_out), so glass reflects the room's estimate and not black; where it has not, zero stays, unlit but the same every frame. The program's tables are bound as for a dispatch without the dispatch (State::miss_image finds its image: the usual slot, else the first 2D R11G11B10 unordered view), and the pass replaces the list's compute root signature and pipeline, so the next dispatch sets the title's again. Both places that leave the program out (the draw and the dispatch) call it. VICTORY_RAYMISS_ZERO=0 restores the old behaviour (nothing written).
+
+Not ported: the stand-in's pass for reflections without the scene's depth (ambient::without_depth) and the neutral-probe tests, which belong to code Leila does not have.
+
+Tests: the clear writes zero over every texel the dispatch covers and none it does not (WARP; it returns early without an adapter). The WARP test harness in indirect.rs is made visible to the crate for it.
+---
+ crates/victory-gpu/src/ambient.rs  | 173 ++++++++++++++++++++++++++++-
+ crates/victory-gpu/src/draw.rs     |  91 +++++++++++++++
+ crates/victory-gpu/src/indirect.rs |  16 +--
+ 3 files changed, 270 insertions(+), 10 deletions(-)
+
+diff --git a/crates/victory-gpu/src/ambient.rs b/crates/victory-gpu/src/ambient.rs
+index 8fee08d5..4091e911 100644
+--- a/crates/victory-gpu/src/ambient.rs
++++ b/crates/victory-gpu/src/ambient.rs
+@@ -45,6 +45,12 @@
+ //! right after that program, the same estimate taken along the reflected
+ //! direction ([`Role::Miss`]); the screen-space resolve that comes next
+ //! still writes what it found over it.
++//!
++//! For opaque and transparent surfaces that program is left out (draw.rs, sky_miss_left_out),
++//! and its image would keep earlier frames' bytes, which on glass shows as square patches the
++//! title's denoise smears. VICTORY_RAYMISS_ZERO (on; =0 off, [zero_on]) therefore sets the image
++//! to zero where the program would have written, and this estimate is then written over that:
++//! the glass reads lit like the room, not unlit or stale.
+ 
+ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+ 
+@@ -699,6 +705,88 @@ pub(crate) fn note_miss(note: MissNote) {
+     );
+ }
+ 
++/// `VICTORY_RAYMISS_ZERO` (on; `=0`: the old behaviour): where `draw.rs` leaves the miss
++/// program out (`sky_miss_left_out`), the reflections' image it would have written is set to zero
++/// ([`zero`]), and the stand-in's estimate is written over that where it can ([`after`]).
++///
++/// Why: the image is the screen-space resolve's fallback for the rays its march does not resolve.
++/// Left out and left alone, those texels keep what earlier frames left there, which on glass and
++/// windows shows as square coloured patches that spread and fade as the title's temporal denoise
++/// smears them (upstream #2440, #2643, #2887). Run, the program fills them with the sky's light,
++/// which indoors is a hundred times the room's (capture haze2: 10 to 30 against 0.01 to 0.1), and
++/// that is the white grain on floors the leaving-out is for. Zero is neither: the resolve still
++/// writes what its march found over it, and what it does not is unlit, the same every frame.
++pub(crate) fn zero_on() -> bool {
++    crate::toggled!("VICTORY_RAYMISS_ZERO")
++}
++
++const ZERO_SOURCE: &str = r#"
++#define RS "DescriptorTable(UAV(u0))"
++RWTexture2D<float3> reflected : register(u0);
++// Every texel of the reflections' image (R11G11B10, half the picture's size) set to zero.
++[RootSignature(RS)]
++[numthreads(8, 8, 1)]
++void zero(uint3 at : SV_DispatchThreadID) {
++    uint w, h;
++    reflected.GetDimensions(w, h);
++    if (at.x >= w || at.y >= h) return;
++    reflected[at.xy] = 0;
++}
++"#;
++
++struct ZeroPass {
++    root: ID3D12RootSignature,
++    pipeline: ID3D12PipelineState,
++}
++// SAFETY: D3D12 objects are free-threaded.
++unsafe impl Send for ZeroPass {}
++// SAFETY: as above.
++unsafe impl Sync for ZeroPass {}
++
++fn make_zero(device: &ID3D12Device) -> windows::core::Result<ZeroPass> {
++    let code = crate::host::compile(ZERO_SOURCE, s!("zero"), s!("cs_5_1"))?;
++    // SAFETY: the shader contains its root signature; the code lives through creation.
++    unsafe {
++        let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
++        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
++            pRootSignature: std::mem::transmute_copy(&root),
++            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
++            ..Default::default()
++        };
++        Ok(ZeroPass { root, pipeline: device.CreateComputePipelineState(&desc)? })
++    }
++}
++
++/// Sets the reflections' image `image` (a view in the heap the list has set, of the size `size`)
++/// to zero; false if the pass could not be made. The image is in the state the miss program's own
++/// view needs. Replaces the list's compute root signature and pipeline, as [`after`] does.
++pub(crate) fn zero(list: &HostList, image: D3D12_GPU_DESCRIPTOR_HANDLE, size: [u32; 2]) -> bool {
++    static PASS: OnceLock<Option<ZeroPass>> = OnceLock::new();
++    let Some(pass) = PASS.get_or_init(|| {
++        make_zero(&host()?.device)
++            .inspect_err(|e| tracing::warn!(error = %e, "clearing the reflections' image is unavailable (VICTORY_RAYMISS_ZERO)"))
++            .ok()
++    }) else {
++        return false;
++    };
++    let l = &list.list;
++    // SAFETY: an open list with the view heap of the image set; the image is in the unordered
++    // access state; the pass reads no depth and binds no buffer.
++    unsafe {
++        uav_barrier(l);
++        l.SetComputeRootSignature(&pass.root);
++        l.SetComputeRootDescriptorTable(0, image);
++        l.SetPipelineState(&pass.pipeline);
++        l.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
++        uav_barrier(l);
++    }
++    static SAID: std::sync::Once = std::sync::Once::new();
++    SAID.call_once(|| {
++        tracing::info!(size = ?size, "the reflections' image is cleared where the miss program is left out (VICTORY_RAYMISS_ZERO)")
++    });
++    true
++}
++
+ /// After the title's program of that role, in `list` with the program's view
+ /// heap set. Replaces the list's compute root signature and pipeline; false
+ /// if it recorded nothing.
+@@ -796,9 +884,90 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
+ mod tests {
+     use super::*;
+ 
++    /// The clear of `VICTORY_RAYMISS_ZERO` writes zero over every texel of the reflections' image
++    /// the dispatch covers, and over none it does not: a texel the pass misses keeps what was there.
++    #[test]
++    fn the_clear_zeroes_every_texel() {
++        use crate::indirect::tests::WarpHarness;
++        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R11G11B10_FLOAT, DXGI_SAMPLE_DESC};
++
++        let Some(mut gpu) = WarpHarness::new() else { return };
++        let pass = make_zero(&gpu.device).expect("the clear's root signature and pipeline");
++        let (initial, initial_bytes, _) = gpu.shared_buffer(256);
++        let (readback, readback_bytes, _) = gpu.shared_buffer(256);
++        let sentinel = 0xdead_beefu32;
++        // SAFETY: live mapped buffers and D3D12 objects, all kept until the
++        // submitted command list completes.
++        unsafe {
++            // Ten texels are stale, the image is eight wide: the last two are outside it.
++            std::ptr::copy_nonoverlapping([sentinel; 10].as_ptr(), initial_bytes.cast(), 10);
++            let mut texture = None;
++            gpu.device.CreateCommittedResource(
++                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
++                D3D12_HEAP_FLAG_NONE,
++                &D3D12_RESOURCE_DESC {
++                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++                    Width: 10, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
++                    Format: DXGI_FORMAT_R11G11B10_FLOAT,
++                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
++                    ..Default::default()
++                },
++                D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture,
++            ).unwrap();
++            let texture: ID3D12Resource = texture.unwrap();
++            let heap: ID3D12DescriptorHeap = gpu.device.CreateDescriptorHeap(
++                &D3D12_DESCRIPTOR_HEAP_DESC {
++                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1,
++                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, ..Default::default()
++                },
++            ).unwrap();
++            gpu.device.CreateUnorderedAccessView(
++                &texture, None::<&ID3D12Resource>, None, heap.GetCPUDescriptorHandleForHeapStart(),
++            );
++            let placed = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
++                pResource: std::mem::transmute_copy(r),
++                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
++                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
++                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
++                        Offset: 0,
++                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
++                            Format: DXGI_FORMAT_R11G11B10_FLOAT, Width: 10, Height: 1, Depth: 1, RowPitch: 256,
++                        },
++                    },
++                },
++            };
++            let image = D3D12_TEXTURE_COPY_LOCATION {
++                pResource: std::mem::transmute_copy(&texture),
++                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
++                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
++            };
++            let l = &gpu.list;
++            l.CopyTextureRegion(&image, 0, 0, 0, &placed(&initial), None);
++            l.ResourceBarrier(&[crate::host::transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
++            // The calls `zero` records, on this list, over the first eight texels (one group of
++            // eight; the dispatch is of the size the caller gives, which the shader bounds by the
++            // image's own width, ten here).
++            l.SetDescriptorHeaps(&[Some(heap.clone())]);
++            l.SetComputeRootSignature(&pass.root);
++            l.SetComputeRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
++            l.SetPipelineState(&pass.pipeline);
++            l.Dispatch(1, 1, 1);
++            l.ResourceBarrier(&[crate::host::transition(&texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
++            l.CopyTextureRegion(&placed(&readback), 0, 0, 0, &image, None);
++            gpu.submit_and_wait();
++            let pixels = std::slice::from_raw_parts(readback_bytes.cast::<u32>(), 10);
++            for (at, pixel) in pixels[..8].iter().enumerate() {
++                assert_eq!(*pixel, 0, "texel {at} of the reflections' image: {pixel:#010x}");
++            }
++            for (at, pixel) in pixels[8..].iter().enumerate() {
++                assert_eq!(*pixel, sentinel, "texel {} is outside the one group dispatched: {pixel:#010x}", at + 8);
++            }
++        }
++    }
++
+     #[test]
+-    fn settings() {
+-        assert_eq!(parse(""), Set::Off);
++    fn settings() {        assert_eq!(parse(""), Set::Off);
+         assert_eq!(parse("off"), Set::Off);
+         assert_eq!(parse("0"), Set::Off);
+         assert_eq!(parse("0.8"), Set::Estimate(0.8));
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 82a58ffe..13c2b343 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -3908,6 +3908,9 @@ impl State {
+             return;
+         }
+         if self.sky_miss_left_out(p) {
++            if ![x, y, z].contains(&0) {
++                self.fill_left_out(list, p);
++            }
+             return;
+         }
+         if !self.bind(list, p, true) {
+@@ -3978,6 +3981,9 @@ impl State {
+     /// those rays keep what the screen-space passes found. Water's are kept: without them its
+     /// reflections hold earlier frames' bytes. Leila: with the structures built
+     /// (`VICTORY_BVH_BUILDER=1`) a ray that reaches it did miss everything, and it runs.
++    ///
++    /// Left out, the program's image is cleared and given the stand-in's estimate instead of keeping
++    /// earlier frames' bytes (VICTORY_RAYMISS_ZERO, on; =0 off: [Self::fill_left_out]).
+     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
+         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+         !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
+@@ -3986,6 +3992,90 @@ impl State {
+             && !crate::pipeline::builder_runs()
+     }
+ 
++    /// What is put in the place of the reflections' miss program where it is left out
++    /// ([`Self::sky_miss_left_out`]); `VICTORY_RAYMISS_ZERO=0` puts nothing (the old behaviour).
++    ///
++    /// Left out, the half-size image (`crate::ambient::MISS_LIGHT`, R11G11B10) the program fills
++    /// keeps what earlier frames left in it, and the screen-space resolve that comes next writes
++    /// only the rays it resolves: on glass and windows the rest shows as square patches of stale
++    /// reflection, which the title's temporal denoise spreads and slowly fades (upstream #2440,
++    /// #2643, #2887; fixed there by #2764 and #2872). So the image is set to zero first
++    /// (`crate::ambient::zero`), and then, if the reflections' stand-in is on and has the frame's
++    /// light and depth, what the stand-in's `Role::Miss` pass writes after the program is written
++    /// over that (`Self::ambient`): the glass reflects the room's estimate, not black. Where it
++    /// does not, zero stays: unlit, but the same every frame.
++    ///
++    /// The program's tables are bound as for a dispatch (its views made, its images in the state
++    /// the title's barrier left them in), without the dispatch; the stand-in's own passes then
++    /// replace the list's compute root signature and pipeline, so the next dispatch sets the
++    /// title's again.
++    fn fill_left_out(&mut self, list: &HostList, p: &HostPipeline) {
++        if !crate::ambient::zero_on() {
++            return;
++        }
++        if !self.bind(list, p, true) {
++            once!(pipeline = p.name, "a left-out miss program whose tables could not be bound: its image is not cleared (VICTORY_RAYMISS_ZERO)");
++            return;
++        }
++        let Some((image, size)) = self.miss_image(p) else {
++            once!(pipeline = p.name, "a left-out miss program whose reflections' image was not found: not cleared (VICTORY_RAYMISS_ZERO)");
++            return;
++        };
++        if !crate::ambient::zero(list, image, size) {
++            return;
++        }
++        if crate::ambient::on() {
++            self.ambient(list, p, crate::ambient::Role::Miss);
++        }
++        // The list's compute root signature and pipeline are the passes' now.
++        self.host_pipeline = 0;
++        self.host_roots[1] = 0;
++    }
++
++    /// The image a dispatch of the reflections' miss program `p` writes, as a view in the host's
++    /// copy of the heap, with the size of its texture: its usual place
++    /// (`crate::ambient::MISS_LIGHT`), else the first of its tables' unordered access views that
++    /// is a 2D R11G11B10 image, as a variant binds it elsewhere (`Self::ambient` finds it the same
++    /// way). After [`Self::bind`], which made the tables.
++    fn miss_image(&self, p: &HostPipeline) -> Option<(D3D12_GPU_DESCRIPTOR_HANDLE, [u32; 2])> {
++        let t = p.stages.first().map(|s| s.translated())?;
++        let heap = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten()?;
++        let uav_at = |u: &UsedResource| -> Option<(u8, u32)> {
++            (u.kind == ResourceType::Uav && u.root == RootType::Table).then_some((u.slot, u.table_offset_dwords))
++        };
++        let image = |(slot, offset): (u8, u32)| {
++            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
++                return None;
++            };
++            let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
++            let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
++            let View::Unordered(resource, ..) = view else {
++                return None;
++            };
++            let texture = crate::resource::host_resource(resource as This)?;
++            // SAFETY: a live resource.
++            let desc = unsafe { texture.GetDesc() };
++            // What the miss program writes: R11G11B10.
++            if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
++                || desc.Format.0 != 26
++                || desc.Width == 0
++                || desc.Width > u64::from(u32::MAX)
++                || desc.Height == 0
++            {
++                return None;
++            }
++            let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
++                Some(m) => m.1,
++                None => self.user_value(true, slot, RootType::Table, 0),
++            };
++            Some((heap.gpu_handle((start + offset * 4) / 32), [desc.Width as u32, desc.Height]))
++        };
++        let usual = t.used.iter().filter_map(&uav_at).any(|at| at == crate::ambient::MISS_LIGHT);
++        usual
++            .then(|| image(crate::ambient::MISS_LIGHT))
++            .flatten()
++            .or_else(|| t.used.iter().filter_map(&uav_at).find_map(image))
++    }
+     /// The stand-in for the indirect light after a dispatch of `p`
+     /// (`crate::ambient`). Whether it recorded anything.
+     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
+@@ -5457,6 +5547,7 @@ impl State {
+         };
+         if kind == DISPATCH && self.sky_miss_left_out(p) {
+             once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
++            self.fill_left_out(list, p);
+             return false;
+         }
+         // Indirect rectangles (the title's tiled lighting, 256
+diff --git a/crates/victory-gpu/src/indirect.rs b/crates/victory-gpu/src/indirect.rs
+index da472e0d..faa32dc4 100644
+--- a/crates/victory-gpu/src/indirect.rs
++++ b/crates/victory-gpu/src/indirect.rs
+@@ -651,11 +651,11 @@ void main() {
+ }
+ "#;
+ 
+-    struct WarpHarness {
+-        device: ID3D12Device,
++    pub(crate) struct WarpHarness {
++        pub(crate) device: ID3D12Device,
+         queue: ID3D12CommandQueue,
+         allocator: ID3D12CommandAllocator,
+-        list: ID3D12GraphicsCommandList,
++        pub(crate) list: ID3D12GraphicsCommandList,
+         fence: ID3D12Fence,
+         submitted: u64,
+         event: HANDLE,
+@@ -677,7 +677,7 @@ void main() {
+     }
+ 
+     impl WarpHarness {
+-        fn new() -> Option<Self> {
++        pub(crate) fn new() -> Option<Self> {
+             Self::on(true)
+         }
+ 
+@@ -732,7 +732,7 @@ void main() {
+         }
+ 
+         /// CPU-mapped L0 write-back buffer matching `Shadow`'s heap type.
+-        fn shared_buffer(&self, size: u64) -> (ID3D12Resource, *mut u8, u64) {
++        pub(crate) fn shared_buffer(&self, size: u64) -> (ID3D12Resource, *mut u8, u64) {
+             let heap = D3D12_HEAP_PROPERTIES {
+                 Type: D3D12_HEAP_TYPE_CUSTOM,
+                 CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+@@ -832,7 +832,7 @@ void main() {
+             sig.unwrap()
+         }
+ 
+-        fn submit_and_wait(&mut self) {
++        pub(crate) fn submit_and_wait(&mut self) {
+             self.submitted += 1;
+             // SAFETY: closing, executing, waiting on fence, and resetting our list.
+             unsafe {
+@@ -3531,7 +3531,7 @@ void work() {
+     struct Rig {
+         queue: ID3D12CommandQueue,
+         allocator: ID3D12CommandAllocator,
+-        list: ID3D12GraphicsCommandList,
++        pub(crate) list: ID3D12GraphicsCommandList,
+         fence: ID3D12Fence,
+         submitted: u64,
+         event: HANDLE,
+@@ -3687,7 +3687,7 @@ void work() {
+     impl Rig {
+         /// The default adapter, as the layer takes it; `None` without one
+         /// or on a software adapter.
+-        fn new() -> Option<Self> {
++        pub(crate) fn new() -> Option<Self> {
+             let vs = compile(DRAW, s!("corner"), s!("vs_5_1")).ok()?;
+             let ps = [
+                 compile(DRAW, s!("first"), s!("ps_5_1")).ok()?,

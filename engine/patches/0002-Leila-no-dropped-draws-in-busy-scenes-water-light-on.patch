@@ -1,8 +1,8 @@
-From 2f0fd2fdf754239517480a42fbbda67a1fd09651 Mon Sep 17 00:00:00 2001
+From d453174e63db542533dffc0bf16f76df2392a404 Mon Sep 17 00:00:00 2001
 From: ALi <159044754+tshadofr@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 22:15:47 +0300
-Subject: [PATCH 02/19] Leila: no dropped draws in busy scenes, water light on
- 32-lane cards, cheaper ray walkers
+Subject: [PATCH 002/156] Leila: no dropped draws in busy scenes, water light
+ on 32-lane cards, cheaper ray walkers
 
 - A list's translation pauses while dynamic descriptor slots are short
   (VICTORY_THIN_GATE, on): draws no longer go without slots in busy scenes.
@@ -45,7 +45,7 @@ failing the same way without this change).
  20 files changed, 2419 insertions(+), 153 deletions(-)
 
 diff --git a/apps/victory/src/play.rs b/apps/victory/src/play.rs
-index 4451637..e63bbd1 100644
+index 4451637e..e63bbd1c 100644
 --- a/apps/victory/src/play.rs
 +++ b/apps/victory/src/play.rs
 @@ -98,6 +98,14 @@ const SETTINGS: &[(&str, &str)] = &[
@@ -64,7 +64,7 @@ index 4451637..e63bbd1 100644
      ("VICTORY_AMBIENT", "0.8"),
      ("VICTORY_AMBIENT_AIR", "1.5"),
 diff --git a/crates/victory-gpu/src/capture.rs b/crates/victory-gpu/src/capture.rs
-index 937f560..d1ee652 100644
+index 937f5600..d1ee652c 100644
 --- a/crates/victory-gpu/src/capture.rs
 +++ b/crates/victory-gpu/src/capture.rs
 @@ -47,7 +47,39 @@ pub(crate) fn listed(n: u64) -> bool {
@@ -142,7 +142,7 @@ index 937f560..d1ee652 100644
              let name = format!(
                  "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}",
 diff --git a/crates/victory-gpu/src/copystat.rs b/crates/victory-gpu/src/copystat.rs
-index 44a91db..8120b16 100644
+index 44a91dbe..8120b16f 100644
 --- a/crates/victory-gpu/src/copystat.rs
 +++ b/crates/victory-gpu/src/copystat.rs
 @@ -214,15 +214,86 @@ static WAITS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64)>>> = Mutex::new(No
@@ -269,7 +269,7 @@ index 44a91db..8120b16 100644
      }
      tracing::info!(
 diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
-index d331dd4..fb6a3a1 100644
+index d331dd46..fb6a3a1d 100644
 --- a/crates/victory-gpu/src/descriptor/host.rs
 +++ b/crates/victory-gpu/src/descriptor/host.rs
 @@ -1958,6 +1958,25 @@ pub(crate) fn probe_view_limit() {
@@ -343,7 +343,7 @@ index d331dd4..fb6a3a1 100644
      }
  
 diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
-index e3a7be8..9966234 100644
+index e3a7be8b..9966234a 100644
 --- a/crates/victory-gpu/src/draw.rs
 +++ b/crates/victory-gpu/src/draw.rs
 @@ -560,6 +560,15 @@ pub(crate) struct State {
@@ -731,7 +731,7 @@ index e3a7be8..9966234 100644
      const UNORDERED_ACCESS: u32 = 0x8;
      let placed = crate::descriptor::host::placed_texture(view);
 diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
-index 6671067..a6af7b8 100644
+index 66710676..a6af7b87 100644
 --- a/crates/victory-gpu/src/host.rs
 +++ b/crates/victory-gpu/src/host.rs
 @@ -1368,6 +1368,44 @@ pub(crate) struct HostList {
@@ -1233,7 +1233,7 @@ index 6671067..a6af7b8 100644
              let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
              tracing::info!(
 diff --git a/crates/victory-gpu/src/host/card_steps.rs b/crates/victory-gpu/src/host/card_steps.rs
-index 3baf286..c753738 100644
+index 3baf286c..c7537384 100644
 --- a/crates/victory-gpu/src/host/card_steps.rs
 +++ b/crates/victory-gpu/src/host/card_steps.rs
 @@ -721,6 +721,12 @@ static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
@@ -1271,7 +1271,7 @@ index 3baf286..c753738 100644
      {
          let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
 diff --git a/crates/victory-gpu/src/indirect.rs b/crates/victory-gpu/src/indirect.rs
-index 2f1beef..da472e0 100644
+index 2f1beef0..da472e0d 100644
 --- a/crates/victory-gpu/src/indirect.rs
 +++ b/crates/victory-gpu/src/indirect.rs
 @@ -441,6 +441,8 @@ fn clamp_into(
@@ -1293,7 +1293,7 @@ index 2f1beef..da472e0 100644
      // aligned, until it is reset.
      Some((unsafe { batch::Table::new(at, base, ids) }, dst))
 diff --git a/crates/victory-gpu/src/list.rs b/crates/victory-gpu/src/list.rs
-index d2baec2..92027c3 100644
+index d2baec25..92027c3d 100644
 --- a/crates/victory-gpu/src/list.rs
 +++ b/crates/victory-gpu/src/list.rs
 @@ -278,6 +278,11 @@ impl Detached {
@@ -1366,7 +1366,7 @@ index d2baec2..92027c3 100644
      #[cfg(not(windows))]
      let _ = (this, count);
 diff --git a/crates/victory-gpu/src/list/thin.rs b/crates/victory-gpu/src/list/thin.rs
-index eb7e115..70e9956 100644
+index eb7e115c..70e9956e 100644
 --- a/crates/victory-gpu/src/list/thin.rs
 +++ b/crates/victory-gpu/src/list/thin.rs
 @@ -171,6 +171,63 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -1703,7 +1703,7 @@ index eb7e115..70e9956 100644
      #[test]
      fn a_stream_gives_back_what_was_written() {
 diff --git a/crates/victory-gpu/src/memory.rs b/crates/victory-gpu/src/memory.rs
-index 78faa10..949c02d 100644
+index 78faa10f..949c02da 100644
 --- a/crates/victory-gpu/src/memory.rs
 +++ b/crates/victory-gpu/src/memory.rs
 @@ -15,7 +15,8 @@
@@ -2388,7 +2388,7 @@ index 78faa10..949c02d 100644
      fn a_packed_structure_is_known_by_its_header() {
          let header = |version: u32, nodes: u32| u64::from(version) | u64::from(nodes) << 32;
 diff --git a/crates/victory-gpu/src/pipeline/make.rs b/crates/victory-gpu/src/pipeline/make.rs
-index 226f478..f5d77e7 100644
+index 226f4784..f5d77e7f 100644
 --- a/crates/victory-gpu/src/pipeline/make.rs
 +++ b/crates/victory-gpu/src/pipeline/make.rs
 @@ -37,6 +37,8 @@ pub(crate) struct Pending {
@@ -2568,7 +2568,7 @@ index 226f478..f5d77e7 100644
                              drained();
                          } else {
 diff --git a/crates/victory-gpu/src/queue.rs b/crates/victory-gpu/src/queue.rs
-index 524c3dd..f428ef9 100644
+index 524c3dda..f428ef99 100644
 --- a/crates/victory-gpu/src/queue.rs
 +++ b/crates/victory-gpu/src/queue.rs
 @@ -460,6 +460,13 @@ pub(crate) fn line_moved() {
@@ -2586,7 +2586,7 @@ index 524c3dd..f428ef9 100644
  #[cfg(windows)]
  pub(crate) fn no_drain_here() {
 diff --git a/crates/victory-gpu/src/queue/behind.rs b/crates/victory-gpu/src/queue/behind.rs
-index 0d43ef1..4e829bf 100644
+index 0d43ef11..4e829bf9 100644
 --- a/crates/victory-gpu/src/queue/behind.rs
 +++ b/crates/victory-gpu/src/queue/behind.rs
 @@ -269,14 +269,27 @@ impl<W: Work> Lane<W> {
@@ -2683,7 +2683,7 @@ index 0d43ef1..4e829bf 100644
  
  #[cfg(test)]
 diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
-index 2ac83e4..fb323a5 100644
+index 2ac83e47..fb323a53 100644
 --- a/crates/victory-gpu/src/shadow.rs
 +++ b/crates/victory-gpu/src/shadow.rs
 @@ -34,6 +34,9 @@ pub(crate) struct Shadow {
@@ -2841,7 +2841,7 @@ index 2ac83e4..fb323a5 100644
      // SAFETY: a live buffer.
      let gpu = unsafe { buffer.GetGPUVirtualAddress() };
 diff --git a/crates/victory-shader/src/emit/intersect.rs b/crates/victory-shader/src/emit/intersect.rs
-index b32afa8..5ee9000 100644
+index b32afa89..5ee9000e 100644
 --- a/crates/victory-shader/src/emit/intersect.rs
 +++ b/crates/victory-shader/src/emit/intersect.rs
 @@ -10,7 +10,8 @@
@@ -3000,7 +3000,7 @@ index b32afa8..5ee9000 100644
                  let mapped = self.s.m.phi(join, i1t);
                  self.s
 diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
-index 8f1cefe..92beac7 100644
+index 8f1cefea..92beac77 100644
 --- a/crates/victory-shader/src/emit/lower.rs
 +++ b/crates/victory-shader/src/emit/lower.rs
 @@ -291,6 +291,12 @@ struct Lower<'a> {
@@ -3569,7 +3569,7 @@ index 8f1cefe..92beac7 100644
          // shortcut: LDS addresses are taken as dword-aligned.
          // Outside the program's shared memory the console reads 0 and drops writes; group-shared
 diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
-index ac48b9e..5f0d025 100644
+index ac48b9eb..5f0d025d 100644
 --- a/crates/victory-shader/src/emit/mod.rs
 +++ b/crates/victory-shader/src/emit/mod.rs
 @@ -274,6 +274,17 @@ pub fn builder_fences() -> bool {
@@ -3645,7 +3645,7 @@ index ac48b9e..5f0d025 100644
                          report("wave-wide branches", &again);
                          if done(&again) {
 diff --git a/crates/victory-shader/src/emit/wave64_tests.rs b/crates/victory-shader/src/emit/wave64_tests.rs
-index 7e529de..11fd461 100644
+index 7e529dec..11fd4616 100644
 --- a/crates/victory-shader/src/emit/wave64_tests.rs
 +++ b/crates/victory-shader/src/emit/wave64_tests.rs
 @@ -977,6 +977,136 @@ fn lds_accesses_after_the_last_plain_write_need_no_meeting() {
@@ -3786,7 +3786,7 @@ index 7e529de..11fd461 100644
  /// stores 1 at dword 32y + x. Every dword must be written once: the host's relabelled thread
  /// ids are a bijection of the group. A 32-lane host need not give a host wave a 32-aligned run
 diff --git a/crates/victory-shader/src/ir.rs b/crates/victory-shader/src/ir.rs
-index 65179f1..23df13f 100644
+index 65179f1b..23df13f4 100644
 --- a/crates/victory-shader/src/ir.rs
 +++ b/crates/victory-shader/src/ir.rs
 @@ -777,7 +777,16 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {

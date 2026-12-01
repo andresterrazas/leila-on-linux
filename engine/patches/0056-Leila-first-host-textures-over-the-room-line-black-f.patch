@@ -1,0 +1,882 @@
+From 17ade1d3fe222b5ca3d103a30f2d055c7fce2560 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 21:20:28 +0000
+Subject: [PATCH 056/156] Leila: first host textures over the room line (black
+ faces), held by a slack and a frame-generation reserve
+
+Railings, stairs and decks drew black once the card reached the texture queue's line: a slot with no host texture at all waits for room like any other, and "reupload when full" cannot help it. In a run with a line of 88 % and frame generation on, 8 of 14 room lines said "no room, new textures wait" with 10.0 of 10.8 GB in use.
+
+A slot that has never had a host texture may now be uploaded just over the line (the first-upload allowance of upstream's black face fix), bounded in four ways:
+- VICTORY_TEXTURE_FIRST_UPLOAD_MB (128, 0..512; 0 off): the texture copies plus the upload stay under the line plus this, and under 80 % of the budget; a placed texture that needs a new block must fit the budget. A window of VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MS (5000) takes the real headroom under those guards, or VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MB when set. The room check charges the upload's own bytes.
+- VICTORY_FACE_HEADROOM_MB (256, 0..512; 0 off): the ordinary queue stops that far inside the line, so faces find room left.
+- VICTORY_FIRST_UPLOAD_SLACK_MB (256, 0..2048): what the card holds (free texture blocks included) plus the upload may not pass the line plus this; with frame generation asked for (VICTORY_FRAMEGEN=1 and not switched off) not the budget less VICTORY_FRAMEGEN_RESERVE_MB (1536, 0..4096) either, which DLSS needs for its own buffers.
+- VICTORY_SMALL_UPLOAD_KB (512, 0..8192) and VICTORY_SMALL_UPLOAD_EXTRA_MB (64, 0..512): an upload of that size or less may go that far over the cap, and one that fits the free texture blocks is admitted whatever the card holds. A first upload also takes a free piece of a block or waits when the card has no room for a new block.
+
+The log says what happened: the room line now gives the line after the face headroom and the bytes in texture copies; a line every 5 s counts first uploads admitted and the decisions by the bound that held each back (including the cap); the first one and every 250th are named; and slot eviction says every 5 s why it let go of what it did.
+
+Left out of upstream's change: the movie and FSR 3 frame-generation handling that came in the same commit. Leila's targets_kept already gives the settled render-target reserve back.
+
+Tests: victory-gpu 568 passed (first-upload decision and window, cap, replays of the room lines); victory 28 passed.
+---
+ crates/victory-gpu/src/draw.rs       | 182 ++++++++--
+ crates/victory-gpu/src/host.rs       |  18 +-
+ crates/victory-gpu/src/resource.rs   | 492 ++++++++++++++++++++++++++-
+ crates/victory-gpu/src/streamline.rs |   6 +
+ 4 files changed, 663 insertions(+), 35 deletions(-)
+
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 13c2b343..4238e576 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -894,6 +894,108 @@ pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0),
+ /// new ones, since the start.
+ pub(crate) static HEAP_TEXTURES_REUPLOADED_FULL: AtomicU64 = AtomicU64::new(0);
+ 
++/// Slots with no host texture at all admitted just over the room line
++/// (they draw black until they have one).
++pub(crate) static HEAP_TEXTURES_FIRST_FULL: AtomicU64 = AtomicU64::new(0);
++
++/// First uploads are bounded in one window so a whole frame of faces cannot
++/// commit together. The room check charges the texture's actual bytes: a
++/// 12 KiB face must not reserve 64 MiB and shut out the other faces before
++/// either the window or the ceiling is near.
++fn first_upload_window_ms() -> u64 {
++    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *MS.get_or_init(|| {
++        std::env::var("VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MS")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .unwrap_or(5000)
++            .max(1)
++    })
++}
++
++fn first_upload_window_bytes() -> u64 {
++    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *MB.get_or_init(|| {
++        std::env::var("VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MB")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .unwrap_or(128)
++            .saturating_mul(1 << 20)
++    })
++}
++
++static FIRST_UPLOAD_WINDOW: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
++
++fn first_upload_reserve(bytes: u64, memory: Option<[u64; 4]>, reserve: u64) -> bool {
++    let now = crate::host::now_ms() / first_upload_window_ms();
++    let cap = first_upload_window_cap(memory, reserve);
++    let mut window = FIRST_UPLOAD_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
++    first_upload_spend(&mut window, now, bytes, cap)
++}
++
++/// Without an explicit `VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MB`, the window
++/// spends the real headroom under the hard guards, not a flat 128 MiB. Each
++/// upload is still checked against `room_for_first_upload`, so the line, the
++/// 80% ceiling and the cap remain the binding limits as the window drains.
++fn first_upload_window_cap(memory: Option<[u64; 4]>, reserve: u64) -> u64 {
++    static EXPLICIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    if *EXPLICIT.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MB").is_some()) {
++        first_upload_window_bytes()
++    } else {
++        crate::resource::first_upload_headroom(memory, reserve)
++    }
++}
++
++/// The accounting in [`first_upload_reserve`], kept separate so a test can
++/// prove that small faces do not use a 64 MiB room-check floor as their cost.
++fn first_upload_spend(window: &mut (u64, u64), now: u64, bytes: u64, cap: u64) -> bool {
++    if window.0 != now || now.wrapping_sub(window.0) > 1 {
++        *window = (now, bytes.min(cap));
++        return bytes <= cap;
++    }
++    let spent = window.1.saturating_add(bytes);
++    if spent <= cap {
++        window.1 = spent;
++        true
++    } else {
++        false
++    }
++}
++
++#[cfg(test)]
++mod first_upload_window_tests {
++    use super::first_upload_spend;
++
++    #[test]
++    fn small_first_uploads_share_the_window_by_their_own_bytes() {
++        let cap = 128 << 20;
++        let mut window = (7, 0);
++        assert!(first_upload_spend(&mut window, 7, 12 << 10, cap));
++        assert!(first_upload_spend(&mut window, 7, 217 << 10, cap));
++        let spent = (12 + 217) << 10;
++        assert_eq!(window, (7, spent));
++        assert!(first_upload_spend(&mut window, 7, 64 << 20, cap));
++        let spent = spent + (64 << 20);
++        assert_eq!(window.1, spent);
++        assert!(!first_upload_spend(&mut window, 7, 64 << 20, cap));
++        assert_eq!(window.1, spent, "a refused upload must not spend again");
++        assert!(first_upload_spend(&mut window, 8, 64 << 20, cap));
++    }
++
++    #[test]
++    fn a_ceiling_sized_window_admits_a_backlog() {
++        let cap = 956 << 20;
++        let mut window = (7, 0);
++        let each = 217 << 10;
++        for _ in 0..4000 {
++            assert!(first_upload_spend(&mut window, 7, each, cap));
++        }
++        let spent = window.1;
++        assert_eq!(spent, 4000 * each);
++        assert!(!first_upload_spend(&mut window, 7, cap - spent + 1, cap));
++    }
++}
++
+ /// Whether a pass over the textures picked by index on a full card holds
+ /// back the slots that need a new host copy (`VICTORY_FULL_CARD_PASS=0`:
+ /// no, as before: they stay due, each pass looks at the same ones again
+@@ -3235,6 +3337,9 @@ impl State {
+         // returned here, and a slot whose texture had been streamed out
+         // kept its host copy for as long as the card was full).
+         let mut room = crate::resource::room(memory);
++        // The card's memory as last looked at: after a first upload the pass
++        // asks again, so the cap of the next one counts the one before.
++        let mut latest = memory;
+         // Bytes uploaded by this pass since the card was last asked
+         // whether it has room: asked again every 32 MiB (a pass may upload
+         // 192 MB and more, and one asking a pass let the queue run some
+@@ -3465,12 +3570,15 @@ impl State {
+             }
+             let mut partly = None;
+             let mut there = None;
++            let mut placed_len = 1u64;
++            let mut first_upload = false;
+             // The view the slot holds now, read once for the looks below.
+             let held = rest(1, || heap.handle(index).and_then(crate::descriptor::view));
+             if let Some(View::Placed(false, resource, desc)) = &held {
+                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                 let first = crate::resource::first_mip(desc);
+                 let len = crate::resource::placed_bytes_from(resource, first).unwrap_or(1);
++                placed_len = len;
+                 let mapped = timed(1, || crate::texture::mapped_bytes(address as *const u8, len as usize));
+                 if mapped == 0 {
+                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
+@@ -3522,31 +3630,53 @@ impl State {
+             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
+             // before.
+             if !room {
+-                let has_its_texture = reupload_when_full()
+-                    && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
++                let made = rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
++                let has_its_texture = reupload_when_full() && made;
+                 if !has_its_texture {
+-                    refused += 1;
+-                    outcome(slot_outcome::HELD);
+-                    if full_card_pass() {
+-                        // Held back for the frames of about four seconds
+-                        // (`most`), or until the card has room; the pass
+-                        // goes on, within a count that bounds one pass.
+-                        tells.tell(index, write, Told::Held(frame + most));
+-                        if refused > 1024 {
++                    // A slot with no host texture at all is the black face:
++                    // `reupload_when_full` cannot help it. Admit a bounded
++                    // number of first uploads just over the line, up to the
++                    // hard 80% ceiling and the cap that keeps frame
++                    // generation's memory (`resource::room_for_first_upload`).
++                    let reserve = placed_len;
++                    first_upload = rest(6, || crate::resource::room_for_first_upload(latest, reserve))
++                        // Both checks use the bytes this upload actually
++                        // takes. The window bounds the total per 5 s.
++                        && first_upload_reserve(reserve, latest, reserve);
++                    if !first_upload {
++                        refused += 1;
++                        outcome(slot_outcome::HELD);
++                        if full_card_pass() {
++                            // Held back for the frames of about four seconds
++                            // (`most`), or until the card has room; the pass
++                            // goes on, within a count that bounds one pass.
++                            tells.tell(index, write, Told::Held(frame + most));
++                            if refused > 1024 {
++                                break;
++                            }
++                        } else if refused > 256 {
+                             break;
+                         }
+-                    } else if refused > 256 {
+-                        break;
++                        continue;
++                    }
++                    let n = HEAP_TEXTURES_FIRST_FULL.fetch_add(1, Ordering::Relaxed) + 1;
++                    if n == 1 || n.is_multiple_of(250) {
++                        tracing::info!(
++                            so_far = n,
++                            slot = index,
++                            bytes = reserve,
++                            "a first host texture was admitted just over the room line (black face fix)"
++                        );
++                    }
++                } else {
++                    let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
++                    if n == 1 || n.is_multiple_of(500) {
++                        tracing::info!(
++                            so_far = n,
++                            slot = index,
++                            "a texture already on the card is brought up to date although the card has no room for new ones"
++                        );
+                     }
+-                    continue;
+-                }
+-                let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
+-                if n == 1 || n.is_multiple_of(500) {
+-                    tracing::info!(
+-                        so_far = n,
+-                        slot = index,
+-                        "a texture already on the card is brought up to date although the card has no room for new ones"
+-                    );
+                 }
+             }
+             // Gate new host texture creation / staging on commit reserve after
+@@ -3563,7 +3693,10 @@ impl State {
+             // one without room does: it shows what it showed, and is looked
+             // at again after 1, 2, 4, ... frames, at most about four
+             // seconds. (A bake cannot wait: its textures get their block.)
+-            if room && crate::pool::full() && !baking && sync.is_none() && !required {
++            // A first upload over the line is held to the blocks there are as
++            // well: with no room for a new block it takes a free piece or
++            // waits, and never makes the card grow.
++            if (room || first_upload) && crate::pool::full() && !baking && sync.is_none() && !required {
+                 let wanted = held.as_ref().and_then(crate::descriptor::host::placed_texture).or_else(|| held.clone());
+                 if let Some(View::Shader(wanted, _)) = wanted
+                     && crate::resource::title_fills(wanted as This)
+@@ -3808,9 +3941,10 @@ impl State {
+             rest(6, || crate::texture::unstage(resource));
+             SPENT.fetch_add(bytes, Ordering::Relaxed);
+             since_asked += bytes;
+-            if room && since_asked >= 32 << 20 {
++            if first_upload || (room && since_asked >= 32 << 20) {
+                 since_asked = 0;
+-                room = rest(6, || crate::resource::room(crate::host::host().and_then(|h| h.video_memory())));
++                latest = rest(6, || crate::host::host().and_then(|h| h.video_memory()));
++                room = rest(6, || crate::resource::room(latest));
+             }
+             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
+             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 4359e2b4..cdc2e686 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -10818,18 +10818,19 @@ impl Meter {
+                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
+                 );
+                 // What the queue's room test (`crate::resource::room`) weighs.
+-                if let Some([budget, used, blocks, buffers, targets, line, by_gate, to_come, block_room]) =
++                if let Some([budget, used, blocks, buffers, targets, line, by_gate, to_come, block_room, effective, filled]) =
+                     crate::resource::room_terms(host().and_then(|h| h.video_memory()))
+                 {
+                     let weighed = used.saturating_sub(blocks) + buffers + targets;
+                     tracing::info!(
+                         "the texture queue's room: {used} MB in use - {blocks} MB free in texture blocks + {buffers} MB kept for \
+                          card copies of title buffers + {targets} MB kept for render targets = {weighed} MB against a line of \
+-                         {line} MB ({:.1} % of a budget of {budget} MB): {}",
++                         {line} MB ({:.1} % of a budget of {budget} MB; {effective} MB after face headroom, {filled} MB in texture \
++                         copies): {}",
+                         line as f64 * 100.0 / budget.max(1) as f64,
+-                        if by_gate < line {
++                        if by_gate < effective {
+                             "room"
+-                        } else if weighed < line {
++                        } else if weighed < effective {
+                             "no room in the texture blocks and none for a new block, new textures wait"
+                         } else {
+                             "no room, new textures wait"
+@@ -10860,6 +10861,15 @@ impl Meter {
+                         if block_room != 0 { "one may be made" } else { "none is made, textures take the free pieces" },
+                     );
+                 }
++                let first_full = crate::draw::HEAP_TEXTURES_FIRST_FULL.swap(0, Ordering::Relaxed);
++                let [allow, explicit, no_memory, allowance_off, filled, whole, capped] =
++                    crate::resource::first_upload_reasons();
++                tracing::info!(
++                    "first host textures admitted just over the room line in the last 5 seconds: {first_full}; \
++                     first-upload room decisions: {allow} allowed, {explicit} refused by an explicit byte limit, {no_memory} without memory info, \
++                     {allowance_off} with the allowance off, {filled} at the texture-copy ceiling, {whole} at the whole-card budget, \
++                     {capped} at the room line plus slack (or the frame-generation reserve)"
++                );
+                 let [looks, mapped, same, staged, all, made, views] =
+                     [0, 1, 2, 3, 4, 5, 6].map(|i| crate::draw::HEAP_TEXTURE_NANOS[i].swap(0, Ordering::Relaxed) / 1_000_000);
+                 let rest = all.saturating_sub(looks + mapped + same + staged + made + views);
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index cd00812d..e60df917 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -1858,6 +1858,17 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
+     }
+ }
+ 
++/// The byte limit on host copies of title textures, if
++/// `VICTORY_TEXTURE_BUDGET_MB` is set.
++#[cfg(windows)]
++fn texture_budget_limit() -> Option<u64> {
++    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
++    *LIMIT.get_or_init(|| {
++        let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
++        mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
++    })
++}
++
+ /// Whether more host copies of textures the title fills may be made for
+ /// shaders that pick textures by index (`draw.rs` `heap_textures`): always
+ /// up to [`texture_floor_bytes`] bytes of them, beyond that while the card's
+@@ -1869,11 +1880,7 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
+ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
+     use std::sync::atomic::Ordering::Relaxed;
+     const WITHOUT_BUDGET: u64 = 4 << 30;
+-    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+-    let limit = *LIMIT.get_or_init(|| {
+-        let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
+-        mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
+-    });
++    let limit = texture_budget_limit();
+     // (With the tiles of the copies made level by level, whose own bytes
+     // count as none: `crate::tiles`.)
+     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+@@ -1889,11 +1896,279 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
+         // (`crate::shadow::card_room_kept`) and for the render targets a
+         // world makes in its first frame ([`targets_room_kept`]) counts as
+         // used.
+-        Some([budget, used, ..]) => weighed(budget, used) < room_line(budget),
++        Some([budget, used, ..]) => weighed(budget, used) < effective_line(budget),
+         None => filled < WITHOUT_BUDGET,
+     }
+ }
+ 
++/// The line the queue stops at: [`room_line`] less the headroom kept inside
++/// it for slots that have never had a host texture ([`face_headroom_bytes`]).
++#[cfg(windows)]
++fn effective_line(budget: u64) -> u64 {
++    room_line(budget).saturating_sub(face_headroom_bytes())
++}
++
++/// Headroom left inside the normal texture line for first uploads of slots
++/// that draw black until they have a host texture (`VICTORY_FACE_HEADROOM_MB`,
++/// default 256, 0..=512). This does not change
++/// `VICTORY_TEXTURE_ROOM_PERCENT`; it stops the ordinary queue from spending
++/// the whole line before a face gets one. 0: the queue goes to the line.
++#[cfg(windows)]
++fn face_headroom_bytes() -> u64 {
++    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *MB.get_or_init(|| env_mb("VICTORY_FACE_HEADROOM_MB", 256, 512)) << 20
++}
++
++/// `VICTORY_TEXTURE_FIRST_UPLOAD_MB` (default 128, 0..=512), the bounded
++/// allowance over the normal line for slots that draw black until they have
++/// a host texture. 0 keeps the old strict line.
++#[cfg(windows)]
++fn first_upload_allowance_mb() -> u64 {
++    static ALLOWANCE_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *ALLOWANCE_MB.get_or_init(|| env_mb("VICTORY_TEXTURE_FIRST_UPLOAD_MB", 128, 512))
++}
++
++/// A small, hard-capped allowance over the normal texture room line, spent
++/// only on a slot that has never had a host texture: that slot draws black
++/// while it waits (`draw.rs`). It never crosses 80% of the card's budget, and
++/// not the line plus `VICTORY_FIRST_UPLOAD_SLACK_MB` either (with frame
++/// generation, not the budget less `VICTORY_FRAMEGEN_RESERVE_MB`), whatever
++/// the card holds ([`first_upload_over_cap`]). Render-target and buffer-copy
++/// reserves still have to fit in the remaining budget, so a burst that would
++/// exhaust the card as a whole shuts it off.
++#[cfg(windows)]
++pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> bool {
++    let mb = first_upload_allowance_mb();
++    let filled = KINDS[1].load(std::sync::atomic::Ordering::Relaxed) + crate::tiles::given_total();
++    // One look at the free part of the texture heaps: a placed texture takes
++    // it before a new block is asked for (pool.rs `texture_room`).
++    let free_blocks = crate::pool::texture_room();
++    let why = first_upload_decision(
++        memory,
++        reserve,
++        room(memory),
++        texture_budget_limit().is_some(),
++        mb,
++        filled,
++        free_blocks,
++    );
++    let why = if why == FirstUpload::Allow
++        && memory.is_some_and(|[budget, used, ..]| {
++            // The line and the budget are the card's now (the system's
++            // figure shrinks and grows while the title runs).
++            let cap = first_upload_cap(
++                room_line(budget),
++                budget,
++                crate::streamline::framegen_asked(),
++                first_upload_slack_mb() << 20,
++                framegen_reserve_mb() << 20,
++            );
++            // What the card holds: the heaps' free blocks are resident too.
++            let held = used.saturating_add(crate::shadow::card_room_kept()).saturating_add(targets_room_kept());
++            first_upload_over_cap(
++                held,
++                reserve,
++                free_blocks,
++                cap,
++                reserve <= small_upload_bytes(),
++                small_upload_extra_bytes(reserve),
++            )
++        }) {
++        FirstUpload::CardCap
++    } else {
++        why
++    };
++    FIRST_UPLOAD_REASONS[why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++    why == FirstUpload::Allow
++}
++
++/// `VICTORY_FIRST_UPLOAD_SLACK_MB` (default 256, 0..=2048): how far over the
++/// room line the card's use may go through first uploads of slots that have
++/// no host texture.
++#[cfg(windows)]
++fn first_upload_slack_mb() -> u64 {
++    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *MB.get_or_init(|| env_mb("VICTORY_FIRST_UPLOAD_SLACK_MB", 256, 2048))
++}
++
++/// `VICTORY_FRAMEGEN_RESERVE_MB` (default 1536, 0..=4096): the card memory
++/// first uploads leave free of the budget while frame generation is asked
++/// for: DLSS makes its own buffers and logs "out of VRAM" without them.
++#[cfg(windows)]
++fn framegen_reserve_mb() -> u64 {
++    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *MB.get_or_init(|| env_mb("VICTORY_FRAMEGEN_RESERVE_MB", 1536, 4096))
++}
++
++/// `VICTORY_SMALL_UPLOAD_KB` (default 512, 0..=8192): a first upload of this
++/// many bytes or fewer is "small", and may go [`small_upload_extra_bytes`]
++/// over the cap: particle atlases and faces cost little and show badly
++/// missing.
++#[cfg(windows)]
++fn small_upload_bytes() -> u64 {
++    static KB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *KB.get_or_init(|| env_mb("VICTORY_SMALL_UPLOAD_KB", 512, 8192)) << 10
++}
++
++/// `VICTORY_SMALL_UPLOAD_EXTRA_MB` (default 64, 0..=512): the bounded
++/// distance over the cap small first uploads may go (0 for a big one).
++#[cfg(windows)]
++fn small_upload_extra_bytes(reserve: u64) -> u64 {
++    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    if reserve > small_upload_bytes() {
++        return 0;
++    }
++    *MB.get_or_init(|| env_mb("VICTORY_SMALL_UPLOAD_EXTRA_MB", 64, 512)) << 20
++}
++
++/// A number from the variable `name`, capped at `max`; `default` if unset or
++/// not a number.
++#[cfg(windows)]
++fn env_mb(name: &str, default: u64, max: u64) -> u64 {
++    std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default).min(max)
++}
++
++/// The most the card's use may reach through first uploads: the room line
++/// and `slack`, and with frame generation on no more than the budget less
++/// `reserve`, which it needs for itself.
++#[cfg(any(windows, test))]
++fn first_upload_cap(line: u64, budget: u64, framegen: bool, slack: u64, reserve: u64) -> u64 {
++    let cap = line.saturating_add(slack);
++    if framegen { cap.min(budget.saturating_sub(reserve)) } else { cap }
++}
++
++/// Whether a first upload of `bytes` would take what the card holds
++/// (`held`) past `cap` (and `extra`, for a small one). The free texture
++/// blocks are no way round it: they are card memory held already, and about
++/// 185,000 first uploads went in over the line through them in one run, the
++/// card growing 250 MB a minute. Only a small upload that fits them is let
++/// through whatever the card holds: faces and particle atlases cost little,
++/// and the free blocks are all there is of them.
++#[cfg(any(windows, test))]
++fn first_upload_over_cap(held: u64, bytes: u64, free_blocks: u64, cap: u64, small: bool, extra: u64) -> bool {
++    if small && bytes <= free_blocks {
++        return false;
++    }
++    held.saturating_add(bytes) > cap.saturating_add(if small { extra } else { 0 })
++}
++
++/// Why a slot that has never had a host texture was refused or admitted just
++/// over the room line. The order is the order of the checks in
++/// [`room_for_first_upload`], so a log can say which bound held it back.
++#[cfg(any(windows, test))]
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++#[repr(usize)]
++pub(crate) enum FirstUpload {
++    Allow,
++    ExplicitBudget,
++    NoMemory,
++    AllowanceOff,
++    /// The bytes in host copies of title textures, plus this upload, reached
++    /// the line with the first-upload allowance (never past 80%).
++    FilledCeiling,
++    /// The title's whole card use, plus this upload, reached the card's
++    /// budget.
++    WholeCard,
++    /// The card's use plus this upload would pass the room line and its
++    /// slack (or, with frame generation on, the budget less its reserve).
++    CardCap,
++}
++
++/// Counters for the first-upload decisions since the last frame-rate line.
++#[cfg(windows)]
++pub(crate) static FIRST_UPLOAD_REASONS: [std::sync::atomic::AtomicU64; 7] =
++    [const { std::sync::atomic::AtomicU64::new(0) }; 7];
++
++/// The decision [`room_for_first_upload`] makes before the cap, with every
++/// input passed in so it can be replayed against a log line in a test.
++#[cfg(any(windows, test))]
++fn first_upload_decision(
++    memory: Option<[u64; 4]>,
++    reserve: u64,
++    room_ok: bool,
++    explicit_limit: bool,
++    allowance_mb: u64,
++    filled: u64,
++    free_blocks: u64,
++) -> FirstUpload {
++    if room_ok {
++        return FirstUpload::Allow;
++    }
++    // An explicit byte limit on texture copies stays absolute.
++    if explicit_limit {
++        return FirstUpload::ExplicitBudget;
++    }
++    let Some([budget, used, ..]) = memory else {
++        return FirstUpload::NoMemory;
++    };
++    if allowance_mb == 0 {
++        return FirstUpload::AllowanceOff;
++    }
++    let ceiling = room_line(budget).saturating_add(allowance_mb << 20).min(budget / 100 * 80);
++    // The 80% ceiling is on bytes held by host copies of textures, not on
++    // every byte the title has on the card: counting `used` less the free
++    // texture blocks counted the title's render targets twice, and no black
++    // slot could ever be admitted. The whole-card guard below still shuts a
++    // burst that would exhaust the budget off.
++    if filled.saturating_add(reserve) >= ceiling {
++        return FirstUpload::FilledCeiling;
++    }
++    // A placed texture takes the free part of the texture heaps first (pool.rs
++    // `texture`), so an upload that fits there commits no more card memory at
++    // all. Only bytes past the free blocks can ask for a new heap; those
++    // still have to fit under the budget.
++    let new_card_bytes = reserve.saturating_sub(free_blocks);
++    if new_card_bytes > 0 && used.saturating_add(new_card_bytes) >= budget {
++        return FirstUpload::WholeCard;
++    }
++    FirstUpload::Allow
++}
++
++/// How many more bytes of first uploads the hard guards can take now: the
++/// smaller of the room under the 80% texture-copy ceiling and the room under
++/// the whole-card budget, after the upload being considered. `draw.rs` uses
++/// this in place of a flat rate cap for its per-window admission, so a slot
++/// that [`room_for_first_upload`] allows is not held back by an arbitrary
++/// number. The guards themselves, the line, and the explicit
++/// `VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MB` override are unchanged.
++#[cfg(windows)]
++pub(crate) fn first_upload_headroom(memory: Option<[u64; 4]>, reserve: u64) -> u64 {
++    let filled = KINDS[1].load(std::sync::atomic::Ordering::Relaxed) + crate::tiles::given_total();
++    first_upload_headroom_from(memory, reserve, first_upload_allowance_mb(), filled, crate::pool::texture_room())
++}
++
++/// The headroom calculation with every input passed in, so a test can replay
++/// a room line from a log.
++#[cfg(any(windows, test))]
++fn first_upload_headroom_from(
++    memory: Option<[u64; 4]>,
++    reserve: u64,
++    allowance_mb: u64,
++    filled: u64,
++    free_blocks: u64,
++) -> u64 {
++    let Some([budget, used, ..]) = memory else { return 0 };
++    let ceiling = room_line(budget).saturating_add(allowance_mb << 20).min(budget / 100 * 80);
++    // The whole-card room for first uploads is what fits in the free texture
++    // blocks (no new card memory) plus any headroom under the budget for bytes
++    // that need a new block.
++    let whole_card = budget.saturating_sub(used).saturating_add(free_blocks);
++    ceiling
++        .saturating_sub(filled.saturating_add(reserve))
++        .min(whole_card.saturating_sub(reserve))
++}
++
++/// Takes the first-upload decision counters for the frame-rate line.
++#[cfg(windows)]
++pub(crate) fn first_upload_reasons() -> [u64; 7] {
++    use std::sync::atomic::Ordering::Relaxed;
++    let mut out = [0u64; 7];
++    for (slot, count) in out.iter_mut().zip(FIRST_UPLOAD_REASONS.iter()) {
++        *slot = count.swap(0, Relaxed);
++    }
++    out
++}
++
+ /// What [`room`] and the sweep ([`let_go_idle`]) weigh against the line, in
+ /// bytes of a budget of `budget` with `used` in use: the card's use less
+ /// the free part of the texture blocks (new textures take that first), with
+@@ -2106,7 +2381,7 @@ fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
+ /// `VICTORY_TEXTURE_BUDGET_MB` (which weighs the textures' own bytes
+ /// instead).
+ #[cfg(windows)]
+-pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 9]> {
++pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 11]> {
+     if std::env::var_os("VICTORY_TEXTURE_BUDGET_MB").is_some() {
+         return None;
+     }
+@@ -2121,6 +2396,10 @@ pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 9]> {
+         weighed(budget, used),
+         targets_to_come(),
+         0,
++        // What `room()` compares against, after the headroom kept inside the
++        // line, and the texture bytes that count toward first uploads.
++        effective_line(budget),
++        KINDS[1].load(std::sync::atomic::Ordering::Relaxed) + crate::tiles::given_total(),
+     ]
+     .map(|bytes| bytes >> 20);
+     terms[8] = u64::from(block_room(memory));
+@@ -2793,6 +3072,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
+     SLOT_STATE[3].store(raws.len() as u64, Relaxed);
+     SLOT_STATE[2].store(blocked, Relaxed);
+     SLOT_STATE[1].store(kept, Relaxed);
++    let idle_copies = copies.len();
+     copies.retain(|&(at, ..)| slots.contains_key(&at));
+     let (mut n, mut bytes) = (0u64, 0u64);
+     for at in oldest_covering(copies, need) {
+@@ -2839,6 +3119,26 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
+     if n > 0 {
+         crate::host::trail(|| format!("sweep: {n} host copies let go with their slots under pressure ({} KiB)", bytes >> 10));
+     }
++    // Said every five seconds while it is on, so a card over its budget with
++    // nothing let go says why (no copy idle, slots a table showed lately, or
++    // none held by slots only).
++    static SAID_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++    let said = SAID_AT.load(Relaxed);
++    if now_ms >= said + 5_000 && SAID_AT.compare_exchange(said, now_ms, Relaxed, Relaxed).is_ok() {
++        tracing::info!(
++            need_mb = need >> 20,
++            in_use_mb = used >> 20,
++            budget_mb = budget >> 20,
++            idle_copies,
++            evictable = slots.len(),
++            blocked,
++            kept,
++            let_go = n,
++            let_go_mb = bytes >> 20,
++            idle_ms,
++            "slot eviction: the card is over its eviction line"
++        );
++    }
+ }
+ 
+ /// Since the start: looks of [`let_go_idle`], their microseconds, and the
+@@ -5400,6 +5700,184 @@ float4 lit() : SV_Target { return 1.0; }
+         assert_eq!(line_for(0), 0);
+     }
+ 
++    /// Once render targets settle, their reserve must stop vetoing the first
++    /// upload of a slot that still draws black. The whole-card guard stays.
++    #[test]
++    fn first_upload_decision_lets_settled_targets_stop_vetoing_faces() {
++        const MIB: u64 = 1 << 20;
++        let budget = 6794 * MIB;
++        let used = 5842 * MIB;
++        let blocks = 539 * MIB;
++        let filled = 5023 * MIB;
++        let reserve = 12 * MIB;
++        let ceiling = super::room_line(budget).saturating_add(128 * MIB).min(budget / 100 * 80);
++        assert!(filled + reserve < ceiling, "{filled} + {reserve} >= {ceiling}");
++        assert_eq!(
++            super::first_upload_decision(Some([budget, used, 0, 0]), reserve, false, false, 128, filled, blocks),
++            super::FirstUpload::Allow
++        );
++    }
++
++    /// A fresh-retest room line: the world's targets had settled at 1,402
++    /// MiB, so what was kept for them no longer vetoes a one MiB upload that
++    /// fits in the 468 MiB of free texture blocks and commits no new card
++    /// memory. The whole-card guard is not gone: a texture that needs a new
++    /// block and would take the card past its budget is still refused.
++    #[test]
++    fn settled_targets_were_the_whole_card_veto_in_the_fresh_retest() {
++        const MIB: u64 = 1 << 20;
++        let budget = 6729 * MIB;
++        let used = 5717 * MIB;
++        let blocks = 468 * MIB;
++        let filled = 1707 * MIB;
++        let reserve = MIB;
++        // Leila's `targets_kept` gives the settled reserve back as well.
++        assert_eq!(super::targets_kept(3072 * MIB, 1402 * MIB, 60_000, 20_000), 0);
++        assert_eq!(
++            super::first_upload_decision(Some([budget, used, 0, 0]), reserve, false, false, 128, filled, blocks),
++            super::FirstUpload::Allow
++        );
++        let big = blocks + (budget - used) + 1;
++        assert!(big > blocks && used + (big - blocks) >= budget);
++        assert_eq!(
++            super::first_upload_decision(Some([budget, used, 0, 0]), big, false, false, 128, filled, blocks),
++            super::FirstUpload::WholeCard
++        );
++    }
++
++    /// A card already over its budget with 893 MiB of the texture heaps free:
++    /// small first uploads were refused at the whole-card budget while their
++    /// faces drew black, though a placed texture would not have grown the
++    /// card's use.
++    #[test]
++    fn a_full_card_with_free_texture_blocks_still_admits_faces() {
++        const MIB: u64 = 1 << 20;
++        let budget = 7070 * MIB;
++        let used = 7743 * MIB;
++        let free_blocks = 893 * MIB;
++        let filled = 1922 * MIB;
++        let reserve = MIB;
++        assert!(used >= budget && free_blocks >= reserve);
++        assert_eq!(
++            super::first_upload_decision(Some([budget, used, 0, 0]), reserve, false, false, 128, filled, free_blocks),
++            super::FirstUpload::Allow
++        );
++        // The window's cap is the free blocks, not zero from `budget - used`.
++        let cap = super::first_upload_headroom_from(Some([budget, used, 0, 0]), reserve, 128, filled, free_blocks);
++        assert_eq!(cap, free_blocks - reserve);
++    }
++
++    /// With the stale reserve gone, 25,717 first uploads were still held
++    /// though every hard guard said `Allow`: the flat 128 MiB window cap was
++    /// the only gate left. The real headroom under the 80% ceiling and the
++    /// budget was 957 MiB, and the window now uses it.
++    #[test]
++    fn first_upload_window_uses_the_hard_ceiling_headroom_from_the_retest() {
++        const MIB: u64 = 1 << 20;
++        let budget = 7029 * MIB;
++        let used = 6072 * MIB;
++        let filled = 1831 * MIB;
++        let reserve = MIB;
++        let cap = super::first_upload_headroom_from(Some([budget, used, 0, 0]), reserve, 128, filled, 0);
++        assert_eq!(cap, 957 * MIB - reserve);
++        // The old flat cap would have let only 128 MiB through, 87% less.
++        assert!(cap > 7 * 128 * MIB);
++    }
++
++    /// Each guard that can refuse a never-uploaded slot is named, so a log
++    /// can say whether the ceiling, the whole card, or a switch held it back.
++    #[test]
++    fn first_upload_decision_names_the_bound_that_refused_it() {
++        const MIB: u64 = 1 << 20;
++        let budget = 7051 * MIB;
++        let memory = Some([budget, 6172 * MIB, 539 * MIB, 149 * MIB]);
++        let ceiling = super::room_line(budget).saturating_add(128 * MIB).min(budget / 100 * 80);
++        assert_eq!(
++            super::first_upload_decision(memory, 0, false, true, 128, 0, 0),
++            super::FirstUpload::ExplicitBudget
++        );
++        assert_eq!(
++            super::first_upload_decision(None, 0, false, false, 128, 0, 0),
++            super::FirstUpload::NoMemory
++        );
++        assert_eq!(
++            super::first_upload_decision(memory, 0, false, false, 0, 0, 0),
++            super::FirstUpload::AllowanceOff
++        );
++        assert_eq!(
++            super::first_upload_decision(memory, 0, false, false, 128, ceiling, 0),
++            super::FirstUpload::FilledCeiling
++        );
++        // 880 MiB past the 6,172 MiB in use needs a new block and reaches the
++        // 7,051 MiB budget; a byte that fits in free blocks would not.
++        assert_eq!(
++            super::first_upload_decision(memory, 880 * MIB, false, false, 128, 0, 0),
++            super::FirstUpload::WholeCard
++        );
++        assert_eq!(
++            super::first_upload_decision(memory, 0, true, false, 128, ceiling, 0),
++            super::FirstUpload::Allow
++        );
++    }
++
++    /// A run with 11.6 GB in use against a 9.7 GB line admitted about 6,300
++    /// first uploads in 5 s, because only the budget bounded them. Now the
++    /// line plus slack bounds them, the frame-generation reserve bounds them
++    /// tighter, and small ones may go a bounded way over.
++    #[test]
++    fn first_uploads_stop_at_the_line_plus_slack_or_the_frame_generation_reserve() {
++        const MIB: u64 = 1 << 20;
++        let budget = 10752 * MIB;
++        let line = 9700 * MIB;
++        let cap = super::first_upload_cap(line, budget, false, 256 * MIB, 1536 * MIB);
++        assert_eq!(cap, 9956 * MIB);
++        // With frame generation the reserve binds: 10,752 - 1,536.
++        assert_eq!(super::first_upload_cap(line, budget, true, 256 * MIB, 1536 * MIB), 9216 * MIB);
++        // Slack alone binds when the reserve is smaller.
++        assert_eq!(super::first_upload_cap(line, budget, true, 256 * MIB, 256 * MIB), cap);
++        // A big texture past the cap is refused, in the free blocks or not;
++        // one that fits under it is not.
++        assert!(super::first_upload_over_cap(9900 * MIB, 64 * MIB, 0, cap, false, 64 * MIB));
++        assert!(super::first_upload_over_cap(11600 * MIB, 64 * MIB, 512 * MIB, cap, false, 64 * MIB));
++        assert!(!super::first_upload_over_cap(9800 * MIB, 64 * MIB, 0, cap, false, 64 * MIB));
++        // 6,300 uploads of 1 MiB each (not small here) cannot all pass: the sum stops at the cap.
++        let mut held = 9500 * MIB;
++        let mut admitted = 0;
++        for _ in 0..6300 {
++            if !super::first_upload_over_cap(held, MIB, 0, cap, false, 0) {
++                held += MIB;
++                admitted += 1;
++            }
++        }
++        assert_eq!(admitted, 456);
++        assert!(held <= cap);
++        // Small ones get a bounded extra, and no more...
++        assert!(super::first_upload_over_cap(cap, MIB, 0, cap, false, 64 * MIB));
++        assert!(!super::first_upload_over_cap(cap, MIB, 0, cap, true, 64 * MIB));
++        assert!(super::first_upload_over_cap(cap + 64 * MIB, MIB, 0, cap, true, 64 * MIB));
++        // ...and one that fits the free blocks goes in over a full card.
++        assert!(!super::first_upload_over_cap(11600 * MIB, MIB, 8 * MIB, cap, true, 64 * MIB));
++    }
++
++    /// The Leila run of 2026-11-29 21:10 (frame generation on, a line of
++    /// 88 %): 10,008 MB held of a 10,796 MB budget with 484 MB free in the
++    /// texture blocks, and the queue shut. A face of 217 KiB fits the free
++    /// blocks and is admitted; a 100 MiB texture is not, as the card is far
++    /// over the budget less the frame-generation reserve (9,260 MB).
++    #[test]
++    fn a_face_gets_in_over_the_line_but_a_big_texture_does_not_with_frame_generation_on() {
++        const MIB: u64 = 1 << 20;
++        let budget = 10796 * MIB;
++        let held = 10008 * MIB;
++        let free = 484 * MIB;
++        let line = budget / 100 * 88;
++        let cap = super::first_upload_cap(line, budget, true, 256 * MIB, 1536 * MIB);
++        assert_eq!(cap, budget - 1536 * MIB);
++        assert!(!super::first_upload_over_cap(held, 217 << 10, free, cap, true, 64 * MIB));
++        assert!(super::first_upload_over_cap(held, 100 * MIB, free, cap, false, 0));
++        // A small one that no longer fits the free blocks stops 64 MiB over the cap.
++        assert!(super::first_upload_over_cap(held, 400 << 10, 0, cap, true, 64 * MIB));
++    }
+     /// The room kept for render targets goes once the world's targets are
+     /// made and have stopped growing, and comes back when they grow again.
+     /// A block of textures is made only while the card's whole use, with
+diff --git a/crates/victory-gpu/src/streamline.rs b/crates/victory-gpu/src/streamline.rs
+index d6c743f6..6c9cbd9e 100644
+--- a/crates/victory-gpu/src/streamline.rs
++++ b/crates/victory-gpu/src/streamline.rs
+@@ -1942,6 +1942,12 @@ fn framegen_wanted() -> u32 {
+     }
+ }
+ 
++/// Whether frame generation is asked for (planned at the start and not
++/// switched off now): it then needs card memory of its own.
++pub(crate) fn framegen_asked() -> bool {
++    std::env::var_os("VICTORY_FRAMEGEN").is_some_and(|v| v == "1") && framegen_wanted() != 0
++}
++
+ /// Whether frame generation can be switched and changed while the title runs: it was planned
+ /// at the start, so our swap chain is Streamline's proxy (the F1 menu asks).
+ pub(crate) fn framegen_live() -> bool {

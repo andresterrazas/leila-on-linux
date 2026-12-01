@@ -1,0 +1,264 @@
+From 4c11a6163b0d68294cac0e3bd0bac039d1972b94 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 22:02:05 +0000
+Subject: [PATCH 116/156] Leila: the frame-generation reserve follows what
+ DLSS-G reports it takes, not a fixed 1,536 MB (VICTORY_FRAMEGEN_RESERVE_MB=n:
+ as before)
+
+Frame generation's state carries estimated_vram_usage_in_bytes, which
+nothing read. It is asked with the options frame generation is switched on
+with (the estimate needs them), and the reserve first uploads leave free of
+the budget is then that and 256 MB, at least 512 MB. Until it has reported
+the reserve is the old 1,536 MB. If the call fails or the field comes back
+0, the reserve adapts instead: +256 MB (to 1,536 MB) on an "out of VRAM"
+answer, -128 MB (to 512 MB) for each minute with frame generation on and
+none. VICTORY_FRAMEGEN_RESERVE_MB set is a fixed reserve as before.
+---
+ crates/victory-gpu/src/resource.rs   | 144 +++++++++++++++++++++++++--
+ crates/victory-gpu/src/streamline.rs |  46 +++++++++
+ 2 files changed, 182 insertions(+), 8 deletions(-)
+
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index 5387af3e..63777430 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -2110,7 +2110,7 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64, neve
+                 free_blocks,
+                 budget,
+                 crate::streamline::framegen_asked(),
+-                framegen_reserve_mb() << 20,
++                framegen_reserve_bytes(),
+                 framegen_floor_mb().map(|mb| mb << 20),
+                 reserve,
+                 small,
+@@ -2179,13 +2179,99 @@ fn first_upload_slack_mb() -> u64 {
+     *MB.get_or_init(|| env_mb("VICTORY_FIRST_UPLOAD_SLACK_MB", 256, 2048))
+ }
+ 
+-/// `VICTORY_FRAMEGEN_RESERVE_MB` (default 1536, 0..=4096): the card memory
+-/// first uploads leave free of the budget while frame generation is asked
+-/// for: DLSS makes its own buffers and logs "out of VRAM" without them.
++/// `VICTORY_FRAMEGEN_RESERVE_MB` (0..=4096) when set: a fixed reserve.
+ #[cfg(windows)]
+-fn framegen_reserve_mb() -> u64 {
+-    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+-    *MB.get_or_init(|| env_mb("VICTORY_FRAMEGEN_RESERVE_MB", 1536, 4096))
++fn framegen_reserve_fixed() -> Option<u64> {
++    static MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
++    *MB.get_or_init(|| std::env::var("VICTORY_FRAMEGEN_RESERVE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|mb| mb.min(4096)))
++}
++
++/// What the old fixed reserve was, 1,536 MB: used until frame generation has
++/// reported what it takes, and the most the fallback adapts up to.
++#[cfg(any(windows, test))]
++const RESERVE_OLD: u64 = 1536 << 20;
++/// The least reserve, whatever is measured or adapted.
++#[cfg(any(windows, test))]
++const RESERVE_MIN: u64 = 512 << 20;
++/// Kept over what frame generation reports it takes (it grows buffers, and
++/// its use comes with the swap chain's).
++#[cfg(any(windows, test))]
++const RESERVE_MARGIN: u64 = 256 << 20;
++
++/// The reserve for a measured use of `measured` bytes: it and the margin, at
++/// least [`RESERVE_MIN`], at most the 4,096 MB the switch allows.
++#[cfg(any(windows, test))]
++fn reserve_measured(measured: u64) -> u64 {
++    measured.saturating_add(RESERVE_MARGIN).clamp(RESERVE_MIN, 4096 << 20)
++}
++
++/// The fallback when frame generation does not say what it takes: a reserve
++/// that grows 256 MB (to the old 1,536 MB) on an "out of VRAM" warning
++/// (`warned`) and shrinks 128 MB (to 512 MB) for each minute without one
++/// (`minute`: a minute passed with frame generation on).
++#[cfg(any(windows, test))]
++fn reserve_adapt_step(current: u64, warned: bool, minute: bool) -> u64 {
++    let next = if warned {
++        current.saturating_add(256 << 20)
++    } else if minute {
++        current.saturating_sub(128 << 20)
++    } else {
++        current
++    };
++    next.clamp(RESERVE_MIN, RESERVE_OLD)
++}
++
++/// The reserve for what frame generation reports (`estimate` as
++/// `streamline::framegen_vram_estimate` gives it: 0 not asked yet,
++/// `u64::MAX` not given, else the bytes) and the fallback's figure
++/// (`adapted`): the measured use and a margin; before the first report the
++/// old 1,536 MB; when none comes, `adapted`.
++#[cfg(any(windows, test))]
++fn reserve_for(estimate: u64, adapted: u64) -> u64 {
++    match estimate {
++        0 => RESERVE_OLD,
++        u64::MAX => adapted.clamp(RESERVE_MIN, RESERVE_OLD),
++        measured => reserve_measured(measured),
++    }
++}
++
++/// The card memory first uploads leave free of the budget while frame
++/// generation is asked for: DLSS makes its own buffers and logs "out of
++/// VRAM" without them. `VICTORY_FRAMEGEN_RESERVE_MB` sets it (0..=4096).
++/// Else what frame generation reports it takes (`estimated_vram_usage_in_bytes`)
++/// and 256 MB, at least 512 MB ([`reserve_for`]), 1,536 MB until it has
++/// reported; if the report never comes, adapted ([`reserve_adapt_step`]).
++#[cfg(windows)]
++pub(crate) fn framegen_reserve_bytes() -> u64 {
++    framegen_reserve_now().0
++}
++
++/// [`framegen_reserve_bytes`] and where it comes from, for the log.
++#[cfg(windows)]
++pub(crate) fn framegen_reserve_now() -> (u64, &'static str) {
++    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++    if let Some(mb) = framegen_reserve_fixed() {
++        return (mb << 20, "fixed by VICTORY_FRAMEGEN_RESERVE_MB");
++    }
++    let estimate = crate::streamline::framegen_vram_estimate();
++    static ADAPTED: AtomicU64 = AtomicU64::new(RESERVE_OLD);
++    static SEEN: AtomicU64 = AtomicU64::new(0);
++    static CLOCK: AtomicU64 = AtomicU64::new(0);
++    if estimate != u64::MAX {
++        return (reserve_for(estimate, 0), if estimate == 0 { "default until it reports" } else { "measured" });
++    }
++    let now = crate::host::now_ms();
++    let warnings = crate::streamline::framegen_out_of_vram();
++    let warned = warnings != SEEN.swap(warnings, Relaxed);
++    let clock = CLOCK.load(Relaxed);
++    // (The minutes count only while frame generation is on.)
++    let minute = crate::streamline::framegen_live_now() && clock != 0 && now.saturating_sub(clock) >= 60_000;
++    if clock == 0 || warned || minute || !crate::streamline::framegen_live_now() {
++        CLOCK.store(now, Relaxed);
++    }
++    let adapted = reserve_adapt_step(ADAPTED.load(Relaxed), warned, minute);
++    ADAPTED.store(adapted, Relaxed);
++    (reserve_for(estimate, adapted), "adapted to its warnings (no estimate from it)")
+ }
+ 
+ /// `VICTORY_SMALL_UPLOAD_KB` (default 512, 0..=8192): a first upload of this
+@@ -2241,7 +2327,7 @@ fn first_upload_cap_now(budget: u64) -> u64 {
+         budget,
+         crate::streamline::framegen_asked(),
+         first_upload_slack_mb() << 20,
+-        framegen_reserve_mb() << 20,
++        framegen_reserve_bytes(),
+         keep_free_bytes(),
+     )
+ }
+@@ -7126,6 +7212,48 @@ float4 lit() : SV_Target { return 1.0; }
+         assert_eq!(targets_seen(last, since, 2400 * MIB, 30_000), (2400 * MIB, 30_000));
+     }
+ 
++    /// The reserve follows what frame generation reports, with the old one
++    /// before it reports, and the fallback adapts within its bounds.
++    #[test]
++    fn the_frame_generation_reserve_follows_its_report() {
++        const MIB: u64 = 1 << 20;
++        // Not reported yet: the old 1,536 MB.
++        assert_eq!(reserve_for(0, 512 * MIB), 1536 * MIB);
++        // Reported 800 MB: 1,056 MB; 100 MB: the 512 MB floor; 9 GB: the 4,096 MB top.
++        assert_eq!(reserve_for(800 * MIB, 0), 1056 * MIB);
++        assert_eq!(reserve_for(100 * MIB, 0), 512 * MIB);
++        assert_eq!(reserve_for(256 * MIB, 0), 512 * MIB);
++        assert_eq!(reserve_for(9000 * MIB, 0), 4096 * MIB);
++        // Never reported (`u64::MAX`): the adapted figure, in 512..=1536.
++        assert_eq!(reserve_for(u64::MAX, 900 * MIB), 900 * MIB);
++        assert_eq!(reserve_for(u64::MAX, 100 * MIB), 512 * MIB);
++        assert_eq!(reserve_for(u64::MAX, 5000 * MIB), 1536 * MIB);
++        // 1,024 MB measured (0.7 to 1.0 GB) is 1,280 MB: under the old 1,536 MB.
++        assert!(reserve_for(1024 * MIB, 0) < RESERVE_OLD);
++    }
++
++    #[test]
++    fn the_adapted_reserve_grows_on_warnings_and_shrinks_by_the_minute() {
++        const MIB: u64 = 1 << 20;
++        // A warning: +256 MB, at most the old 1,536 MB.
++        assert_eq!(reserve_adapt_step(512 * MIB, true, false), 768 * MIB);
++        assert_eq!(reserve_adapt_step(1400 * MIB, true, false), 1536 * MIB);
++        // A quiet minute: -128 MB, at least 512 MB.
++        assert_eq!(reserve_adapt_step(1536 * MIB, false, true), 1408 * MIB);
++        assert_eq!(reserve_adapt_step(540 * MIB, false, true), 512 * MIB);
++        // Nothing: as it was. A warning and a minute together: the warning wins.
++        assert_eq!(reserve_adapt_step(1000 * MIB, false, false), 1000 * MIB);
++        assert_eq!(reserve_adapt_step(1000 * MIB, true, true), 1256 * MIB);
++        // From the old one to the floor takes eight quiet minutes.
++        let mut reserve = RESERVE_OLD;
++        let mut minutes = 0;
++        while reserve > RESERVE_MIN {
++            reserve = reserve_adapt_step(reserve, false, true);
++            minutes += 1;
++        }
++        assert_eq!(minutes, 8);
++    }
++
+     /// Before the targets settle the start-up guess is kept; after, the
+     /// largest they have held and the margin; the switch keeps the old figure.
+     #[test]
+diff --git a/crates/victory-gpu/src/streamline.rs b/crates/victory-gpu/src/streamline.rs
+index 6c9cbd9e..0e939611 100644
+--- a/crates/victory-gpu/src/streamline.rs
++++ b/crates/victory-gpu/src/streamline.rs
+@@ -346,6 +346,31 @@ fn ngx_evaluate_failed(text: &str) {
+     }
+ }
+ static FG_STATUS: AtomicU32 = AtomicU32::new(0);
++/// What DLSS Frame Generation says it takes of the card's memory
++/// (`estimated_vram_usage_in_bytes` of its state, asked with the options it
++/// is switched on with): 0 not asked yet, `u64::MAX` asked and not given
++/// (the call failed or the field came back 0), else the bytes.
++static FG_VRAM: AtomicU64 = AtomicU64::new(0);
++/// "warning: out of VRAM" (39) answers to frame generation's options since the start.
++static FG_OUT_OF_VRAM: AtomicU64 = AtomicU64::new(0);
++/// Whether frame generation is on now (as last set).
++static FG_LIVE: AtomicBool = AtomicBool::new(false);
++
++/// What frame generation's state last said it takes of the card's memory
++/// ([`FG_VRAM`]): 0 not asked yet, `u64::MAX` not given, else the bytes.
++pub(crate) fn framegen_vram_estimate() -> u64 {
++    FG_VRAM.load(Relaxed)
++}
++
++/// How many times frame generation answered "out of VRAM" since the start.
++pub(crate) fn framegen_out_of_vram() -> u64 {
++    FG_OUT_OF_VRAM.load(Relaxed)
++}
++
++/// Whether frame generation is switched on now.
++pub(crate) fn framegen_live_now() -> bool {
++    FG_LIVE.load(Relaxed)
++}
+ /// Presents with frame generation on, and frames it showed, in all.
+ static FG_ON_ALL: AtomicU64 = AtomicU64::new(0);
+ static FG_SHOWN_ALL: AtomicU64 = AtomicU64::new(0);
+@@ -1841,9 +1866,30 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
+         // past its budget. Taken as set: asked again at every present (1,828 times in one
+         // run, after the menu's 3X on a full 12 GB card) it showed no generated frame at all.
+         if code == 39 {
++            FG_OUT_OF_VRAM.fetch_add(1, Relaxed);
+             tracing::warn!(times = generated + 1, "DLSS Frame Generation is on with the card's memory past its budget: frames may come unevenly (the launcher leaves it room when it is on from the start)");
+         }
++        if on
++            && (code == 0 || code == 39)
++            && let Some(get_state) = functions.dlssg_get_state
++        {
++            // What it takes of the card's memory with these options: the
++            // texture queue's reserve for it follows (`resource::framegen_reserve_bytes`).
++            let mut state = abi::DlssgState::default();
++            // SAFETY: a structure to fill, with the options just set.
++            let got = unsafe { get_state(&viewport, &mut state, &options) };
++            if got == 0 && state.estimated_vram_usage_in_bytes > 0 {
++                FG_VRAM.store(state.estimated_vram_usage_in_bytes, Relaxed);
++                tracing::info!(mb = state.estimated_vram_usage_in_bytes >> 20, "DLSS Frame Generation: card memory it takes, as it reports");
++            } else {
++                if FG_VRAM.load(Relaxed) == 0 {
++                    FG_VRAM.store(u64::MAX, Relaxed);
++                }
++                tracing::warn!(code = got, bytes = state.estimated_vram_usage_in_bytes, "DLSS Frame Generation: no estimate of the card memory it takes");
++            }
++        }
+         if code == 0 || code == 39 {
++            FG_LIVE.store(on, Relaxed);
+             calls.framegen_on = on;
+             // What was asked (the driver may give fewer): not set again until that changes.
+             calls.framegen_times = times;

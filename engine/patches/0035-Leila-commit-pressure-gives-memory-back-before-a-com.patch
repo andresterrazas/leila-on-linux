@@ -1,0 +1,939 @@
+From b239337166a44044c7c4fdc2f17db931fc2e1db7 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 17:45:35 +0000
+Subject: [PATCH 035/156] Leila: commit pressure gives memory back before a
+ compile is put off, and a screen pass is not held for past it
+ (VICTORY_COMMIT_RELIEF=0)
+
+When a driver compile would leave commit under its floor (or the driver itself finds no memory, 0x8007000E), the layer first lets go of what it can make again: spare list scratch chunks, texture staging, copies of windows of title memory nothing names, and (on the submitting thread's sweep, which now runs at once) host copies of textures the title fills. Each is bounded by what is short plus a margin, goes behind the submissions running, and is said in the log with its MB. The compile is asked again at once, and a pipeline a draw waits for may go ahead alone over a last resort reserve (VICTORY_COMMIT_LAST_MB, 512 MB, 0 off).
+
+A compile the driver turned down for memory is now a put off, not a refusal recorded for the run, and a put-off pipeline stops waiting its second as soon as memory was let go. VICTORY_COMMIT_RELIEF=0 turns the response off.
+
+The wait for a pass over the screen (up to 10 s) now ends as soon as its compile is put off for memory, and while compiles were put off lately it is capped at the ordinary half-second budget. The pass is dropped for the frame and made on a later one.
+
+Needs the compile-admission patch (memguard.rs, compilemem.rs, the put-off state of pipelines).
+
+Tests: new unit tests in memguard, compilemem and pipeline::make (what is let go and how much, the retry, the cap on the screen pass wait).
+---
+ crates/victory-gpu/src/compilemem.rs       |  70 +++++
+ crates/victory-gpu/src/host.rs             |  13 +-
+ crates/victory-gpu/src/memguard.rs         | 328 +++++++++++++++++++++
+ crates/victory-gpu/src/pipeline/library.rs |  38 ++-
+ crates/victory-gpu/src/pipeline/make.rs    |  93 +++++-
+ crates/victory-gpu/src/resource.rs         |  14 +-
+ crates/victory-gpu/src/shadow.rs           |  67 ++++-
+ crates/victory-gpu/src/texture.rs          |  28 +-
+ 8 files changed, 620 insertions(+), 31 deletions(-)
+
+diff --git a/crates/victory-gpu/src/compilemem.rs b/crates/victory-gpu/src/compilemem.rs
+index 28f78355..c665d71d 100644
+--- a/crates/victory-gpu/src/compilemem.rs
++++ b/crates/victory-gpu/src/compilemem.rs
+@@ -61,6 +61,10 @@ const LINE_MS: u64 = 5_000;
+ /// draw that cannot wait) waits less.
+ const WAIT_WORKER: Duration = Duration::from_secs(10);
+ const WAIT_OTHER: Duration = Duration::from_millis(1000);
++/// After the layer let go of memory for a compile: how often, and how many
++/// times, the figures are looked at again for it to show.
++const SETTLE_POLL: Duration = Duration::from_millis(50);
++const SETTLE_POLLS: u32 = 4;
+ 
+ /// Whether compiles are admitted by memory (`VICTORY_COMPILE_MEMORY`, on).
+ fn on() -> bool {
+@@ -245,6 +249,13 @@ pub(crate) fn begin(name: &str) -> Option<Permit> {
+     let patience = if worker { WAIT_WORKER } else { WAIT_OTHER };
+     let began = Instant::now();
+     let mut waited = false;
++    // Short of commit: the layer lets go of what it can make again before the
++    // compile is put off, once for this compile (`crate::memguard::relieve`),
++    // and the figures are looked at again at once; where that freed something
++    // they are given a moment to show it (what the card may still read goes
++    // behind the submissions running).
++    let mut relieved = false;
++    let mut settle = 0u32;
+     let mut state = g.state.lock().unwrap_or_else(|e| e.into_inner());
+     loop {
+         let figures = crate::memguard::figures_now();
+@@ -257,6 +268,48 @@ pub(crate) fn begin(name: &str) -> Option<Permit> {
+             }
+             return Some(Permit { id });
+         }
++        if verdict == Verdict::Commit {
++            if !relieved {
++                relieved = true;
++                let short = crate::memguard::shortfall(figures, floors, state.running.len(), state.estimator.expected());
++                // (Without the gate's lock: the let go takes others.)
++                drop(state);
++                if crate::memguard::relieve(short) > 0 {
++                    settle = SETTLE_POLLS;
++                }
++                state = g.state.lock().unwrap_or_else(|e| e.into_inner());
++                continue;
++            }
++            if settle > 0 {
++                settle -= 1;
++                state = g.changed.wait_timeout(state, SETTLE_POLL).unwrap_or_else(|e| e.into_inner()).0;
++                continue;
++            }
++            // Still short with the layer's own memory given back, and nothing
++            // else running that would free any: a pipeline a draw waits for
++            // goes ahead alone over a smaller reserve, not never.
++            let last = crate::memguard::last_resort();
++            if state.running.is_empty() && last > 0 && crate::memguard::needed() {
++                let small = crate::memguard::last_resort_floors(state.estimator.expected(), floors, last);
++                let (v, id) = state.try_start(name, figures, small, private, gated, crate::residency::upload_refused());
++                if v == Verdict::Allow {
++                    drop(state);
++                    static SAID: AtomicU64 = AtomicU64::new(0);
++                    let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
++                    if n == 1 || n.is_power_of_two() {
++                        tracing::warn!(
++                            what = name,
++                            so_far = n,
++                            free_commit_mb = figures.map_or(0, |f| f.free_commit >> 20),
++                            floor_mb = floors.commit >> 20,
++                            reserve_mb = small.commit >> 20,
++                            "memory guard: commit is under its floor and nothing more can be released: a pipeline a draw waits for is compiled alone over the last-resort reserve (VICTORY_COMMIT_LAST_MB)"
++                        );
++                    }
++                    return Some(Permit { id });
++                }
++            }
++        }
+         // Under the soft floor of free physical memory a compile waits for
+         // the ones running (there is one: with none it is let start) and is
+         // not put off, if on a pipeline worker. Over the commit floor, with
+@@ -438,6 +491,23 @@ mod tests {
+         assert_eq!(admit(figures(30 * GB, 7 * GB), floors(), 4, GB, false), Verdict::Commit);
+     }
+ 
++    #[test]
++    fn the_last_resort_starts_one_compile_where_the_floor_would_refuse_it() {
++        let f = figures(10 * GB, 3 * GB / 2);
++        let reserve = crate::memguard::last_resort_of(None);
++        let mut s = State::default();
++        assert!(start(&mut s, "a", f, 0).refuses(), "over the 4 GB floor: refused");
++        let small = crate::memguard::last_resort_floors(s.estimator.expected(), floors(), reserve);
++        assert_eq!(s.try_start("a", f, small, 0, true, false).0, Verdict::Allow);
++        assert_eq!(s.running.len(), 1);
++        // Alone: with one running the rule is the same as ever (the gate's
++        // begin only asks the last resort with none running).
++        assert!(s.try_start("b", f, floors(), 0, true, false).0.refuses());
++        // Off (0): the reserve is the floor.
++        let off = crate::memguard::last_resort_floors(GB, floors(), 0);
++        assert!(State::default().try_start("c", f, off, 0, true, false).0.refuses());
++    }
++
+     #[test]
+     fn unknown_figures_and_off_floors_admit() {
+         assert_eq!(admit(None, floors(), 12, 6 * GB, false), Verdict::Allow);
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 42a88a9a..79bc3822 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -443,7 +443,8 @@ fn sweep() {
+     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+     let now = now_ms();
+     let last = LAST.load(Ordering::Relaxed);
+-    if now < last + 1000
++    // (Short of commit, a compile asked for more: not a second later.)
++    if (now < last + 1000 && !crate::memguard::relief_asked())
+         || LAST
+             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+             .is_err()
+@@ -2431,12 +2432,14 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
+ /// since the start.
+ pub(crate) static SPARE_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+ 
+-/// Drops spare scratch chunks kept idle when host memory is pressured.
+-fn trim_spare_chunks() {
++/// Drops spare scratch chunks kept idle when host memory is pressured (no
++/// list holds them; also for the PC's commit running short,
++/// `crate::memguard`, from any thread). The bytes freed.
++pub(crate) fn trim_spare_chunks() -> u64 {
+     let freed: Vec<(Chunk, u64)> = {
+         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+         if spare.kept.is_empty() {
+-            return;
++            return 0;
+         }
+         spare.bytes = 0;
+         spare.low = 0;
+@@ -2449,8 +2452,10 @@ fn trim_spare_chunks() {
+     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
+     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+     drop(freed);
++    bytes
+ }
+ 
++
+ /// What the host keeps for copies in the card's own memory
+ /// ([`crate::shadow::cards`]): three lists of ours and the compare.
+ struct CardWork {
+diff --git a/crates/victory-gpu/src/memguard.rs b/crates/victory-gpu/src/memguard.rs
+index 64a295a0..89bad2d4 100644
+--- a/crates/victory-gpu/src/memguard.rs
++++ b/crates/victory-gpu/src/memguard.rs
+@@ -146,6 +146,23 @@ pub(crate) fn refuse_compile(what: &str, verdict: Verdict, figures: Option<Figur
+         );
+     }
+     DEFERRED.set(true);
++    SHORT_AT.store(crate::host::coarse_ms().max(1), Ordering::Relaxed);
++}
++
++/// When (`crate::host::coarse_ms`) a compile was last put off or refused for
++/// memory (0: none yet).
++static SHORT_AT: AtomicU64 = AtomicU64::new(0);
++
++/// How long after a compile was put off for memory the PC counts as short
++/// for those who wait for pipelines (milliseconds).
++const SHORT_FOR_MS: u64 = 5_000;
++
++/// Whether a compile was put off or refused for the PC's memory lately: a
++/// draw that waits for a pipeline then waits no longer than any other draw
++/// does (`pipeline::make`), as the pipeline is not made by waiting.
++pub(crate) fn short_lately() -> bool {
++    let at = SHORT_AT.load(Ordering::Relaxed);
++    at != 0 && crate::host::coarse_ms() < at.saturating_add(SHORT_FOR_MS)
+ }
+ 
+ /// Whether a compile on this thread was refused by the guard since the last
+@@ -167,6 +184,250 @@ pub(crate) fn refusal() -> windows::core::Error {
+     windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY)
+ }
+ 
++// What the layer gives back when commit runs short.
++//
++// The floors above only say no. Before a compile is put off for commit
++// (or refused by the driver itself for want of memory), the layer lets go
++// of what it holds that can be made again, up to what is short, and the
++// compile is asked again at once, not a second later (run 20:51-20:55 of
++// 28 November: 1,300 draws a frame dropped in the cutscene, frames of 3 to
++// 5 s, with 1 to 3 GB of commit left and the process at 25 GB private; run
++// 21:15: the title screen black with 0.4 to 1.3 GB left). What is let go:
++//
++// - the spare scratch chunks of lists (no list holds them: 127 MB when the
++//   pressure first came, run 20:51);
++// - the staging buffers of textures (system memory the size of the
++//   texture, kept so that an unchanged texture is not uploaded again; 45 to
++//   100 MB in those runs) that no list holds;
++// - the copies of windows of title memory that nothing names (4,300
++//   copies, 3.7 to 4.7 GB of host copies of title memory in all; the sweep
++//   takes the idle ones every second, after 2 to 10 s);
++// - on the submitting thread's next sweep, the host copies of textures the
++//   title fills (2,543 MB when the pressure first came), the longest idle
++//   first, none used in the last second.
++//
++// Every one of them goes by the let go the sweep uses, with its conditions
++// (no list, no slot names it) and behind the submissions running
++// (`host::retire`): nothing the card may still read is freed. Each is
++// bounded by the bytes short (plus a margin), and runs from any thread
++// without waiting for a lock a thread may hold (`try_lock`).
++// `VICTORY_COMMIT_RELIEF=0` leaves all this out.
++
++/// Whether the layer gives memory back when commit runs short
++/// (`VICTORY_COMMIT_RELIEF`, on).
++pub(crate) fn relief_on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var_os("VICTORY_COMMIT_RELIEF").is_none_or(|v| v != "0");
++        tracing::info!(
++            on,
++            "commit pressure: when a driver compile would leave commit under its floor, the layer first lets go of what it can make again (spare list scratch, texture staging, copies of windows of title memory, host copies of textures; at most what is short and a margin) and asks the compile again at once (VICTORY_COMMIT_RELIEF=0 turns it off)"
++        );
++        on
++    })
++}
++
++/// The commit one compile alone may leave free when the full floor cannot be
++/// met even after the layer let go of what it could, for a pipeline a draw
++/// waits for (`VICTORY_COMMIT_LAST_MB`: 512; from 256 to 4096; `0`: no last
++/// resort, the floor stands as it was). Without it a PC with a small page
++/// file and little free commit never made the pipeline of the title screen:
++/// it stayed black (run 21:15, 0.4 to 1.3 GB left, the process at 9 GB).
++pub(crate) fn last_resort_of(mb: Option<&str>) -> u64 {
++    let mb = mb.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(512);
++    if mb == 0 { 0 } else { mb.clamp(256, 4096) << 20 }
++}
++
++/// [`last_resort_of`] for this run.
++pub(crate) fn last_resort() -> u64 {
++    static LAST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *LAST.get_or_init(|| last_resort_of(std::env::var("VICTORY_COMMIT_LAST_MB").ok().as_deref()))
++}
++
++/// The floors for the last resort: what must remain free after the compile
++/// starts is the reserve and what the compile is expected to take (at most
++/// 384 MB of it: the learned figure counts the biggest compiles, and the
++/// compile runs alone). Commit only; the soft floor of memory is not asked.
++pub(crate) fn last_resort_floors(expected: u64, floors: Floors, reserve: u64) -> Floors {
++    Floors { physical: 0, commit: if reserve == 0 { floors.commit } else { reserve + expected.min(384 << 20) } }
++}
++
++/// The bytes short for a compile to start: with `running` compiles expected
++/// to take `expected` each, commit must stay over the floor, so that many
++/// bytes more than `figures` has. 0 where nothing is short or unknown.
++pub(crate) fn shortfall(figures: Option<Figures>, floors: Floors, running: usize, expected: u64) -> u64 {
++    let Some(f) = figures else {
++        return 0;
++    };
++    floors.commit.saturating_add((running as u64).saturating_mul(expected)).saturating_sub(f.free_commit)
++}
++
++/// What is let go for `short` bytes short: the margin on top covers what
++/// other threads take meanwhile; the bound keeps one response from taking
++/// more than the layer holds in one go.
++pub(crate) fn relief_target(short: u64) -> u64 {
++    const MARGIN: u64 = 256 << 20;
++    const MOST: u64 = 8 << 30;
++    short.saturating_add(MARGIN).min(MOST)
++}
++
++/// The least between two responses (milliseconds): a dozen workers refused
++/// together make one.
++const RELIEF_GAP_MS: u64 = 250;
++/// A response that freed less than this is not counted ([`relief_epoch`]).
++const RELIEF_WORTH: u64 = 32 << 20;
++
++static RELIEF_AT: AtomicU64 = AtomicU64::new(0);
++static RELIEF_EPOCH: AtomicU64 = AtomicU64::new(0);
++static RELIEF_TOTAL: AtomicU64 = AtomicU64::new(0);
++/// Bytes of host copies of textures the next sweep is asked to let go (it
++/// runs on the thread that submits, which owns what that takes).
++static TEXTURE_RELIEF: AtomicU64 = AtomicU64::new(0);
++
++/// How many responses let go of something worth it, since the start. A
++/// pipeline that waits to be made again (`pipeline::make`) does not wait
++/// out its pause when it changed.
++pub(crate) fn relief_epoch() -> u64 {
++    RELIEF_EPOCH.load(Ordering::Relaxed)
++}
++
++/// Whether the sweep is asked to let go of host copies of textures now.
++pub(crate) fn relief_asked() -> bool {
++    TEXTURE_RELIEF.load(Ordering::Relaxed) > 0
++}
++
++/// The bytes of host copies of textures asked for (taken: the sweep that
++/// takes them does the let go).
++pub(crate) fn take_texture_relief() -> u64 {
++    TEXTURE_RELIEF.swap(0, Ordering::Relaxed)
++}
++
++/// The sweep let go of host copies of textures for a response asked: `went`
++/// of them, `bytes`.
++pub(crate) fn texture_relief_done(asked: u64, went: u64, bytes: u64) {
++    if bytes > 0 {
++        RELIEF_TOTAL.fetch_add(bytes, Ordering::Relaxed);
++        RELIEF_EPOCH.fetch_add(1, Ordering::Relaxed);
++    }
++    trimmed("host copies of textures the title fills", went, bytes, asked);
++}
++
++/// One trim, said in the log.
++fn trimmed(what: &'static str, count: u64, bytes: u64, asked: u64) {
++    if bytes == 0 && count == 0 {
++        return;
++    }
++    tracing::info!(
++        what,
++        count,
++        freed_mb = bytes >> 20,
++        asked_mb = asked >> 20,
++        free_commit_mb = figures_now().map_or(0, |f| f.free_commit >> 20),
++        total_freed_mb = RELIEF_TOTAL.load(Ordering::Relaxed) >> 20,
++        "commit pressure: released"
++    );
++}
++
++/// The PC's commit is short for a compile that was asked: lets go of what
++/// the layer can make again, `short` bytes and a margin, the biggest and
++/// safest first, and says each in the log. Returns the bytes let go on this
++/// thread (the host copies of textures are the submitting thread's to let
++/// go: asked for, not counted). A response a moment after another returns 0:
++/// the caller looks at the figures again anyway.
++pub(crate) fn relieve(short: u64) -> u64 {
++    if !relief_on() {
++        return 0;
++    }
++    // (0: none yet, however few milliseconds the process has run.)
++    let now = crate::host::coarse_ms().max(1);
++    let last = RELIEF_AT.load(Ordering::Relaxed);
++    if (last != 0 && now < last.saturating_add(RELIEF_GAP_MS))
++        || RELIEF_AT.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err()
++    {
++        return 0;
++    }
++    let asked = relief_target(short);
++    let left = std::cell::Cell::new(asked);
++    let mut total = 0u64;
++    let mut take = |what: &'static str, bytes: u64| {
++        if bytes > 0 {
++            trimmed(what, 0, bytes, asked);
++        }
++        total += bytes;
++        left.set(left.get().saturating_sub(bytes));
++    };
++    take("spare list scratch chunks", crate::host::trim_spare_chunks());
++    if left.get() > 0 {
++        take("texture staging buffers", crate::texture::let_go_pressed());
++    }
++    if left.get() > 0 {
++        take("copies of windows of title memory", crate::shadow::let_go_pressed(left.get()));
++    }
++    let left = left.get();
++    if left > 0 {
++        // The sweep of the thread that submits takes these (at its next
++        // look, which this makes come at once).
++        TEXTURE_RELIEF.fetch_max(left, Ordering::Relaxed);
++    }
++    if total > 0 {
++        RELIEF_TOTAL.fetch_add(total, Ordering::Relaxed);
++    }
++    if total >= RELIEF_WORTH {
++        RELIEF_EPOCH.fetch_add(1, Ordering::Relaxed);
++    }
++    if total == 0 {
++        static NONE: AtomicU64 = AtomicU64::new(0);
++        let n = NONE.fetch_add(1, Ordering::Relaxed) + 1;
++        if n == 1 || n.is_power_of_two() {
++            tracing::info!(so_far = n, asked_mb = asked >> 20, "commit pressure: nothing to release on this thread (host copies of textures are asked of the next sweep)");
++        }
++    }
++    total
++}
++
++thread_local! {
++    /// Set while a pipeline a draw has asked for is made on this thread.
++    static NEEDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// The pipeline made on this thread is one a draw waits for (or not).
++pub(crate) fn set_needed(needed: bool) {
++    NEEDED.set(needed);
++}
++
++/// Whether the pipeline made on this thread is one a draw waits for.
++pub(crate) fn needed() -> bool {
++    NEEDED.get()
++}
++
++/// Compiles the driver itself turned down for memory, since the start.
++static DRIVER_REFUSED: AtomicU64 = AtomicU64::new(0);
++
++/// The driver refused to make a pipeline for want of memory though the guard
++/// had let it start (`error`: its answer): the pipeline is told so to its
++/// maker as put off, not refused for good (it was recorded as refused for
++/// the run: the screen of the title stayed black for the rest of it). True
++/// if it was that.
++pub(crate) fn driver_refused(error: &windows::core::Error, what: &str) -> bool {
++    if error.code() != windows::Win32::Foundation::E_OUTOFMEMORY {
++        return false;
++    }
++    let n = DRIVER_REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
++    if n == 1 || n.is_power_of_two() {
++        let f = figures_now();
++        tracing::warn!(
++            what,
++            so_far = n,
++            free_physical_mb = f.map_or(0, |f| f.free_physical >> 20),
++            free_commit_mb = f.map_or(0, |f| f.free_commit >> 20),
++            "memory guard: the driver itself found no memory for a compile (it is made again later; the process goes on)"
++        );
++    }
++    DEFERRED.set(true);
++    SHORT_AT.store(crate::host::coarse_ms().max(1), Ordering::Relaxed);
++    true
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::{Figures, Floors, Verdict, decide, floors_of};
+@@ -227,6 +488,73 @@ mod tests {
+         assert_eq!(decide(0, figures(40 * GB, 0), commit_only), Verdict::Commit);
+     }
+ 
++    #[test]
++    fn what_is_short_is_the_floor_and_the_running_compiles_less_the_free_commit() {
++        let f = floors();
++        // Free commit of 3 GB, floor 4 GB: 1 GB short for the first compile.
++        assert_eq!(super::shortfall(figures(GB, 3 * GB), f, 0, GB), GB);
++        // Two running, each expected to take 1 GB: 3 GB short.
++        assert_eq!(super::shortfall(figures(GB, 3 * GB), f, 2, GB), 3 * GB);
++        // Nothing short, or nothing known: nothing to let go.
++        assert_eq!(super::shortfall(figures(GB, 40 * GB), f, 2, GB), 0);
++        assert_eq!(super::shortfall(None, f, 2, GB), 0);
++        // It agrees with the verdict: short exactly where the answer is Commit.
++        for free in [0, 3 * GB, 4 * GB - 1, 4 * GB, 7 * GB] {
++            let short = super::shortfall(figures(GB, free), f, 0, GB) > 0;
++            assert_eq!(short, decide(0, figures(GB, free), f) == Verdict::Commit, "free commit {free}");
++        }
++    }
++
++    #[test]
++    fn the_response_is_bounded_by_what_is_short_and_a_margin() {
++        assert_eq!(super::relief_target(0), 256 * MB, "a margin even for a little");
++        assert_eq!(super::relief_target(GB), GB + 256 * MB);
++        assert_eq!(super::relief_target(100 * GB), 8 * GB, "and never more than the bound");
++        assert_eq!(super::relief_target(u64::MAX), 8 * GB, "no wrap");
++    }
++
++    #[test]
++    fn the_last_resort_reserve_has_a_default_and_bounds_and_zero_is_off() {
++        assert_eq!(super::last_resort_of(None), 512 * MB);
++        assert_eq!(super::last_resort_of(Some("many")), 512 * MB);
++        assert_eq!(super::last_resort_of(Some(" 1024 ")), GB);
++        assert_eq!(super::last_resort_of(Some("1")), 256 * MB, "not under the least");
++        assert_eq!(super::last_resort_of(Some("999999")), 4 * GB, "not over the most");
++        assert_eq!(super::last_resort_of(Some("0")), 0);
++        // The floor it makes: the reserve and the compile, the compile counted at most 384 MB.
++        let f = floors();
++        let small = super::last_resort_floors(GB, f, 512 * MB);
++        assert_eq!(small, Floors { physical: 0, commit: 512 * MB + 384 * MB });
++        assert_eq!(super::last_resort_floors(100 * MB, f, 512 * MB).commit, 612 * MB);
++        assert_eq!(super::last_resort_floors(GB, f, 0), Floors { physical: 0, commit: f.commit }, "off: the floor stands");
++        // 1.5 GB left, the case of the black title screen: under the floor, over the last resort.
++        assert_eq!(decide(0, figures(10 * GB, 3 * GB / 2), f), Verdict::Commit);
++        assert_eq!(decide(0, figures(10 * GB, 3 * GB / 2), small), Verdict::Allow);
++        // 0.4 GB left: still not.
++        assert_eq!(decide(0, figures(10 * GB, 400 * MB), small), Verdict::Commit);
++    }
++
++    #[test]
++    fn a_refusal_of_the_driver_for_memory_is_a_put_off_and_another_error_is_not() {
++        super::take_deferred();
++        let other = windows::core::Error::from(windows::Win32::Foundation::E_FAIL);
++        assert!(!super::driver_refused(&other, "a test"));
++        assert!(!super::deferred(), "another error is the pipeline's own, refused for good");
++        assert!(super::driver_refused(&super::refusal(), "a test"));
++        assert!(super::take_deferred(), "out of memory: put off, made again");
++    }
++
++
++    #[test]
++    fn a_pipeline_a_draw_waits_for_is_marked_on_its_thread_only() {
++        assert!(!super::needed());
++        super::set_needed(true);
++        assert!(super::needed());
++        std::thread::spawn(|| assert!(!super::needed())).join().unwrap();
++        super::set_needed(false);
++        assert!(!super::needed());
++    }
++
+     #[test]
+     fn a_compile_refused_for_memory_is_told_to_its_maker_once() {
+         super::take_deferred();
+diff --git a/crates/victory-gpu/src/pipeline/library.rs b/crates/victory-gpu/src/pipeline/library.rs
+index f30efff0..d39585c6 100644
+--- a/crates/victory-gpu/src/pipeline/library.rs
++++ b/crates/victory-gpu/src/pipeline/library.rs
+@@ -580,12 +580,44 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
+     h.finalize().to_hex()[..32].to_owned()
+ }
+ 
++/// `create`, the driver's compile. Where the driver itself finds no memory
++/// for it (the guard let it start: its figures were not short, or a compile
++/// of another process took the memory meanwhile), the layer lets go of what
++/// it can make again (`crate::memguard::relieve`) and the compile is made
++/// once more at once; if it fails again it is told to its maker as put off
++/// (`crate::memguard::driver_refused`), made again later, not recorded as
++/// refused for the run.
++fn create_or_relieve(
++    name: &str,
++    create: &impl Fn() -> windows::core::Result<ID3D12PipelineState>,
++) -> windows::core::Result<ID3D12PipelineState> {
++    let error = match create() {
++        Ok(pso) => return Ok(pso),
++        Err(e) => e,
++    };
++    if !crate::memguard::driver_refused(&error, name) {
++        return Err(error);
++    }
++    crate::residency::allocation_error(&error);
++    let short = crate::memguard::figures_now().map_or(0, |f| {
++        crate::memguard::shortfall(Some(f), crate::memguard::floors(), 0, 0)
++    });
++    if crate::memguard::relieve(short.max(512 << 20)) == 0 {
++        return Err(error);
++    }
++    // The memory is not back until what was let go has been freed.
++    std::thread::sleep(std::time::Duration::from_millis(50));
++    create().inspect_err(|e| {
++        crate::memguard::driver_refused(e, name);
++    })
++}
++
+ /// The pipeline named `name`: loaded from the library by `load` if it is
+ /// there with the same description, else made by `create` and stored.
+ pub(crate) fn pipeline(
+     name: &str,
+     load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+-    create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
++    create: impl Fn() -> windows::core::Result<ID3D12PipelineState>,
+ ) -> windows::core::Result<ID3D12PipelineState> {
+     let wide = HSTRING::from(name);
+     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
+@@ -597,7 +629,7 @@ pub(crate) fn pipeline(
+             return Err(crate::memguard::refusal());
+         };
+         MADE.fetch_add(1, Ordering::Relaxed);
+-        return create();
++        return create_or_relieve(name, &create);
+     };
+     let began = std::time::Instant::now();
+     let loaded = {
+@@ -626,7 +658,7 @@ pub(crate) fn pipeline(
+             return Err(crate::memguard::refusal());
+         };
+         let _call = call("make", name);
+-        create()?
++        create_or_relieve(name, &create)?
+     };
+     MADE.fetch_add(1, Ordering::Relaxed);
+     crate::host::trail(|| {
+diff --git a/crates/victory-gpu/src/pipeline/make.rs b/crates/victory-gpu/src/pipeline/make.rs
+index e51516cc..01a99529 100644
+--- a/crates/victory-gpu/src/pipeline/make.rs
++++ b/crates/victory-gpu/src/pipeline/make.rs
+@@ -67,6 +67,10 @@ pub(crate) struct Pending {
+     /// Until when (`crate::host::now_ms`) a compile put off for the PC's low
+     /// memory is not tried again.
+     retry_at: AtomicU64,
++    /// What [`crate::memguard::relief_epoch`] was when it was put off: when
++    /// the layer has let go of memory since, the pause is over (the memory
++    /// it waited for may be there).
++    retry_epoch: AtomicU64,
+ }
+ 
+ /// Dispatches dropped because their resolve was still being made
+@@ -203,6 +207,7 @@ impl Pending {
+             used: AtomicBool::new(false),
+             building: Mutex::new(()),
+             retry_at: AtomicU64::new(0),
++            retry_epoch: AtomicU64::new(0),
+         }
+     }
+ 
+@@ -224,9 +229,14 @@ impl Pending {
+             let _one = self.building.lock().unwrap_or_else(|e| e.into_inner());
+             if self.made.get().is_none() {
+                 crate::memguard::take_deferred();
++                // (One a draw asked for may be compiled over a smaller reserve
++                // of commit than a speculative one: `compilemem`.)
++                crate::memguard::set_needed(self.used.load(Ordering::Relaxed));
+                 // A failed translation must complete this queue entry and wake its waiters:
+                 // a panic left `made` empty for ever and the worker thread gone with it.
+-                let (built, deferred) = match catch_unwind(AssertUnwindSafe(build)) {
++                let built = catch_unwind(AssertUnwindSafe(build));
++                crate::memguard::set_needed(false);
++                let (built, deferred) = match built {
+                     Ok(pipeline) => (pipeline, crate::memguard::take_deferred()),
+                     Err(_) => {
+                         tracing::warn!(shaders = ?self.shaders, "host pipeline build panicked");
+@@ -264,6 +274,15 @@ impl Pending {
+     /// Whether a compile the memory guard put off waits for its time to be
+     /// tried again.
+     fn retry_waits(&self) -> bool {
++        let at = self.retry_at.load(Ordering::Relaxed);
++        at != 0
++            && crate::host::now_ms() < at
++            && crate::memguard::relief_epoch() == self.retry_epoch.load(Ordering::Relaxed)
++    }
++
++    /// Whether the compile was put off for the PC's low memory and its pause
++    /// has not ended: waiting for it is for nothing.
++    fn put_off(&self) -> bool {
+         let at = self.retry_at.load(Ordering::Relaxed);
+         at != 0 && crate::host::now_ms() < at
+     }
+@@ -277,9 +296,10 @@ impl Pending {
+             tracing::warn!(
+                 shaders = ?self.shaders,
+                 so_far = n,
+-                "host pipeline not made: the PC is short of memory (memory guard); it is tried again {RETRY_AFTER_MS} ms later, its draws are dropped until then"
++                "host pipeline not made: the PC is short of memory (memory guard); it is tried again {RETRY_AFTER_MS} ms later, or as soon as the layer has let go of memory, its draws are dropped until then"
+             );
+         }
++        self.retry_epoch.store(crate::memguard::relief_epoch(), Ordering::Relaxed);
+         self.retry_at.store(crate::host::now_ms() + RETRY_AFTER_MS, Ordering::Relaxed);
+         self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+     }
+@@ -439,7 +459,11 @@ fn shared_budget() -> bool {
+ /// Waits for `p` while frame `frame` has budget left.
+ fn wait(p: &Pending, frame: u64) {
+     let screen = p.screen && screens_first();
+-    let budget = if screen { screen_budget() } else { wait_budget() };
++    // A pass over the screen is waited for for seconds (it must not be left
++    // out), but not where the PC is short of memory: waiting does not make a
++    // pipeline the guard or the driver turned down, so it waits as any draw
++    // does, and the pass is dropped for the frame and made on a later one.
++    let budget = if screen && !crate::memguard::short_lately() { screen_budget() } else { wait_budget() };
+     if budget.is_zero() {
+         return;
+     }
+@@ -465,8 +489,12 @@ fn wait(p: &Pending, frame: u64) {
+     let started = Instant::now();
+     let (lock, done) = &DONE;
+     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+-    while p.made.get().is_none() {
+-        let rest = left.saturating_sub(started.elapsed());
++    while p.made.get().is_none() && !p.put_off() {
++        let mut rest = left.saturating_sub(started.elapsed());
++        // Put off for memory while it waits: no more than the others wait.
++        if screen && crate::memguard::short_lately() {
++            rest = rest.min(wait_budget().saturating_sub(started.elapsed()));
++        }
+         if rest.is_zero() {
+             break;
+         }
+@@ -849,6 +877,61 @@ mod tests {
+         assert!(matches!(p.made.get(), Some(None)), "now recorded (here: the host had no pipeline for no shaders)");
+     }
+ 
++    /// The driver itself finding no memory for a compile the guard let start
++    /// is a put off too, not a refusal recorded for the run (the title screen
++    /// stayed black), and the pause ends when the layer let go of memory.
++    #[test]
++    fn a_compile_the_driver_refused_for_memory_is_made_again_and_waits_only_until_memory_is_let_go() {
++        let p = Arc::new(Pending::new(Vec::new(), None));
++        p.used.store(true, Ordering::Relaxed);
++        p.queue_state.store(MAKING, Ordering::Relaxed);
++        let mut needed = false;
++        p.make_with(|| {
++            needed = crate::memguard::needed();
++            assert!(crate::memguard::driver_refused(&crate::memguard::refusal(), "a test"));
++            None
++        });
++        assert!(needed, "a pipeline a draw asked for says so to the gate");
++        assert!(!crate::memguard::needed(), "and only while it is made");
++        assert!(p.made.get().is_none(), "not recorded as refused");
++        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
++        assert!(p.retry_waits());
++        // The layer let go of memory since it was put off (the count moved on).
++        p.retry_epoch.store(crate::memguard::relief_epoch().wrapping_add(1), Ordering::Relaxed);
++        assert!(!p.retry_waits(), "no need to wait out the pause");
++        start(&p, REQUESTED);
++        assert_ne!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED, "the next ask queues it");
++    }
++
++    /// A pass over the screen is waited for for seconds, but not once the
++    /// compile it waits for was put off for memory: the wait ends then, the
++    /// pass is dropped for the frame, and the pipeline is made on a later one
++    /// (run 21:31: a freeze of 10 s in focus mode, the pipeline never made).
++    #[test]
++    fn the_wait_for_a_pass_over_the_screen_ends_when_its_compile_is_put_off_for_memory() {
++        let mut pending = Pending::new(Vec::new(), None);
++        pending.screen = true;
++        let p = Arc::new(pending);
++        p.queue_state.store(MAKING, Ordering::Relaxed);
++        let maker = {
++            let p = Arc::clone(&p);
++            std::thread::spawn(move || {
++                std::thread::sleep(Duration::from_millis(100));
++                p.make_with(|| {
++                    crate::memguard::refuse_compile("a test", crate::memguard::Verdict::Commit, None);
++                    None
++                });
++            })
++        };
++        let began = Instant::now();
++        wait(&p, 987_654_321);
++        maker.join().unwrap();
++        assert!(began.elapsed() < Duration::from_secs(3), "not the 10 s of a pass over the screen: {:?}", began.elapsed());
++        assert!(p.made.get().is_none(), "dropped for the frame, not recorded as refused");
++        assert!(crate::memguard::short_lately());
++        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED, "made again on a later frame");
++    }
++
+     /// A panic after a compile was put off on the thread is a failure of its
+     /// own, recorded, not a pause.
+     #[test]
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index a4dd846d..2aa8ee4b 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -2434,6 +2434,9 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
+ pub(crate) fn let_go_idle() {
+     use std::sync::atomic::Ordering::Relaxed;
+     const IDLE_FRAMES: u64 = 4;
++    // The PC's commit ran short (`crate::memguard`): how many bytes of host
++    // copies are asked for, taken whatever the switch below says.
++    let relief = crate::memguard::take_texture_relief();
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
+         return;
+@@ -2457,6 +2460,12 @@ pub(crate) fn let_go_idle() {
+         Some([budget, used, ..]) if keep => crate::host::vram_keep_below(budget, weighed(budget, used), room_line(budget)),
+         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
+     };
++    // Short of commit: the ones idle for a second and a half go, the longest
++    // idle first, until the bytes asked for have (a host copy is made again
++    // by its next use). Not below a second: a thread that asked for a copy
++    // and has not recorded its use is protected by that time alone.
++    let slot_idle_ms = idle_ms;
++    let (idle_ms, most) = if relief > 0 { (idle_ms.clamp(1_000, 1_500), most.min(relief)) } else { (idle_ms, most) };
+     // For the trail (`crate::host::trail`): how many went, their bytes,
+     // and the first one.
+     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+@@ -2552,7 +2561,10 @@ pub(crate) fn let_go_idle() {
+     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+     // Memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
+     // GPL-3.0): `VICTORY_SLOT_EVICT=1`; without it, nothing.
+-    slot_evict(memory, idle_ms, IDLE_FRAMES);
++    slot_evict(memory, slot_idle_ms, IDLE_FRAMES);
++    if relief > 0 {
++        crate::memguard::texture_relief_done(relief, went, bytes);
++    }
+     if went > 0 {
+         crate::host::trail(|| {
+             format!(
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index e76291e1..a0e1da02 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -3408,26 +3408,68 @@ pub(crate) fn window_use() -> [u64; 8] {
+ /// The next read of that memory makes a new copy and copies the window
+ /// again. Called before a submission starts, by the thread that submits.
+ pub(crate) fn let_go_idle() {
+-    const IDLE_FRAMES: u64 = 4;
++    let map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
++    if map.is_empty() {
++        return;
++    }
++    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
++    let_go_from(map, idle_ms, 4, u64::MAX);
++}
++
++/// [`let_go_idle`] for the PC's commit running short (`crate::memguard`),
++/// from any thread: the copies nothing names and nothing asked for in 250 ms
++/// and one frame go, the longest idle first, until `most` bytes have gone
++/// (the last one may go over). The table is not waited for: a thread that
++/// holds it is left alone. Freed as any let go is, behind the submissions
++/// running ([`crate::host::retire`]): what the card may still read stays.
++/// The bytes let go.
++pub(crate) fn let_go_pressed(most: u64) -> u64 {
++    let Ok(map) = LOOSE.try_write() else {
++        return 0;
++    };
++    if map.is_empty() {
++        return 0;
++    }
++    let_go_from(map, 250, 1, most)
++}
++
++/// What [`let_go_idle`] and [`let_go_pressed`] share, with the table held
++/// from the look to the removal (`loose` hands a copy out under the same
++/// lock, so none is handed out in between): the bytes let go.
++fn let_go_from(
++    mut map: std::sync::RwLockWriteGuard<'_, BTreeMap<(u64, u64), Arc<Shadow>>>,
++    idle_ms: u64,
++    idle_frames: u64,
++    most: u64,
++) -> u64 {
+     let gone: Vec<Arc<Shadow>> = {
+-        // Held from the look to the removal: `loose` hands a copy out
+-        // under the same lock, so none is handed out in between.
+-        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+-        if map.is_empty() {
+-            return;
+-        }
+-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+-        let idle: Vec<(u64, u64)> = map
++        let mut idle: Vec<((u64, u64), u64)> = map
+             .iter()
+             .filter(|(_, s)| {
+                 Arc::strong_count(s) == 1
+-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
++                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, idle_frames)
+                     && crate::host::references(&s.buffer) == 1
+             })
+-            .map(|(key, _)| *key)
++            .map(|(key, s)| (*key, s.used.load(Ordering::Relaxed)))
+             .collect();
+-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
++        if most != u64::MAX {
++            // The longest idle first (the moment is the frame, then the tenth).
++            idle.sort_unstable_by_key(|&(_, used)| used);
++        }
++        let mut bytes = 0u64;
++        let mut gone = Vec::new();
++        for (key, _) in idle {
++            if bytes >= most {
++                break;
++            }
++            if let Some(s) = map.remove(&key) {
++                bytes += s.len;
++                gone.push(s);
++            }
++        }
++        gone
+     };
++    let total: u64 = gone.iter().map(|s| s.len).sum();
+     if !gone.is_empty() {
+         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
+         crate::host::trail(|| {
+@@ -3441,6 +3483,7 @@ pub(crate) fn let_go_idle() {
+         // submission is running after all.
+         crate::host::retire(shadow);
+     }
++    total
+ }
+ 
+ /// For the memory line: host copies alive and their bytes, of them the
+diff --git a/crates/victory-gpu/src/texture.rs b/crates/victory-gpu/src/texture.rs
+index 301b0455..7334f7e8 100644
+--- a/crates/victory-gpu/src/texture.rs
++++ b/crates/victory-gpu/src/texture.rs
+@@ -536,23 +536,38 @@ pub(crate) fn let_go() -> [u64; 2] {
+ /// texture makes a staging buffer anew, detiles and uploads once more.
+ /// Called before a submission starts, by the thread that submits.
+ pub(crate) fn let_go_idle() {
+-    use std::sync::atomic::Ordering::Relaxed;
+-    const IDLE_FRAMES: u64 = 4;
+     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
++    let idle_ms = crate::host::ram_idle_ms(crate::residency::headroom());
++    let_go_in(&mut map, idle_ms, 4);
++}
++
++/// [`let_go_idle`] for the PC's commit running short (`crate::memguard`),
++/// from any thread: what no list holds and nothing used for 250 ms and one
++/// frame goes, whatever the PC's memory says. The table is not waited for
++/// (a thread that holds it is left alone). The bytes let go.
++pub(crate) fn let_go_pressed() -> u64 {
++    let Ok(mut map) = STAGING.try_lock() else {
++        return 0;
++    };
++    let_go_in(&mut map, 250, 1)
++}
++
++/// What [`let_go_idle`] and [`let_go_pressed`] share: the bytes let go.
++fn let_go_in(map: &mut Option<HashMap<usize, Arc<Staging>>>, idle_ms: u64, idle_frames: u64) -> u64 {
++    use std::sync::atomic::Ordering::Relaxed;
+     let Some(map) = map.as_mut() else {
+-        return;
++        return 0;
+     };
+     if map.is_empty() {
+-        return;
++        return 0;
+     }
+-    let idle_ms = crate::host::ram_idle_ms(crate::residency::headroom());
+     // A list that recorded an upload or a check holds the staging until it
+     // is reset: one only the table holds is named by no list, recorded or
+     // running.
+     let (mut went, mut bytes) = (0u64, 0u64);
+     map.retain(|_, s| {
+         let keep = Arc::strong_count(s) > 1
+-            || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
++            || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, idle_frames);
+         if !keep {
+             LET_GO[0].fetch_add(1, Relaxed);
+             LET_GO[1].fetch_add(s.bytes, Relaxed);
+@@ -564,6 +579,7 @@ pub(crate) fn let_go_idle() {
+     if went > 0 {
+         crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
+     }
++    bytes
+ }
+ 
+ /// Textures the host GPU wrote by a copy or resolve: their contents are on

@@ -1,0 +1,141 @@
+From 5ac57e76b254b51fe51c27ad6fc7302e1ee596c4 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 00:54:09 +0000
+Subject: [PATCH 082/156] Leila: the mod menu does nothing while the title is
+ told it can reach the internet (single player only)
+
+The networking layer's connectivity hint is now one function. online() says whether that hint gives internet access (level 3 or above), and it never does here. run.rs gives the menu that answer when the menu starts. While it is true, the menu does nothing it is asked: the line says "not done: the game may be online (single player only)", never wanted is switched off and a teleport in progress is dropped.
+
+Tests: the title is never told it is online; nothing is done while online, and what the menu keeps up stops.
+---
+ apps/victory/src/run.rs                       |  2 +
+ crates/victory-hle/src/modules/xnetworking.rs | 24 +++++++++++-
+ crates/victory-loader/src/leila_actions.rs    | 39 +++++++++++++++++++
+ 3 files changed, 64 insertions(+), 1 deletion(-)
+
+diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
+index dee1918f..8dcddd23 100644
+--- a/apps/victory/src/run.rs
++++ b/apps/victory/src/run.rs
+@@ -358,6 +358,8 @@ pub fn run(
+     // hooked, the menu lent a way to queue them for the game's thread.
+     #[cfg(windows)]
+     if execute && victory_loader::leila_actions::wanted() {
++        // Single player only: the menu does nothing while the title is told it can reach the internet.
++        victory_loader::leila_actions::set_online(victory_hle::modules::xnetworking::online());
+         // SAFETY: the image stays mapped and nothing of it has run yet.
+         match unsafe { victory_loader::leila_actions::start(image.base(), image.info()) } {
+             Ok(said) => {
+diff --git a/crates/victory-hle/src/modules/xnetworking.rs b/crates/victory-hle/src/modules/xnetworking.rs
+index 01bc552a..582ae256 100644
+--- a/crates/victory-hle/src/modules/xnetworking.rs
++++ b/crates/victory-hle/src/modules/xnetworking.rs
+@@ -140,7 +140,23 @@ extern "system" fn verify_certificate(
+ }
+ 
+ extern "system" fn connectivity_hint(_: This, out: *mut ConnectivityHint) -> HRESULT {
+-    put(out, OFFLINE)
++    put(out, connectivity())
++}
++
++/// The connectivity hint this layer gives the title.
++fn connectivity() -> ConnectivityHint {
++    OFFLINE
++}
++
++/// `XNetworkingConnectivityLevelHint::InternetAccess`; constrained internet
++/// access (4) is above it.
++const INTERNET_ACCESS: u32 = 3;
++
++/// Whether the title is told it can reach the internet, and so may start an
++/// online session. Never here (an offline console); Leila's mod menu does
++/// nothing while it would be (single player only).
++pub fn online() -> bool {
++    connectivity().level >= INTERNET_ACCESS
+ }
+ 
+ /// The hint and preferred port never change offline, so callbacks never run.
+@@ -183,6 +199,12 @@ mod tests {
+     use super::*;
+     use crate::modules::xgameruntime::{S_OK, method};
+ 
++    #[test]
++    fn the_title_is_never_told_it_is_online() {
++        assert!(!online());
++        assert!(connectivity().level < INTERNET_ACCESS);
++    }
++
+     fn block() -> AsyncBlock {
+         AsyncBlock {
+             queue: std::ptr::null(),
+diff --git a/crates/victory-loader/src/leila_actions.rs b/crates/victory-loader/src/leila_actions.rs
+index fcfa6d94..a7423690 100644
+--- a/crates/victory-loader/src/leila_actions.rs
++++ b/crates/victory-loader/src/leila_actions.rs
+@@ -501,6 +501,8 @@ static QUEUE: std::sync::Mutex<std::collections::VecDeque<Action>> = std::sync::
+ static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+ static BROKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+ static NEVER_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++/// The console layer tells the title it can reach the internet: the menu does nothing (single player only).
++static ONLINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+ static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+ static TICKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+ static INFO: std::sync::Mutex<Option<Info>> = std::sync::Mutex::new(None);
+@@ -888,6 +890,9 @@ impl Game {
+     unsafe fn work(&self) {
+         use std::sync::atomic::Ordering::Relaxed;
+         let asked: Vec<Action> = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
++        if refused(&asked) {
++            return;
++        }
+         for action in asked {
+             // SAFETY: forwarded from this function's contract.
+             let said = match unsafe { self.perform(action) } {
+@@ -929,6 +934,27 @@ impl Game {
+     }
+ }
+ 
++/// Single player only: while [`ONLINE`], nothing asked is done and nothing the menu keeps up runs; the
++/// menu says why. Whether that is so.
++fn refused(asked: &[Action]) -> bool {
++    use std::sync::atomic::Ordering::Relaxed;
++    if !ONLINE.load(Relaxed) {
++        return false;
++    }
++    NEVER_WANTED.store(false, Relaxed);
++    *WARP.lock().unwrap_or_else(|e| e.into_inner()) = None;
++    if !asked.is_empty() {
++        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = "not done: the game may be online (single player only)".into();
++    }
++    true
++}
++
++/// Tells the menu whether the console layer gives the title an internet connection; while it does, the
++/// menu does nothing.
++pub fn set_online(online: bool) {
++    ONLINE.store(online, std::sync::atomic::Ordering::Relaxed);
++}
++
+ /// Whether the title's thread has something of ours to do this frame.
+ fn work_waits(frame: u64) -> bool {
+     use std::sync::atomic::Ordering::Relaxed;
+@@ -1038,6 +1064,19 @@ mod tests {
+         assert_eq!(joaat("SNOW"), 0xefb6eff6);
+     }
+ 
++    #[test]
++    fn nothing_is_done_while_online() {
++        use std::sync::atomic::Ordering::Relaxed;
++        assert!(!refused(&[Action::Heal]), "offline: done");
++        set_online(true);
++        NEVER_WANTED.store(true, Relaxed);
++        assert!(refused(&[Action::Heal]));
++        assert!(!NEVER_WANTED.load(Relaxed), "what the menu keeps up stops");
++        assert!(last().contains("single player"));
++        set_online(false);
++        assert!(!refused(&[]));
++    }
++
+     #[test]
+     fn patterns_read_and_find() {
+         for place in PLACES {

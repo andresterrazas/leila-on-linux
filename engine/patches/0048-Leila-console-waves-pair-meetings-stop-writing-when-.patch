@@ -1,0 +1,1343 @@
+From c4e58dbbc5f8a0b4bcd8f722f406771501f06818 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 17:45:36 +0000
+Subject: [PATCH 048/156] Leila: console waves' pair meetings stop writing when
+ they run out, and do not wait for a half that left
+
+What was wrong: a console wave64 program of a group of several console waves runs each console wave as two host waves that meet on their own (with_pair_meetings). The wait is bounded (MEETING_POLLS, 4096), and a half whose wait ran out went on with the other half's values from an older meeting, computed from them and stored the result. Now (lower/pair.rs, meet_pair, which Lower::meet calls for the pair form):
+
+- a half whose polls run out while the other still runs notes its program in a root UAV (SLOT_PAIR_MISSES, 251; entries by program_key, an FNV-1a of the container), marks its console wave and leaves the program, the whole host wave together; a half that finds its partner marked leaves too. That group's output is missing for the frame, never stale;
+- each console wave counts the lanes of each half that have left the program (at its end, and at the loop limit's exit); a half with all 32 gone is not waited for, and what it would have given an exchange (a lane mask, a lane read) reads 0, as the console gives for lanes that have left. Whether the other half was met is decided at the meeting, not after it, so a half that left right after the meeting still gives what it wrote;
+- both only where pair_safe: not in a dispatch counted in threads, whose lanes past the count leave before the counts exist (those keep the old carry-on).
+
+The layer reads the note buffer back (pairmiss.rs, bound by draw.rs, kept a root descriptor by pipeline/host.rs) and says "pair exchanges that ran out: N this frame, by program hash" in the log, once a frame, only when there are any. VICTORY_WAVE_PAIR=0 leaves the pair form out and VICTORY_WAVE_PAIR_NOT=<hash,...> keeps the named programs out of it (victory-shader now depends on blake3, which Cargo.lock already holds).
+
+Where the form is used: widen takes groups of several console waves only where the pair form is allowed. The form is also tried, last of all, for a program of several console waves that no other form translated: after paired Wave64 (patch 0008, the last form it tries) has failed too, so every program that translates without it comes out as it did.
+
+Tests (card; every thread compared with a reference): the OR in a lane branch, a lane count in a lane branch, a loop whose trip count differs by lane, halves that left first (groups of 128 and 192); a pair that really runs out (an upper half spinning past the lower half's polls) stores nothing and notes its program; programs another form takes translate byte for byte the same with the form on and off; a counted dispatch has no note UAV. The test host got Root::Uav to bind and read back the note buffer.
+---
+ Cargo.lock                                    |   1 +
+ crates/victory-gpu/src/draw.rs                |  14 +
+ crates/victory-gpu/src/lib.rs                 |   2 +
+ crates/victory-gpu/src/pairmiss.rs            | 113 +++++
+ crates/victory-gpu/src/pipeline.rs            |   5 +
+ crates/victory-gpu/src/pipeline/host.rs       |   2 +-
+ crates/victory-shader/Cargo.toml              |   1 +
+ crates/victory-shader/src/emit/host.rs        |  29 +-
+ crates/victory-shader/src/emit/lower.rs       |  97 ++---
+ crates/victory-shader/src/emit/lower/pair.rs  | 317 ++++++++++++++
+ crates/victory-shader/src/emit/mod.rs         |  44 +-
+ crates/victory-shader/src/emit/shader.rs      |  19 +
+ .../victory-shader/src/emit/wave64_tests.rs   | 395 ++++++++++++++++++
+ 13 files changed, 980 insertions(+), 59 deletions(-)
+ create mode 100644 crates/victory-gpu/src/pairmiss.rs
+ create mode 100644 crates/victory-shader/src/emit/lower/pair.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 9a656d8b..e2b279a0 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -740,6 +740,7 @@ dependencies = [
+ name = "victory-shader"
+ version = "0.1.0"
+ dependencies = [
++ "blake3",
+  "thiserror",
+  "windows",
+  "windows-sys",
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 6ea47816..82a58ffe 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -2264,6 +2264,20 @@ impl State {
+                 }
+             }
+             for &(slot, param) in &stage.root_uavs {
++                if slot == victory_shader::emit::SLOT_PAIR_MISSES {
++                    // Ours: where a console wave's halves note a meeting that ran out.
++                    if let Some(gpu) = crate::pairmiss::address() {
++                        // SAFETY: an open list; the buffer lives as long as the process.
++                        unsafe {
++                            if compute {
++                                l.SetComputeRootUnorderedAccessView(param, gpu);
++                            } else {
++                                l.SetGraphicsRootUnorderedAccessView(param, gpu);
++                            }
++                        }
++                    }
++                    continue;
++                }
+                 if slot == victory_shader::emit::SLOT_FAULTS {
+                     // Ours: where shaders note the pages they found empty.
+                     if let Some(m) = &memory {
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index 09c6db58..fdc1ff7e 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -98,6 +98,8 @@ pub mod shader_cache;
+ #[cfg(windows)]
+ mod memory;
+ #[cfg(windows)]
++mod pairmiss;
++#[cfg(windows)]
+ mod shadow;
+ #[cfg(windows)]
+ mod tiles;
+diff --git a/crates/victory-gpu/src/pairmiss.rs b/crates/victory-gpu/src/pairmiss.rs
+new file mode 100644
+index 00000000..622318d3
+--- /dev/null
++++ b/crates/victory-gpu/src/pairmiss.rs
+@@ -0,0 +1,113 @@
++//! Console wave64 programs on a card of 32-lane waves: the meetings of a
++//! console wave's two halves that ran out (`victory_shader`'s
++//! `emit/lower/pair.rs`).
++//!
++//! Each console wave runs as two host waves, which wait for each other where
++//! the program needs the other half. The wait is bounded: a half that waits
++//! its bound gives up, and the pair leaves the program without storing more:
++//! that group's output is missing for the frame, never stale. Such a half notes its program in a small
++//! buffer (the root UAV `SLOT_PAIR_MISSES`), which is read here once a frame
++//! and named in the log by the programs' hashes, so that a wrong picture can
++//! be tied to it at once and the bound tuned from a run. Nothing is written
++//! there while every meeting is met.
++
++use std::collections::HashMap;
++use std::sync::Mutex;
++
++use victory_shader::emit::{PAIR_MISS_ENTRIES, program_key};
++use windows::Win32::Graphics::Direct3D12::*;
++
++use crate::host::host;
++
++struct Misses {
++    _buffer: ID3D12Resource,
++    data: *mut u32,
++    gpu: u64,
++    /// The frame the notes were last read in.
++    frame: u64,
++    /// Program key -> the hash the log names the program by.
++    names: HashMap<u32, String>,
++}
++
++// SAFETY: the mapping is of a buffer the struct owns; all access is under
++// the mutex.
++unsafe impl Send for Misses {}
++
++static MISSES: Mutex<Option<Misses>> = Mutex::new(None);
++
++fn made(slot: &mut Option<Misses>) -> Option<&mut Misses> {
++    if slot.is_none() {
++        let bytes = u64::from(PAIR_MISS_ENTRIES) * 8;
++        let (buffer, data) = host()?.shared_buffer(bytes)?;
++        crate::host::name(&buffer, || "pair exchanges that ran out".to_owned());
++        // SAFETY: a fresh mapping of that many bytes.
++        unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
++        // SAFETY: a live buffer.
++        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
++        *slot = Some(Misses {
++            _buffer: buffer,
++            data: data.cast::<u32>(),
++            gpu,
++            frame: u64::MAX,
++            names: HashMap::new(),
++        });
++    }
++    slot.as_mut()
++}
++
++/// A translated program whose meetings can run out: the key it notes itself
++/// by, and the hash the log names it by.
++pub(crate) fn name(container: &[u8], hash: &str) {
++    let mut guard = MISSES.lock().unwrap_or_else(|e| e.into_inner());
++    if let Some(m) = made(&mut guard) {
++        m.names.insert(program_key(container), hash.to_owned());
++    }
++}
++
++/// The buffer's GPU address, for a draw or dispatch whose shader binds it.
++/// The first call of a frame reads the notes made since the one before.
++pub(crate) fn address() -> Option<u64> {
++    let mut guard = MISSES.lock().unwrap_or_else(|e| e.into_inner());
++    let m = made(&mut guard)?;
++    let frame = crate::frame::current();
++    if m.frame != frame {
++        m.frame = frame;
++        m.take();
++    }
++    Some(m.gpu)
++}
++
++impl Misses {
++    /// The notes since the last read, logged by program, and cleared. (A note
++    /// the card adds while this runs may be lost: the line is a count to
++    /// tune by, not an exact one.)
++    fn take(&mut self) {
++        let mut total = 0u64;
++        let mut by: Vec<(String, u32)> = Vec::new();
++        for e in 0..PAIR_MISS_ENTRIES as usize {
++            // SAFETY: inside the mapping; the card may be writing.
++            let (key, count) = unsafe { (self.data.add(2 * e).read_volatile(), self.data.add(2 * e + 1)) };
++            // SAFETY: as above.
++            let n = unsafe { count.read_volatile() };
++            if n == 0 {
++                continue;
++            }
++            // SAFETY: as above.
++            unsafe { count.write_volatile(0) };
++            total += u64::from(n);
++            let name = self.names.get(&key).cloned().unwrap_or_else(|| format!("key {key:08x}"));
++            by.push((name, n));
++        }
++        if total == 0 {
++            return;
++        }
++        by.sort_unstable_by_key(|x| std::cmp::Reverse(x.1));
++        let list: Vec<String> = by.iter().map(|(h, n)| format!("{h} x{n}")).collect();
++        tracing::warn!(
++            total,
++            programs = by.len(),
++            "pair exchanges that ran out: {total} this frame, by program hash: {} (waves of console programs on a 32-lane card that waited their bound for the other half while it was still running; their groups left the program without storing more, so that output is missing for the frame, never stale; a program that stays in this line has halves that meet a different number of times: VICTORY_WAVE_PAIR_NOT=<hash> keeps it out of the form)",
++            list.join(", ")
++        );
++    }
++}
+diff --git a/crates/victory-gpu/src/pipeline.rs b/crates/victory-gpu/src/pipeline.rs
+index 7114e70e..2be3f65c 100644
+--- a/crates/victory-gpu/src/pipeline.rs
++++ b/crates/victory-gpu/src/pipeline.rs
+@@ -169,6 +169,11 @@ impl Shader {
+                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                     KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                 }
++                if let Ok(t) = &done
++                    && t.host.root_uavs.contains(&victory_shader::emit::SLOT_PAIR_MISSES)
++                {
++                    crate::pairmiss::name(&self.container, &self.hash);
++                }
+                 match &done {
+                     Ok(t) => tracing::info!(
+                         stage = self.stage,
+diff --git a/crates/victory-gpu/src/pipeline/host.rs b/crates/victory-gpu/src/pipeline/host.rs
+index 15ff28c4..8f7822fc 100644
+--- a/crates/victory-gpu/src/pipeline/host.rs
++++ b/crates/victory-gpu/src/pipeline/host.rs
+@@ -521,7 +521,7 @@ impl HostPipeline {
+                     // table of strides, the directory of title memory by
+                     // address and its fault notes.
+                     let ours = if uav {
+-                        slot == victory_shader::emit::SLOT_FAULTS
++                        slot == victory_shader::emit::SLOT_FAULTS || slot == victory_shader::emit::SLOT_PAIR_MISSES
+                     } else {
+                         slot == victory_shader::emit::SLOT_STRIDES
+                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES
+diff --git a/crates/victory-shader/Cargo.toml b/crates/victory-shader/Cargo.toml
+index 0c03ffaa..0fb17179 100644
+--- a/crates/victory-shader/Cargo.toml
++++ b/crates/victory-shader/Cargo.toml
+@@ -8,6 +8,7 @@ license.workspace = true
+ publish.workspace = true
+ 
+ [dependencies]
++blake3.workspace = true
+ thiserror.workspace = true
+ zlib-rs.workspace = true
+ 
+diff --git a/crates/victory-shader/src/emit/host.rs b/crates/victory-shader/src/emit/host.rs
+index e8013391..47298a20 100644
+--- a/crates/victory-shader/src/emit/host.rs
++++ b/crates/victory-shader/src/emit/host.rs
+@@ -774,6 +774,9 @@ pub enum Root {
+         srv: bool,
+         data: Vec<u32>,
+     },
++    /// A root UAV over a buffer of these dwords, read back after the
++    /// dispatch with the views' (last in the list; [`Host::dispatch`] only).
++    Uav(Vec<u32>),
+ }
+ 
+ /// Bindings for [`Host::draw`]: root arguments and the heap contents.
+@@ -1011,7 +1014,7 @@ impl Host {
+                         at.ptr += (index * size) as u64;
+                         list.SetGraphicsRootDescriptorTable(*param, at);
+                     }
+-                    Root::View { .. } => return Err("root views in a draw".into()),
++                    Root::View { .. } | Root::Uav(_) => return Err("root views in a draw".into()),
+                 }
+             }
+             list.OMSetRenderTargets(1, Some(&rtv), false, None);
+@@ -1651,6 +1654,30 @@ impl Host {
+                         }
+                         keep.push(b);
+                     }
++                    Root::Uav(data) => {
++                        let n = data.len() as u32;
++                        let bytes = u64::from(n) * 4;
++                        let b = make(
++                            D3D12_HEAP_TYPE_DEFAULT,
++                            &buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
++                            D3D12_RESOURCE_STATE_COPY_DEST,
++                        )?;
++                        let up = upload(data)?;
++                        list.CopyBufferRegion(&b, 0, &up, 0, bytes);
++                        list.ResourceBarrier(&[transition(
++                            &b,
++                            D3D12_RESOURCE_STATE_COPY_DEST,
++                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                        )]);
++                        keep.push(up);
++                        list.SetComputeRootUnorderedAccessView(*param, b.GetGPUVirtualAddress());
++                        let rb = make(
++                            D3D12_HEAP_TYPE_READBACK,
++                            &buffer(bytes, D3D12_RESOURCE_FLAG_NONE),
++                            D3D12_RESOURCE_STATE_COPY_DEST,
++                        )?;
++                        uavs.push((b, None, n, rb));
++                    }
+                 }
+             }
+             let [x, y, z] = d.groups;
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 7b895fb4..477280bb 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -33,6 +33,7 @@ pub(super) use paired::{accesses_lds, supports_paired_lds};
+ 
+ mod memory;
+ mod minmax;
++pub(super) mod pair;
+ 
+ type Why = &'static str;
+ 
+@@ -421,6 +422,10 @@ struct Lower<'a> {
+     /// exchange dwords ([`Self::exchange_dword`], made in the entry block).
+     pair_waves: u32,
+     pair_base: Option<V>,
++    /// With `pairs`: a half that ran out stops writing, and a half that left is not waited
++    /// for ([`pair`]); not in a dispatch counted in threads, whose lanes past the count leave
++    /// before the counts of lanes that left are made.
++    pair_safe: bool,
+     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
+     /// dword, and the row packed after it.
+     half_outputs: HashMap<u8, (bool, Option<u8>)>,
+@@ -2191,10 +2196,11 @@ impl<'a> Lower<'a> {
+                 halves = Some(s.lds_dwords);
+                 s.lds_dwords += 1;
+                 if PAIR_MEETINGS.get() && group > 64 && group % 64 == 0 && (split_lds || exchange.is_some()) {
+-                    // a counter per console wave, then two exchange buffers of four dwords each
++                    // a counter per console wave, then two exchange buffers of four dwords each,
++                    // then the dwords of [pair]'s area
+                     pairs = Some(s.lds_dwords);
+                     pair_waves = group / 64;
+-                    s.lds_dwords += 9 * pair_waves;
++                    s.lds_dwords += (9 + pair::AREA_DWORDS) * pair_waves;
+                 }
+             } else if console_lanes && group > wave && ticket_on() {
+                 // the flat id rounded down is not a host wave's base on every host (#1243)
+@@ -2390,6 +2396,7 @@ impl<'a> Lower<'a> {
+             lds_started: false,
+             pair_waves,
+             pair_base: None,
++            pair_safe: true,
+             flat: None,
+             no_barrier,
+             fence_only,
+@@ -3015,6 +3022,7 @@ impl<'a> Lower<'a> {
+ 
+     fn run(mut self, counted: bool) -> Result<Lowered, Stop> {
+         let p = self.x.p;
++        self.pair_safe = !counted;
+         // A host group has 32 KiB of LDS (D3D12): the program's LDS with the meetings' and
+         // exchanges' dwords past it must fit (`CS_CollectTriangles_Meshlets` uses all 32 KiB).
+         if self.s.lds_dwords > HOST_LDS_DWORDS && std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+@@ -5136,6 +5144,7 @@ impl<'a> Lower<'a> {
+             let at = self.s.m.bin(e, Bin::Add, first, n);
+             let ptr = self.s.m.element(e, lds, at);
+             self.s.m.store(e, ptr, zero);
++            self.pair_zero(e);
+         }
+         self.group_sync(e);
+         let one = self.s.m.i32(1);
+@@ -5253,60 +5262,23 @@ impl<'a> Lower<'a> {
+ 
+     /// The two host waves of this thread's console wave meet: what either wrote to LDS
+     /// before is seen by both after. A group barrier with an LDS fence; with
+-    /// [`with_pair_meetings`], the console wave's own meeting: the first lane of each host
+-    /// wave counts it in on the console wave's LDS counter (two a meeting), and the wave reads
+-    /// the counter (one load every lane shares, behind a fence so that it is read again)
+-    /// until it reaches the next even number, at most [`MEETING_POLLS`] times. (The first
+-    /// form counted each of the 64 lanes in with an atomic and polled with an atomic per lane:
+-    /// 11.9 ms a frame for `CS_DefragHeap_ComputeRelocations` alone, run 184458.) The code
+-    /// after it is in a new block ([`Self::cur`]).
+-    fn meet(&mut self) {
++    /// [`with_pair_meetings`], the console wave's own meeting ([`Self::meet_pair`], in
++    /// `pair.rs`: the first lane of each host wave counts it in on the console wave's LDS
++    /// counter, two a meeting, and the wave reads the counter until it reaches the next even
++    /// number, at most [`MEETING_POLLS`] times). (The first form counted each of the 64 lanes
++    /// in with an atomic and polled with an atomic per lane: 11.9 ms a frame for
++    /// `CS_DefragHeap_ComputeRelocations` alone, run 184458.) The code after it is in a new
++    /// block ([`Self::cur`]). With console waves meeting on their own, what comes back says
++    /// whether the other half was not met because it had left the program: what it wrote
++    /// for this meeting is old ([`Self::zero_if_absent`]).
++    fn meet(&mut self) -> Option<V> {
+         if self.pairs.is_none() {
+             let c = self.cur;
+             self.group_sync(c);
+-            return;
+-        }
+-        let (i1t, i32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.void);
+-        let fence = self.s.m.i32(8);
+-        let head = self.cur;
+-        self.s.op(head, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
+-        if super::group_sync() == 0 {
+-            return;
++            return None;
+         }
+-        let index = self.meeting_index();
+-        let lds = self.s.lds();
+-        let ptr = self.s.m.element(head, lds, index);
+-        let (zero, one) = (self.s.m.i32(0), self.s.m.i32(1));
+-        // (one lane of the host wave counts it in; every lane learns what it found)
+-        let first = self.s.op(head, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
+-        self.s.flags |= flags::WAVE_OPS;
+-        let at = self.begin_guarded(Some(first));
+-        let old = self.s.m.atomic(self.cur, Rmw::Add, ptr, one);
+-        let none = self.s.m.undef(i32t);
+-        let old = self.end_guarded(at, &[(old, none)])[0];
+-        let c = self.cur;
+-        let old = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
+-        let (even, two) = (self.s.m.i32(!1u32), self.s.m.i32(2));
+-        let base = self.s.m.bin(c, Bin::And, old, even);
+-        let target = self.s.m.bin(c, Bin::Add, base, two);
+-        let (wait, done) = (self.s.m.new_block(), self.s.m.new_block());
+-        self.s.m.terminate(c, Term::Br(wait));
+-        let n = self.s.m.phi(wait, i32t);
+-        self.s.op(wait, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
+-        let now = self.s.m.load(wait, ptr);
+-        let now = self.s.op(wait, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[now]);
+-        let short = self.s.m.bin(wait, Bin::Sub, now, target);
+-        let early = self.s.m.cmp(wait, pred::SLT, short, zero);
+-        let n1 = self.s.m.bin(wait, Bin::Add, n, one);
+-        let limit = self.s.m.i32(MEETING_POLLS);
+-        let more = self.s.m.cmp(wait, pred::IULT, n1, limit);
+-        let again = self.s.m.bin(wait, Bin::And, early, more);
+-        self.s.m.terminate(wait, Term::CondBr(again, wait, done));
+-        self.s.m.set_phi(n, vec![(zero, c), (n1, wait)]);
+-        self.cur = done;
+-        self.s.op(done, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
++        self.meet_pair()
+     }
+-
+     /// With `pairs`: the LDS dword of this console wave's meeting counter (made in the entry
+     /// block).
+     fn meeting_index(&mut self) -> V {
+@@ -5379,16 +5351,19 @@ impl<'a> Lower<'a> {
+             let ptr = self.s.m.element(c, lds, dword);
+             self.s.m.store(c, ptr, x);
+         }
+-        self.meet();
++        let absent = self.meet();
+         let c = self.cur;
+         let two = self.s.m.i32(2);
++        let (zero, one) = (self.s.m.i32(0), self.s.m.i32(1));
+         (0..mine.len())
+             .map(|w| {
+                 let k = self.s.m.i32(w as u32);
+                 let lo = self.s.m.bin(c, Bin::Add, at, k);
+                 let hi = self.s.m.bin(c, Bin::Add, lo, two);
+                 let (p0, p1) = (self.s.m.element(c, lds, lo), self.s.m.element(c, lds, hi));
+-                (self.s.m.load(c, p0), self.s.m.load(c, p1))
++                let (lo, hi) = (self.s.m.load(c, p0), self.s.m.load(c, p1));
++                // (a half that left before the meeting gives 0, as lanes that left do)
++                (self.zero_if_absent(absent, zero, lo), self.zero_if_absent(absent, one, hi))
+             })
+             .collect()
+     }
+@@ -10403,10 +10378,20 @@ impl<'a> Lower<'a> {
+                     let ptr = self.s.m.element(self.cur, lds, k);
+                     self.s.m.store(self.cur, ptr, a);
+                     self.end_guarded(at, &[]);
+-                    self.meet();
++                    let absent = self.meet();
+                     let c2 = self.cur;
+                     let ptr = self.s.m.element(c2, lds, k);
+                     let r = self.s.m.load(c2, ptr);
++                    // (the lane of a half that left before the meeting reads 0, as a lane that left)
++                    let r = if absent.is_some() {
++                        let k5 = self.s.m.i32(5);
++                        let owner = self.s.m.bin(c2, Bin::LShr, lane, k5);
++                        let k1 = self.s.m.i32(1);
++                        let owner = self.s.m.bin(c2, Bin::And, owner, k1);
++                        self.zero_if_absent(absent, owner, r)
++                    } else {
++                        r
++                    };
+                     if self.pairs.is_none() {
+                         self.meet();
+                     }
+@@ -14257,6 +14242,9 @@ impl<'a> Lower<'a> {
+                     self.s
+                         .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
+                 }
++                // (a lane leaving takes its half's count of lanes in the program down)
++                let here = self.cur;
++                self.pair_leave(here);
+                 Term::Ret
+             }
+             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
+@@ -14327,6 +14315,7 @@ impl<'a> Lower<'a> {
+             self.s
+                 .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
+         }
++        self.pair_leave(a);
+         self.s.m.terminate(a, Term::Ret);
+         self.abort = Some(a);
+         a
+diff --git a/crates/victory-shader/src/emit/lower/pair.rs b/crates/victory-shader/src/emit/lower/pair.rs
+new file mode 100644
+index 00000000..f90e16a7
+--- /dev/null
++++ b/crates/victory-shader/src/emit/lower/pair.rs
+@@ -0,0 +1,317 @@
++//! The two host waves of one console wave meeting where one may leave or run out
++//! (the meetings count arrivals on one LDS dword per console wave,
++//! `Lower::meeting_index`).
++//!
++//! A console wave64 program of a group of several console waves on a host of
++//! 32-lane waves runs each console wave as two host waves that meet on their
++//! own ([`with_pair_meetings`]): a group barrier would wait for threads of
++//! console waves that took another branch. The wait is bounded
++//! (`MEETING_POLLS`). What a half does when its bound runs out is what this
++//! module changes:
++//!
++//! - **A half that ran out stops writing.** Before, it went on with the other
++//!   half's values from an older meeting, computed from them and stored the
++//!   result, through addresses made of them. Now it notes its program for the
++//!   host (the root UAV [`SLOT_PAIR_MISSES`], read back by `victory-gpu`'s
++//!   `pairmiss`), marks its console wave, and leaves the program, the whole
++//!   host wave together. A half that finds its partner marked leaves too. That
++//!   group's output is missing for the frame, never stale.
++//! - **A half that left is not waited for.** Each console wave counts the
++//!   lanes of each half that have left the program (at its end or at the loop
++//!   limit's exit); a half with all 32 gone is gone, and its partner does not
++//!   wait for it, and reads 0 for what it would have given, as the console
++//!   gives for lanes that have left.
++//!
++//! Both only where [`Lower::pair_safe`]: not in a dispatch counted in threads,
++//! whose threads past the count leave before the counts are made.
++//!
++//! Which programs take the form at all: see `emit::widen` and the ladder in
++//! `emit_once`. `VICTORY_WAVE_PAIR=0` leaves the form out, and
++//! `VICTORY_WAVE_PAIR_NOT=<hash>,...` keeps the named programs out of it.
++
++use super::*;
++use crate::emit::shader::{PAIR_MISS_ENTRIES, SLOT_PAIR_MISSES};
++
++/// Whether the console waves of a group meet through [`Lower::meet_pair`] at
++/// all: on unless `VICTORY_WAVE_PAIR=0`.
++pub(crate) fn pair_on() -> bool {
++    #[cfg(test)]
++    if let Some(on) = TEST_WAVE_PAIR.get() {
++        return on;
++    }
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_PAIR").is_none_or(|v| v != "0"))
++}
++
++#[cfg(test)]
++thread_local! {
++    /// A test's choice for [`pair_on`], for its thread only.
++    pub(crate) static TEST_WAVE_PAIR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
++}
++
++thread_local! {
++    /// Whether the program being translated on this thread is kept out of
++    /// the pair form ([`keep_out`]).
++    static KEPT_OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++    /// The program being translated on this thread, by [`program_key`]
++    /// (`emit::translate` sets it): what a run-out is noted by.
++    pub(crate) static PROGRAM_KEY: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
++}
++
++/// Whether the program being translated may take the pair form: the switch on
++/// and the program not named by `VICTORY_WAVE_PAIR_NOT`.
++pub(crate) fn pair_allowed() -> bool {
++    pair_on() && !KEPT_OUT.get()
++}
++
++/// `VICTORY_WAVE_PAIR_NOT=<hash>,...`: the programs, by the 16 hex digits of
++/// their container's hash the layer's log names them by (or a prefix), that
++/// skip the pair form and are refused or translated otherwise, as without it.
++/// For a program whose halves still run out: both live, meeting a different
++/// number of times, which no bound makes right. Sets the choice for the
++/// container being translated on this thread.
++pub(crate) fn keep_out(container: &[u8]) {
++    static LIST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
++    let list = LIST.get_or_init(|| std::env::var("VICTORY_WAVE_PAIR_NOT").unwrap_or_default());
++    KEPT_OUT.set(listed(list, container));
++}
++
++/// Whether `list` (hashes or prefixes, split by commas, semicolons or spaces)
++/// names `container` by its hash as the layer's log gives it. Pure, for
++/// testing.
++pub(crate) fn listed(list: &str, container: &[u8]) -> bool {
++    let mut names = list.split([',', ' ', ';']).map(str::trim).filter(|h| !h.is_empty()).peekable();
++    if names.peek().is_none() {
++        return false;
++    }
++    let hash = blake3::hash(container).to_hex();
++    names.any(|h| hash.starts_with(h.to_lowercase().as_str()))
++}
++
++/// The LDS dwords per console wave this module adds past the counters and the
++/// exchange buffers: the lanes of each half that have left, and the mark of a
++/// pair that ran out.
++pub(super) const AREA_DWORDS: u32 = 3;
++
++impl Lower<'_> {
++    /// The LDS dword `k` of this console wave's area (0 and 1 the halves'
++    /// counts of lanes that left, 2 the mark): made in the entry block.
++    fn area_ptr(&mut self, k: V) -> V {
++        let first = self.pairs.expect("console waves meeting on their own");
++        let e = self.s.entry;
++        let thread = self.console_thread();
++        let six = self.s.m.i32(6);
++        let wave = self.s.m.bin(e, Bin::LShr, thread, six);
++        let width = self.s.m.i32(AREA_DWORDS);
++        let at = self.s.m.bin(e, Bin::Mul, wave, width);
++        let base = self.s.m.i32(first + 9 * self.pair_waves);
++        let at = self.s.m.bin(e, Bin::Add, at, base);
++        let at = self.s.m.bin(e, Bin::Add, at, k);
++        let lds = self.s.lds();
++        self.s.m.element(e, lds, at)
++    }
++
++    /// This thread's half of its console wave (0, 1) and the other (made in
++    /// the entry block).
++    fn pair_halves(&mut self) -> (V, V) {
++        let e = self.s.entry;
++        let cl = self.console_lane();
++        let five = self.s.m.i32(5);
++        let half = self.s.m.bin(e, Bin::LShr, cl, five);
++        let one = self.s.m.i32(1);
++        let other = self.s.m.bin(e, Bin::Xor, half, one);
++        (half, other)
++    }
++
++    /// Before the entry block's group barrier: this thread zeroes the area's
++    /// dword of its number (the last one for the threads past them), so that
++    /// every count starts at 0 and nothing else has to be waited for.
++    pub(super) fn pair_zero(&mut self, e: usize) {
++        let Some(first) = self.pairs else { return };
++        let i32t = self.s.t.i32;
++        let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
++        let dwords = AREA_DWORDS * self.pair_waves;
++        let last = self.s.m.i32(dwords - 1);
++        let past = self.s.m.cmp(e, pred::IUGT, flat, last);
++        let n = self.s.m.select(e, past, last, flat);
++        let base = self.s.m.i32(first + 9 * self.pair_waves);
++        let at = self.s.m.bin(e, Bin::Add, base, n);
++        let lds = self.s.lds();
++        let ptr = self.s.m.element(e, lds, at);
++        let zero = self.s.m.i32(0);
++        self.s.m.store(e, ptr, zero);
++    }
++
++    /// A lane leaves the program in `block` (its end, or the loop limit's
++    /// exit): its half has one lane fewer. With all 32 gone, the other half
++    /// stops waiting for it.
++    pub(super) fn pair_leave(&mut self, block: usize) {
++        if self.pairs.is_none() || !self.pair_safe {
++            return;
++        }
++        let (half, _) = self.pair_halves();
++        let left = self.area_ptr(half);
++        let one = self.s.m.i32(1);
++        self.s.m.atomic(block, Rmw::Add, left, one);
++    }
++
++    /// The other half has no lane in the program any more: read in `at`, the
++    /// same in every lane of the host wave.
++    fn other_gone(&mut self, at: usize) -> V {
++        let (_, other) = self.pair_halves();
++        let left = self.area_ptr(other);
++        let i32t = self.s.t.i32;
++        let n = self.s.m.load(at, left);
++        let n = self.s.op(at, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[n]);
++        let all = self.s.m.i32(32);
++        self.s.m.cmp(at, pred::IUGE, n, all)
++    }
++
++    /// `value` as one half gave it, where it is the half `owner`'s (0, 1) and
++    /// the other half did not meet: 0, as the console gives for lanes that have
++    /// left. `absent` is what [`Self::meet`] returned. In [`Self::cur`].
++    pub(super) fn zero_if_absent(&mut self, absent: Option<V>, owner: V, value: V) -> V {
++        let Some(absent) = absent else { return value };
++        let c = self.cur;
++        let (_, other) = self.pair_halves();
++        let theirs = self.s.m.cmp(c, pred::EQ, owner, other);
++        let zero = self.s.m.i32(0);
++        let drop = self.s.m.bin(c, Bin::And, absent, theirs);
++        self.s.m.select(c, drop, zero, value)
++    }
++
++    /// The two host waves of this thread's console wave meet, as they are to
++    /// when their group is several console waves: the wave's first lane
++    /// counts it in on the console wave's LDS counter (two a meeting), and the
++    /// wave reads the counter (one load every lane shares, behind a fence so
++    /// that it is read again) until it reaches the next even number, at most
++    /// `MEETING_POLLS` times. The code after it is in a new block
++    /// ([`Self::cur`]).
++    ///
++    /// Where [`Self::pair_safe`], the wait ends early when the other half has
++    /// left (all its lanes) or is marked, and what a half does when its polls
++    /// run out is [`the module's`](self). Returns whether the other half was
++    /// not met because it had left: what it wrote for this meeting is old and
++    /// is read as 0 ([`Self::zero_if_absent`]).
++    pub(super) fn meet_pair(&mut self) -> Option<V> {
++        let (i1t, i32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.void);
++        let fence = self.s.m.i32(8);
++        let head = self.cur;
++        self.s.op(head, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
++        if crate::emit::group_sync() == 0 {
++            return None;
++        }
++        let safe = self.pair_safe;
++        let index = self.meeting_index();
++        let lds = self.s.lds();
++        let ptr = self.s.m.element(head, lds, index);
++        let (zero, one) = (self.s.m.i32(0), self.s.m.i32(1));
++        // (one lane of the host wave counts it in; every lane learns what it found)
++        let first = self.s.op(head, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
++        self.s.flags |= flags::WAVE_OPS;
++        // (a half that had left before this meeting is not met by it)
++        let gone_before = if safe { Some(self.other_gone(head)) } else { None };
++        let at = self.begin_guarded(Some(first));
++        let old = self.s.m.atomic(self.cur, Rmw::Add, ptr, one);
++        let none = self.s.m.undef(i32t);
++        let old = self.end_guarded(at, &[(old, none)])[0];
++        let c = self.cur;
++        let old = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
++        let (even, two) = (self.s.m.i32(!1u32), self.s.m.i32(2));
++        let base = self.s.m.bin(c, Bin::And, old, even);
++        let target = self.s.m.bin(c, Bin::Add, base, two);
++        let (my_left, mark) = if safe {
++            let (half, _) = self.pair_halves();
++            let k2 = self.s.m.i32(2);
++            (Some(self.area_ptr(half)), Some(self.area_ptr(k2)))
++        } else {
++            (None, None)
++        };
++        let (wait, done) = (self.s.m.new_block(), self.s.m.new_block());
++        self.s.m.terminate(c, Term::Br(wait));
++        let n = self.s.m.phi(wait, i32t);
++        self.s.op(wait, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
++        let now = self.s.m.load(wait, ptr);
++        let now = self.s.op(wait, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[now]);
++        let short = self.s.m.bin(wait, Bin::Sub, now, target);
++        let early = self.s.m.cmp(wait, pred::SLT, short, zero);
++        let n1 = self.s.m.bin(wait, Bin::Add, n, one);
++        let limit = self.s.m.i32(MEETING_POLLS);
++        let more = self.s.m.cmp(wait, pred::IULT, n1, limit);
++        // still waiting: short of the other half, which is neither gone nor marked
++        let (waiting, gone, quit) = match mark {
++            Some(mark) => {
++                let gone = self.other_gone(wait);
++                let m = self.s.m.load(wait, mark);
++                let m = self.s.op(wait, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[m]);
++                let quit = self.s.m.cmp(wait, pred::NE, m, zero);
++                let t = self.s.m.bool(true);
++                let (not_gone, not_quit) = (self.s.m.bin(wait, Bin::Xor, gone, t), self.s.m.bin(wait, Bin::Xor, quit, t));
++                let waiting = self.s.m.bin(wait, Bin::And, early, not_gone);
++                let waiting = self.s.m.bin(wait, Bin::And, waiting, not_quit);
++                (waiting, Some(gone), Some(quit))
++            }
++            None => (early, None, None),
++        };
++        let again = self.s.m.bin(wait, Bin::And, waiting, more);
++        self.s.m.terminate(wait, Term::CondBr(again, wait, done));
++        self.s.m.set_phi(n, vec![(zero, c), (n1, wait)]);
++        self.cur = done;
++        let (Some(my_left), Some(mark), Some(gone), Some(quit), Some(gone_before)) =
++            (my_left, mark, gone, quit, gone_before)
++        else {
++            self.s.op(done, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
++            return None;
++        };
++        // not met: the other half left without coming (it had left before this meeting, or
++        // while this half waited)
++        let (t, never) = (self.s.m.bool(true), self.s.m.bin(done, Bin::And, early, gone));
++        let absent = self.s.m.bin(done, Bin::Or, gone_before, never);
++        // a half whose polls ran out: its first lane notes the program in `SLOT_PAIR_MISSES`
++        // (the only global write, and only then)
++        let not_more = self.s.m.bin(done, Bin::Xor, more, t);
++        let missed = self.s.m.bin(done, Bin::And, waiting, not_more);
++        let note = self.s.m.bin(done, Bin::And, missed, first);
++        let (write, after) = (self.s.m.new_block(), self.s.m.new_block());
++        self.s.m.terminate(done, Term::CondBr(note, write, after));
++        let h = self.s.root_uav_handle(SLOT_PAIR_MISSES);
++        let key = PROGRAM_KEY.get();
++        let slot = self.s.m.i32(key % PAIR_MISS_ENTRIES * 8);
++        let key = self.s.m.i32(key);
++        let (iu, mask, align) = (self.s.m.undef(i32t), self.s.m.i8(1), self.s.m.i32(4));
++        self.s
++            .op(write, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, slot, iu, key, iu, iu, iu, mask, align]);
++        let four = self.s.m.i32(4);
++        let count = self.s.m.bin(write, Bin::Add, slot, four);
++        self.s.op(write, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, zero, count, iu, iu, one]);
++        self.s.m.terminate(write, Term::Br(after));
++        // a pair one of whose halves ran out stores nothing more: this half marks the wave if
++        // it ran out, counts all its lanes as gone, and leaves (the whole host wave at once: the
++        // values are the same in every lane)
++        let leave = self.s.m.bin(after, Bin::Or, missed, quit);
++        let (away, cont) = (self.s.m.new_block(), self.s.m.new_block());
++        self.s.m.terminate(after, Term::CondBr(leave, away, cont));
++        let marks = self.s.m.cast(away, Cast::ZExt, missed, i32t);
++        self.s.m.atomic(away, Rmw::Or, mark, marks);
++        let all = self.s.m.i32(32);
++        self.s.m.store(away, my_left, all);
++        self.s.op(away, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
++        self.s.m.terminate(away, Term::Ret);
++        self.cur = cont;
++        self.s.op(cont, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
++        Some(absent)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    #[test]
++    fn a_program_is_kept_out_of_the_pair_form_by_the_hash_the_log_names_it_by() {
++        let container = b"not a container, but bytes to hash";
++        let hash = blake3::hash(container).to_hex()[..16].to_uppercase();
++        assert!(super::listed(&format!("0123456789abcdef, {hash}"), container));
++        assert!(super::listed(&hash[..6], container));
++        assert!(!super::listed("0123456789abcdef", container));
++        assert!(!super::listed(" , ", container));
++    }
++}
+\ No newline at end of file
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index 4677a21b..ba326802 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -125,9 +125,9 @@ pub use sampler::StaticSampler;
+ pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
+ pub use rect::rect_list_gs;
+ pub use shader::{
+-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
++    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_STRIDES,
+     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+-    raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
++    program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+ };
+ 
+ /// The loop limit without an override: 2^20.
+@@ -489,6 +489,10 @@ pub struct UserData {
+ /// already translated came out changed (an extra evaluation in each), for
+ /// the sake of 9 that did not translate.
+ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
++    // (the key its pair meetings note a run-out by, SLOT_PAIR_MISSES; and whether
++    // VICTORY_WAVE_PAIR_NOT keeps the program out of the pair form)
++    lower::pair::PROGRAM_KEY.set(program_key(container));
++    lower::pair::keep_out(container);
+     match translate_plain(container) {
+         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
+             lower::with_first_half_pairs(|| translate_plain(container))
+@@ -675,6 +679,9 @@ fn emit_once(
+         lower::take_needs();
+     }
+     let original = emit_program(c, native, p, st, io, res);
++    // What the halves-meeting-on-their-own form made, kept until every other way,
++    // paired Wave64 as the last of them, has been tried (see below).
++    let mut meeting_form: Option<HostShader> = None;
+     // A console wave64 compute program on a host of 32-lane waves that
+     // still needs 64 lanes, or whose cross-lane code sits where not every
+     // lane runs: once more with its early-outs left out
+@@ -938,6 +945,31 @@ fn emit_once(
+                 }
+             }
+         }
++        // For a program of several console waves to a group that no other form takes: the
++        // wave-wide branches with the two host waves of each console wave meeting on their
++        // own ([`lower::pair`]), which is what lets the group's other console waves take those
++        // branches another way. It is only kept here and used at the very end, after paired
++        // Wave64 (the last form tried) has failed too, so every program that translates without
++        // it comes out as it did. `VICTORY_WAVE_PAIR=0` leaves it out.
++        let several = matches!(native.io, crate::native::StageIo::Cs(cs)
++            if cs.threads.iter().product::<u32>() > 64 && cs.threads.iter().product::<u32>() % 64 == 0);
++        if several && !wide_on && lower::pair::pair_allowed() {
++            let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
++            let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true, false)) } else { None };
++            let bases = [
++                deep.as_ref().map(|f| &f.0),
++                forms[1].1.as_ref().map(|f| &f.0),
++                forms[0].1.as_ref().map(|f| &f.0),
++                Some(p),
++            ];
++            if let Some(base) = bases.into_iter().flatten().next() {
++                let again = widen(c, native, base, why, false, true);
++                report("wave-wide branches, halves meeting on their own", &again);
++                if done(&again) {
++                    meeting_form = again.ok().map(|(shader, _)| shader);
++                }
++            }
++        }
+     }
+     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
+     // trace programs): right once the wave takes that skip together ([`widen`]; the
+@@ -999,6 +1031,11 @@ fn emit_once(
+             return Ok(shader);
+         }
+     }
++    if matches!(&result, Err(ShaderError::Unsupported { .. }))
++        && let Some(shader) = meeting_form
++    {
++        return Ok(shader);
++    }
+     result
+ }
+ 
+@@ -1026,7 +1063,8 @@ fn widen(
+         // (a program whose waves are the host's meets no one: no barrier, any group)
+         crate::native::StageIo::Cs(_) if !(native.wave64 && lower::host_max_wave() == 32) => {}
+         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
+-        crate::native::StageIo::Cs(cs) if groups && cs.threads.iter().product::<u32>() % 64 == 0 => {}
++        crate::native::StageIo::Cs(cs)
++            if groups && lower::pair::pair_allowed() && cs.threads.iter().product::<u32>() % 64 == 0 => {}
+         crate::native::StageIo::Cs(cs) => {
+             if why {
+                 eprintln!("WAVE64-WIDE not tried: thread groups of {:?}", cs.threads);
+diff --git a/crates/victory-shader/src/emit/shader.rs b/crates/victory-shader/src/emit/shader.rs
+index cbf40182..516194f6 100644
+--- a/crates/victory-shader/src/emit/shader.rs
++++ b/crates/victory-shader/src/emit/shader.rs
+@@ -61,6 +61,25 @@ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
+ pub const SLOT_MEMORY: u8 = 254;
+ /// See [`SLOT_MEMORY`].
+ pub const SLOT_FAULTS: u8 = 253;
++/// The root UAV `u<SLOT_PAIR_MISSES>` in [`ROOT_CBV_SPACE`]: where the two
++/// host waves of a console wave note a meeting that ran out (one half waited
++/// its bound for the other, `lower/pair.rs`). [`PAIR_MISS_ENTRIES`] pairs of
++/// dwords: a program's key ([`program_key`] of its container) at entry
++/// `key % PAIR_MISS_ENTRIES`, then the number of waves that ran out. The host
++/// reads it back and names the programs in its frame log.
++pub const SLOT_PAIR_MISSES: u8 = 251;
++/// Entries of the [`SLOT_PAIR_MISSES`] buffer (two dwords each).
++pub const PAIR_MISS_ENTRIES: u32 = 256;
++
++/// The 32-bit key a translated program notes in [`SLOT_PAIR_MISSES`] by: the
++/// FNV-1a hash of its container's bytes, which the host computes the same way
++/// for the containers it translates.
++pub fn program_key(container: &[u8]) -> u32 {
++    container
++        .iter()
++        .fold(0x811C_9DC5u32, |h, &b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
++}
++
+ /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
+ pub const MEMORY_PAGES: u32 = 1 << 21;
+ /// In a directory entry's first dword: shaders do not store there by address
+diff --git a/crates/victory-shader/src/emit/wave64_tests.rs b/crates/victory-shader/src/emit/wave64_tests.rs
+index ffb98af4..73ef335a 100644
+--- a/crates/victory-shader/src/emit/wave64_tests.rs
++++ b/crates/victory-shader/src/emit/wave64_tests.rs
+@@ -1378,3 +1378,398 @@ fn paired_lanes_permute_shift_and_write_lanes_of_both_halves() {
+     same_as_console(&got, &want);
+     eprintln!("ran on the hardware device: permutes, row masks, swizzles and lane writes as on the console");
+ }
++
++// ---- The pair form: a half that left is not waited for, a pair that runs out stores
++// ---- nothing more, and programs another form takes do not change
++// ---- (`lower/pair.rs`).
++
++/// `shader` of `threads` threads on the hardware device, with the root constants `constants`
++/// (s0, s1, ...) and, with `misses`, a root UAV of the pair-miss entries (root parameter 1,
++/// read back after the views). `None` without a device that takes SM 6.6.
++fn run_on_card(shader: &HostShader, threads: u32, constants: &[u32], misses: bool) -> Option<Vec<Vec<u32>>> {
++    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
++        v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
++    }
++    let Ok(host) = Host::new(false) else {
++        eprintln!("no SM 6.6 hardware device; not run");
++        return None;
++    };
++    let (root, pso) = match host.compute_pipeline(shader) {
++        Ok(x) => x,
++        Err(e) => panic!("the pair form must run on a 32-lane card: {e}"),
++    };
++    let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
++    for u in &shader.user_data {
++        if let (RootType::Constants, 0, d) = (u.root, u.slot, u.dword)
++            && let Some(&v) = constants.get(d as usize)
++        {
++            ud[u.index as usize] = v;
++        }
++    }
++    let mut roots = vec![(0, Root::Constants(ud))];
++    if misses {
++        roots.push((1, Root::Uav(vec![0; 2 * super::PAIR_MISS_ENTRIES as usize])));
++    }
++    let out = host
++        .dispatch(&root, &pso, &Dispatch { roots, views: &[View::RawUav(threads)], samplers: &[], groups: [1, 1, 1] })
++        .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
++    Some(out)
++}
++
++/// `native` through the whole translation (`emit::emit`) for a host of 32-lane waves, with the
++/// pair form switched on or off.
++fn ladder(native: &NativeProgram, p: &ir::Program, pair: bool) -> Result<HostShader, ShaderError> {
++    let st = structure::structure(p).expect("structure");
++    let res = resource::track(p, &native.layout, native.stage, Some(&st)).expect("resource::track");
++    let io = io::raise(p, native).expect("io::raise");
++    let bytes = crate::dxbc::build(&[]);
++    let c = crate::Container::parse(&bytes).expect("container");
++    let wave = lower::TEST_HOST_WAVE.replace(Some(32));
++    let was = lower::pair::TEST_WAVE_PAIR.replace(Some(pair));
++    let out = super::emit(&c, native, p, &st, &io, &res);
++    lower::pair::TEST_WAVE_PAIR.set(was);
++    lower::TEST_HOST_WAVE.set(wave);
++    out
++}
++
++/// The program lowered in the pair form (`wide`: its wave-wide branches), on a host of 32.
++fn in_the_pair_form(native: &NativeProgram, p: &ir::Program, wide: &HashSet<usize>) -> HostShader {
++    lower::with_pair_meetings(|| lowered(native, p, wide)).expect("lower in the pair form")
++}
++
++fn branches_of(p: &ir::Program, name: &str) -> HashSet<usize> {
++    (0..p.blocks.len()).filter(|&b| p.blocks[b].insts.last().is_some_and(|i| i.name() == name)).collect()
++}
++
++/// Thread t's bit `1 << ((t >> 1) & 31)`, OR'd over the console wave by the threads below s0
++/// inside `if (t < s0)`, each storing it at dword t.
++fn pair_or_words() -> Vec<u32> {
++    let mut words = vec![
++        0x3410_0082,      // v_lshlrev_b32 v8, 2, v0: thread t's byte address
++        0x7E0A_0281,      // v_mov_b32 v5, 1
++        0x2C0C_0081,      // v_lshrrev_b32 v6, 1, v0
++        0x340E_0B06,      // v_lshlrev_b32 v7, v6, v5
++        0x7D88_0000,      // v_cmp_gt_u32 vcc, s0, v0
++        0xBE8C_246A,      // s_and_saveexec_b64 s[12:13], vcc
++        0xBF88_0000 | 23, // s_cbranch_execz to the restore of EXEC
++    ];
++    words.extend_from_slice(&super::wave::WAVE_OR_V7_TO_S7);
++    words.extend_from_slice(&[
++        0x7E00_0207, // v_mov_b32 v0, s7
++        0xE070_1000,
++        0x8002_0008, // buffer_store_dword v0, v8, s[8:11], 0 offen
++        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
++    ]);
++    words
++}
++
++/// A lane mask read as data where not every lane runs, and a scalar it sets read after: inside
++/// `if (t < s0)` the lanes count those of them with `(t >> 1) < s1` (`s_bcnt1` of a compare's
++/// mask) into s7, which every thread stores after the branch (1000 where no lane of the console
++/// wave went in).
++const LANE_COUNT_WORDS: [u32; 13] = [
++    0x3410_0082, // v_lshlrev_b32 v8, 2, v0: thread t's byte address
++    0x2C0C_0081, // v_lshrrev_b32 v6, 1, v0
++    0xBE87_03FF,
++    1000,        // s_mov_b32 s7, 1000
++    0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
++    0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
++    0xBF88_0002, // s_cbranch_execz past the count
++    0x7D88_0C01, // v_cmp_gt_u32 vcc, s1, v6
++    0xBE87_106A, // s_bcnt1_i32_b64 s7, vcc
++    0xBEFE_040C, // s_mov_b64 exec, s[12:13]
++    0x7E00_0207, // v_mov_b32 v0, s7
++    0xE070_1000,
++    0x8002_0008, // buffer_store_dword v0, v8, s[8:11], 0 offen
++];
++
++/// An OR inside a lane branch in the pair form (the branch taken wave-wide, the halves meeting
++/// on their own), every thread of groups of two and three console waves compared with the
++/// console wave's OR. The shader notes a run-out in a root UAV.
++#[test]
++fn halves_meeting_on_their_own_give_each_console_wave_its_or() {
++    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
++    for threads in [128u32, 192] {
++        let native = native_of(&pair_or_words(), true, threads);
++        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
++        let shader = in_the_pair_form(&native, &p, &branches_of(&p, "s_cbranch_execz"));
++        assert!(shader.root_uavs.contains(&super::SLOT_PAIR_MISSES));
++        for below in [threads, 100, 70, 64, 40, 33, 10, 1] {
++            let Some(out) = run_on_card(&shader, threads, &[below], true) else { return };
++            let want: Vec<u32> = (0..threads)
++                .map(|t| {
++                    if t >= below {
++                        return 0;
++                    }
++                    let wave = t & !63;
++                    (wave..(wave + 64).min(below)).fold(0, |or, u| or | 1 << ((u >> 1) & 31))
++                })
++                .collect();
++            assert_eq!(out[0][..threads as usize], want[..], "{threads} threads, {below} in the branch");
++            assert!(out[1].iter().all(|&d| d == 0), "{threads} threads, {below}: a meeting ran out");
++        }
++        eprintln!("ran on the hardware device: {threads} threads, every console wave's OR");
++    }
++}
++
++/// A lane count inside a loop whose trip count differs by lane (`(t & 3) + 1`): at each turn the
++/// lanes still in it count those of them with `(t >> 1) > turn` over the console wave and add
++/// it. The halves meet inside the loop on their own (the loop's back edge taken wave-wide).
++#[test]
++fn halves_meet_inside_a_loop_whose_trip_count_differs_by_lane() {
++    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
++    let words = [
++        0x3410_0082, // v_lshlrev_b32 v8, 2, v0: thread t's byte address
++        0x7E0A_0281, // v_mov_b32 v5, 1
++        0x2C0C_0081, // v_lshrrev_b32 v6, 1, v0
++        0x340E_0B06, // v_lshlrev_b32 v7, v6, v5: bit (t >> 1) & 31
++        0x3616_0083, // v_and_b32 v11, 3, v0: the last turn
++        0x7E12_0280, // v_mov_b32 v9, 0: the turn
++        0x7E14_0280, // v_mov_b32 v10, 0: the sum
++        0xBE8C_047E, // s_mov_b64 s[12:13], exec
++        // the loop: the lanes still in it with (t >> 1) > turn, counted over the console wave
++        0x7D88_1306, // v_cmp_gt_u32 vcc, v6, v9
++        0xBE87_106A, // s_bcnt1_i32_b64 s7, vcc
++        0x4A14_1407, // v_add_nc_u32 v10, s7, v10
++        0x4A12_1281, // v_add_nc_u32 v9, 1, v9
++        0x7D88_1709, // v_cmp_gt_u32 vcc, v9, v11: past its last turn
++        0x8AFE_6A7E, // s_andn2_b64 exec, exec, vcc
++        0xBF89_FFF9, // s_cbranch_execnz to the compare
++        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
++        0xE070_1000,
++        0x8002_0A08, // buffer_store_dword v10, v8, s[8:11], 0 offen
++    ];
++    for threads in [128u32, 192] {
++        let native = native_of(&words, true, threads);
++        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
++        // (the loop's own branch, taken wave-wide: it is found by what the lowering names)
++        lower::take_needs();
++        let _ = lower::with_pair_meetings(|| lowered(&native, &p, &HashSet::new()));
++        let needs = lower::take_needs();
++        let st = structure::structure(&p).expect("structure");
++        let wide: HashSet<usize> =
++            lower::with_pair_meetings(|| lower::branches_around(&st, &needs)).unwrap_or_default().into_iter().collect();
++        let shader = in_the_pair_form(&native, &p, &wide);
++        let Some(out) = run_on_card(&shader, threads, &[], true) else { return };
++        let want: Vec<u32> = (0..threads)
++            .map(|t| {
++                let w = t & !63;
++                (0..=(t & 3)).fold(0u32, |sum, turn| {
++                    let count = (w..(w + 64).min(threads)).filter(|u| u & 3 >= turn && u >> 1 > turn).count();
++                    sum + count as u32
++                })
++            })
++            .collect();
++        assert_eq!(out[0][..threads as usize], want[..], "{threads} threads");
++        assert!(out[1].iter().all(|&d| d == 0), "{threads} threads: a meeting ran out");
++        eprintln!("ran on the hardware device: {threads} threads, every lane's sum");
++    }
++}
++
++/// [`LANE_COUNT_WORDS`] in the pair form: every console wave's count exact on the card.
++#[test]
++fn a_lane_count_inside_a_lane_branch_read_after_it_is_exact_in_the_pair_form() {
++    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
++    let cases = [(128u32, 20u32), (100, 40), (70, 3), (64, 32), (40, 10), (33, 16), (1, 1)];
++    for threads in [128u32, 192] {
++        let native = native_of(&LANE_COUNT_WORDS, true, threads);
++        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
++        let shader = in_the_pair_form(&native, &p, &branches_of(&p, "s_cbranch_execz"));
++        for &(s0, s1) in cases.iter().filter(|c| c.0 <= threads) {
++            let Some(out) = run_on_card(&shader, threads, &[s0, s1], true) else { return };
++            let want: Vec<u32> = (0..threads)
++                .map(|t| {
++                    let w = t & !63;
++                    let lanes = w..(w + 64).min(threads);
++                    if !lanes.clone().any(|u| u < s0) {
++                        return 1000;
++                    }
++                    lanes.filter(|&u| u < s0 && u >> 1 < s1).count() as u32
++                })
++                .collect();
++            assert_eq!(out[0][..threads as usize], want[..], "{threads} threads, s0 {s0}, s1 {s1}");
++            assert!(out[1].iter().all(|&d| d == 0), "{threads} threads: a meeting ran out");
++        }
++        eprintln!("ran on the hardware device: {threads} threads, every console wave's count");
++    }
++}
++
++/// A half that leaves the program is gone, and its partner stops waiting for it and reads 0 for
++/// it, as the console gives for lanes that have left. In every console wave the lanes at or past
++/// s2 leave at once (a whole upper half, or more), then [`LANE_COUNT_WORDS`] runs in the pair
++/// form: every thread still there stores the count over the lanes still there, the threads that
++/// left store nothing, and no meeting runs out (the wait for a half that left would).
++#[test]
++fn in_the_pair_form_a_half_that_left_is_not_waited_for_and_gives_no_lanes() {
++    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
++    let mut words = vec![
++        0x361A_00BF, // v_and_b32 v13, 63, v0: the console lane
++        0x7D88_1A02, // v_cmp_gt_u32 vcc, s2, v13
++        0x87FE_6A7E, // s_and_b64 exec, exec, vcc: the lanes at or past s2 leave
++        0xBF88_000D, // s_cbranch_execz to the end
++    ];
++    words.extend_from_slice(&LANE_COUNT_WORDS);
++    let cases = [(128u32, 20u32, 64u32), (128, 40, 32), (100, 20, 32), (64, 32, 20), (70, 10, 33), (40, 16, 1), (192, 63, 0)];
++    for threads in [128u32, 192] {
++        let native = native_of(&words, true, threads);
++        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
++        // (the exit's branch and the count's, both taken wave-wide)
++        let shader = in_the_pair_form(&native, &p, &branches_of(&p, "s_cbranch_execz"));
++        for &(s0, s1, s2) in cases.iter().filter(|c| c.0 <= threads) {
++            let Some(out) = run_on_card(&shader, threads, &[s0, s1, s2], true) else { return };
++            let want: Vec<u32> = (0..threads)
++                .map(|t| {
++                    if t & 63 >= s2 {
++                        return 0;
++                    }
++                    let w = t & !63;
++                    let there: Vec<u32> = (w..(w + 64).min(threads)).filter(|u| u & 63 < s2).collect();
++                    if !there.iter().any(|&u| u < s0) {
++                        return 1000;
++                    }
++                    there.iter().filter(|&&u| u < s0 && u >> 1 < s1).count() as u32
++                })
++                .collect();
++            assert_eq!(out[0][..threads as usize], want[..], "{threads} threads, s0 {s0}, s1 {s1}, s2 {s2}");
++            assert!(out[1].iter().all(|&d| d == 0), "{threads} threads, s2 {s2}: a meeting ran out");
++        }
++        eprintln!("ran on the hardware device: {threads} threads, halves that left not waited for");
++    }
++}
++
++/// A pair that runs out stores nothing more. The lanes of every upper half spin for `s1` turns
++/// (a few milliseconds and more, far past the lower half's polls), and then every lane ORs over
++/// its console wave and stores the result. The lower half comes to the meeting at once, waits
++/// its polls out with the other half still alive, notes the program in the pair-miss buffer and
++/// leaves; the upper half, at the meeting after its spin, finds it marked, or has left in the
++/// loop limit. No thread stores, and the note names the program.
++#[test]
++fn a_pair_that_runs_out_stores_nothing_more_and_notes_its_program() {
++    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
++    let mut words = vec![
++        0x3410_0082, // v_lshlrev_b32 v8, 2, v0: thread t's byte address
++        0x7E0A_0281, // v_mov_b32 v5, 1
++        0x2C0C_0081, // v_lshrrev_b32 v6, 1, v0
++        0x340E_0B06, // v_lshlrev_b32 v7, v6, v5: bit (t >> 1) & 31
++        0x2C16_0085, // v_lshrrev_b32 v11, 5, v0
++        0x3616_1681, // v_and_b32 v11, 1, v11: 1 in an upper half
++        0x1616_1601, // v_mul_u32_u24 v11, s1, v11: the turns it spins
++        0x7E12_0280, // v_mov_b32 v9, 0: the turn
++        0x7E14_0280, // v_mov_b32 v10, 0
++        0xBE8C_047E, // s_mov_b64 s[12:13], exec
++    ];
++    // the spin: x = x * x + turn, four times a turn (no closed form for the card's compiler to
++    // find), the turn counted up to v11 (per lane, no meeting inside)
++    let adds = 64;
++    for _ in 0..adds / 2 {
++        words.push(0x1614_150A); // v_mul_u32_u24 v10, v10, v10
++        words.push(0x4A14_130A); // v_add_nc_u32 v10, v10, v9
++    }
++    words.extend_from_slice(&[
++        0x4A12_1281, // v_add_nc_u32 v9, 1, v9
++        0x7D88_1709, // v_cmp_gt_u32 vcc, v9, v11: past its last turn
++        0x8AFE_6A7E, // s_andn2_b64 exec, exec, vcc
++        0xBF89_0000 | (0x1_0000 - (adds + 4)), // s_cbranch_execnz to the first add
++        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
++    ]);
++    words.extend_from_slice(&super::wave::WAVE_OR_V7_TO_S7);
++    words.extend_from_slice(&[
++        0x4A00_1407, // v_add_nc_u32 v0, s7, v10: the spin's result is used
++        0xE070_1000,
++        0x8002_0008, // buffer_store_dword v0, v8, s[8:11], 0 offen
++    ]);
++    let key = 0x0000_0107u32;
++    for threads in [128u32, 192] {
++        let native = native_of(&words, true, threads);
++        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
++        let was = lower::pair::PROGRAM_KEY.replace(key);
++        let shader = in_the_pair_form(&native, &p, &HashSet::new());
++        lower::pair::PROGRAM_KEY.set(was);
++        assert!(shader.root_uavs.contains(&super::SLOT_PAIR_MISSES));
++        // (the loop's trip count is under the translator's limit: a spin of 2^19 turns)
++        let Some(out) = run_on_card(&shader, threads, &[0, 1 << 19], true) else { return };
++        assert!(
++            out[0][..threads as usize].iter().all(|&d| d == 0),
++            "{threads} threads: a pair that ran out stored {:x?}",
++            &out[0][..threads as usize]
++        );
++        let at = 2 * (key % super::PAIR_MISS_ENTRIES) as usize;
++        assert_eq!(out[1][at], key, "{threads} threads: the note names the program");
++        assert!(out[1][at + 1] >= 1, "{threads} threads: the run-out is counted");
++        eprintln!("ran on the hardware device: {threads} threads, {} run-outs noted, nothing stored", out[1][at + 1]);
++    }
++}
++
++/// What translated before the pair form translates as it did: a program another form takes comes
++/// out byte for byte the same with the form on and off, and a program whose halves part ways
++/// (the lanes at or past s2 leave at once, the others loop a number of times that differs between
++/// the halves, counting with `s_bcnt1` of a compare's mask) too. Groups of two and three console
++/// waves.
++#[test]
++fn the_pair_form_leaves_every_program_another_form_takes_as_it_was() {
++    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
++    let parts_ways = [
++        0x3410_0082, // v_lshlrev_b32 v8, 2, v0: thread t's byte address
++        0x2C0C_0081, // v_lshrrev_b32 v6, 1, v0
++        0x7E14_0280, // v_mov_b32 v10, 0: the sum
++        0x7D88_0002, // v_cmp_gt_u32 vcc, s2, v0
++        0x87FE_6A7E, // s_and_b64 exec, exec, vcc: the threads at or past s2 leave
++        0xBF88_0010, // s_cbranch_execz to the end
++        0x2C16_0085, // v_lshrrev_b32 v11, 5, v0
++        0x3616_1681, // v_and_b32 v11, 1, v11: the half
++        0x3618_0081, // v_and_b32 v12, 1, v0
++        0x4A16_170C, // v_add_nc_u32 v11, v12, v11: the last turn
++        0x7E12_0280, // v_mov_b32 v9, 0: the turn
++        0xBE8C_047E, // s_mov_b64 s[12:13], exec
++        0x7D88_1306, // v_cmp_gt_u32 vcc, v6, v9
++        0xBE87_106A, // s_bcnt1_i32_b64 s7, vcc
++        0x4A14_1407, // v_add_nc_u32 v10, s7, v10
++        0x4A12_1281, // v_add_nc_u32 v9, 1, v9
++        0x7D88_1709, // v_cmp_gt_u32 vcc, v9, v11: past its last turn
++        0x8AFE_6A7E, // s_andn2_b64 exec, exec, vcc
++        0xBF89_FFF9, // s_cbranch_execnz to the compare
++        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
++        0xE070_1000,
++        0x8002_0A08, // buffer_store_dword v10, v8, s[8:11], 0 offen
++    ];
++    let programs: [(&str, Vec<u32>); 3] = [
++        ("an OR in a lane branch", pair_or_words()),
++        ("a lane count in a lane branch", LANE_COUNT_WORDS.to_vec()),
++        ("halves that part ways", parts_ways.to_vec()),
++    ];
++    for threads in [128u32, 192] {
++        for (name, words) in &programs {
++            let native = native_of(words, true, threads);
++            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
++            match (ladder(&native, &p, true), ladder(&native, &p, false)) {
++                (Ok(on), Ok(off)) => {
++                    assert!(on.dxil == off.dxil, "{name}, {threads} threads: the pair form changed its translation");
++                    assert!(!on.root_uavs.contains(&super::SLOT_PAIR_MISSES), "{name}, {threads} threads");
++                }
++                (Err(on), Err(off)) => assert_eq!(on.to_string(), off.to_string(), "{name}, {threads} threads"),
++                (on, off) => {
++                    // only a program no other form takes may come out with the form: its note buffer
++                    let on = on.expect("the form only adds translations");
++                    assert!(off.is_err(), "{name}, {threads} threads");
++                    assert!(on.root_uavs.contains(&super::SLOT_PAIR_MISSES), "{name}, {threads} threads");
++                    eprintln!("{name}, {threads} threads: no other form takes it; the pair form does");
++                }
++            }
++        }
++    }
++}
++
++/// In a dispatch counted in threads, whose threads past the count leave before the counts of
++/// lanes that left are made, a half that ran out carries on as before: the lowering has no
++/// run-out note and takes no part in the counts.
++#[test]
++fn a_counted_dispatch_keeps_the_meetings_as_they_were() {
++    let native = native_of(&pair_or_words(), true, 128);
++    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
++    let wide = branches_of(&p, "s_cbranch_execz");
++    let counted =
++        lower::with_pair_meetings(|| lowered_counted(&native, &p, &wide, 32, true)).expect("lower, counted");
++    assert!(!counted.root_uavs.contains(&super::SLOT_PAIR_MISSES));
++    let plain = in_the_pair_form(&native, &p, &wide);
++    assert!(plain.root_uavs.contains(&super::SLOT_PAIR_MISSES));
++}

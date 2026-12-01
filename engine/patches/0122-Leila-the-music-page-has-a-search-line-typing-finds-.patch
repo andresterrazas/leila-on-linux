@@ -1,0 +1,534 @@
+From c57ca4d7db54594d9b3142930ab2f0ae22b2afa2 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 22:26:08 +0000
+Subject: [PATCH 122/156] Leila: the music page has a search line: typing finds
+ songs by name, title or artist, in the group open or in all of them
+
+Letters, digits, space and dash typed on the music page fill a search line on top of it; the songs whose name, or the game's title and artist, hold every word typed (whatever the case) are listed in place of the groups or the group's songs. Up and Down pick among them, Enter plays or stops, Right names the song; Backspace erases, Esc or Delete clears the search. The list is found again only when the search, the group open, the songs or the known titles change.
+---
+ crates/victory-gpu/src/host/leila.rs | 342 +++++++++++++++++++++------
+ crates/victory-gpu/src/host/music.rs |   5 +
+ 2 files changed, 274 insertions(+), 73 deletions(-)
+
+diff --git a/crates/victory-gpu/src/host/leila.rs b/crates/victory-gpu/src/host/leila.rs
+index 65f131af..3fae6773 100644
+--- a/crates/victory-gpu/src/host/leila.rs
++++ b/crates/victory-gpu/src/host/leila.rs
+@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
+ 
+ use windows::Win32::Graphics::Direct3D12::*;
+ use windows::Win32::Graphics::Dxgi::Common::*;
+-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_BACK, VK_DOWN, VK_ESCAPE, VK_F2, VK_F4, VK_LEFT, VK_NEXT, VK_OEM_MINUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP};
++use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_BACK, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F2, VK_F4, VK_LEFT, VK_NEXT, VK_OEM_MINUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP};
+ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+ 
+ use super::aurora::{self, Painter, View};
+@@ -213,8 +213,9 @@ fn keys() -> &'static Mutex<Vec<u16>> {
+     static KEYS: OnceLock<Mutex<Vec<u16>>> = OnceLock::new();
+     KEYS.get_or_init(|| {
+         let _ = std::thread::Builder::new().name("leila menu keys".into()).spawn(|| {
+-            // The menu's keys, and the letters, digits, space and dash a song's name is typed with.
+-            let mut watched = vec![VK_F2, VK_F4, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_BACK, VK_PRIOR, VK_NEXT, VK_SPACE, VK_OEM_MINUS];
++            // The menu's keys, and the letters, digits, space and dash a song's name or a search is
++            // typed with.
++            let mut watched = vec![VK_F2, VK_F4, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_BACK, VK_DELETE, VK_PRIOR, VK_NEXT, VK_SPACE, VK_OEM_MINUS];
+             watched.extend((u16::from(b'A')..=u16::from(b'Z')).chain(u16::from(b'0')..=u16::from(b'9')));
+             let mut was = vec![false; watched.len()];
+             loop {
+@@ -272,6 +273,14 @@ pub(super) struct Leila {
+     open_group: Option<usize>,
+     song: usize,
+     naming: Option<String>,
++    /// The song being named: its group and its place in it.
++    naming_at: Option<(usize, usize)>,
++    /// The music page's search: what was typed, the songs it finds (group, place), what they were
++    /// found for, and the one picked among them.
++    search: String,
++    found: Vec<(usize, usize)>,
++    found_for: Option<(String, usize, Option<usize>, usize)>,
++    hit: usize,
+     titles_asked: bool,
+     painter: Painter,
+ }
+@@ -281,6 +290,18 @@ fn letter(vk: u16) -> bool {
+     (u16::from(b'A')..=u16::from(b'Z')).contains(&vk)
+ }
+ 
++/// What a key types in a name or a search: a letter (capital with Shift), a digit, a space or a dash.
++fn typed_char(vk: u16) -> Option<char> {
++    let k = vk & !SHIFTED;
++    match k {
++        VK_SPACE => Some(' '),
++        VK_OEM_MINUS => Some('-'),
++        k if letter(k) => Some(if vk & SHIFTED != 0 { k as u8 as char } else { (k as u8).to_ascii_lowercase() as char }),
++        k if (u16::from(b'0')..=u16::from(b'9')).contains(&k) => Some(k as u8 as char),
++        _ => None,
++    }
++}
++
+ /// A time as minutes and seconds.
+ fn clock(seconds: u64) -> String {
+     format!("{}:{:02}", seconds / 60, seconds % 60)
+@@ -309,6 +330,11 @@ impl Leila {
+             open_group: None,
+             song: 0,
+             naming: None,
++            naming_at: None,
++            search: String::new(),
++            found: Vec::new(),
++            found_for: None,
++            hit: 0,
+             titles_asked: false,
+             painter: Painter::new(),
+         }
+@@ -452,7 +478,10 @@ impl Leila {
+         match page {
+             PLAYER => self.wanted = status.wanted.unwrap_or(self.wanted).clamp(0, 5),
+             WORLD => self.hour = status.clock.map_or(self.hour, |(h, _)| h),
+-            MUSIC => self.titles_asked = false,
++            MUSIC => {
++                self.titles_asked = false;
++                self.search.clear();
++            }
+             _ => {}
+         }
+         self.back.push((self.page, self.at));
+@@ -499,58 +528,109 @@ impl Leila {
+         Shown::Same
+     }
+ 
+-    /// The music page: its groups (radio stations, music, sounds), or the songs of the group open (a
+-    /// window of them round the one picked), the one playing with how far it is, the name being
+-    /// typed on the picked line.
++    /// The songs the search finds, in the group open or in all of them: each word typed is in the
++    /// song's name or in the game's title and artist, whatever the case. Found again only when the
++    /// search, the group open, the songs or the titles known change (a name kept clears it).
++    fn find(&mut self, groups: &std::sync::Arc<Vec<music::Group>>) {
++        let key = (self.search.clone(), std::sync::Arc::as_ptr(groups) as usize, self.open_group, music::titles_known());
++        if self.found_for.as_ref() == Some(&key) {
++            return;
++        }
++        let words: Vec<String> = self.search.to_lowercase().split_whitespace().map(str::to_owned).collect();
++        self.found.clear();
++        if !self.search.is_empty() {
++            for (g, group) in groups.iter().enumerate() {
++                if self.open_group.is_some_and(|o| o != g) {
++                    continue;
++                }
++                for (i, s) in group.songs.iter().enumerate() {
++                    let name = music::name(group, s, i).to_lowercase();
++                    let title = music::title(s).unwrap_or_default().to_lowercase();
++                    if words.iter().all(|w| name.contains(w.as_str()) || title.contains(w.as_str())) {
++                        self.found.push((g, i));
++                    }
++                }
++            }
++        }
++        self.found_for = Some(key);
++        self.hit = self.hit.min(self.found.len().saturating_sub(1));
++    }
++
++    /// The music page: the search line on top, then its groups (radio stations, music, sounds), the
++    /// songs of the group open, or the songs the search finds (a window of them round the one picked),
++    /// the one playing with how far it is, the name being typed on the picked line.
+     fn music_view(&mut self) -> View {
+         let now = music::now();
+         let item = |text: String, detail: String, picked: bool| aurora::Line::Item { text, detail, state: None, picked };
++        // The search line takes one row.
++        let rows = ROWS - 1;
+         let window = |at: usize, len: usize| {
+-            let top = at.saturating_sub(ROWS / 2).min(len.saturating_sub(ROWS));
+-            top..(top + ROWS).min(len)
++            let top = at.saturating_sub(rows / 2).min(len.saturating_sub(rows));
++            top..(top + rows).min(len)
++        };
++        let song_line = |group: &music::Group, s: &music::Song, i: usize, picked: bool, naming: &Option<String>| {
++            let text = match naming {
++                Some(typed) if picked => format!("{typed}_"),
++                _ => plain(&music::name(group, s, i)),
++            };
++            let detail = match &now {
++                Some((p, at)) if p == s => format!("\u{4} {} / {}", clock(*at), clock(s.seconds())),
++                _ => clock(s.seconds()),
++            };
++            item(text, detail, picked)
+         };
++        let searching = !self.search.is_empty();
+         let (lines, subtitle) = match music::catalog() {
+             Catalog::Ready(groups) if !groups.is_empty() => {
+                 if !self.titles_asked {
+                     self.titles_asked = true;
+                     music::want_titles(&groups);
+                 }
+-                match self.open_group.and_then(|g| groups.get(g)) {
+-                    Some(group) => {
+-                        let songs = &group.songs;
+-                        self.song = self.song.min(songs.len().saturating_sub(1));
+-                        let lines = window(self.song, songs.len())
+-                            .map(|i| {
+-                                let s = &songs[i];
+-                                let picked = i == self.song;
+-                                let text = match &self.naming {
+-                                    Some(typed) if picked => format!("{typed}_"),
+-                                    _ => plain(&music::name(group, s, i)),
+-                                };
+-                                let detail = match &now {
+-                                    Some((p, at)) if p == s => format!("\u{4} {} / {}", clock(*at), clock(s.seconds())),
+-                                    _ => clock(s.seconds()),
+-                                };
+-                                item(text, detail, picked)
+-                            })
+-                            .collect();
+-                        (lines, format!("Music / {}  {} of {}", group.title(), self.song + 1, songs.len()))
++                if self.open_group.is_some_and(|g| g >= groups.len()) {
++                    self.open_group = None;
++                }
++                self.find(&groups);
++                let bar = if searching {
++                    item(format!("Search: {}_", self.search), format!("{} found", self.found.len()), false)
++                } else {
++                    item("Search: type a title or artist".into(), String::new(), false)
++                };
++                let mut lines = vec![bar];
++                let subtitle = if searching {
++                    lines.extend(window(self.hit, self.found.len()).map(|n| {
++                        let (g, i) = self.found[n];
++                        song_line(&groups[g], &groups[g].songs[i], i, n == self.hit, &self.naming)
++                    }));
++                    let within = self.open_group.map(|g| format!(" in {}", groups[g].title())).unwrap_or_default();
++                    match self.found.get(self.hit) {
++                        Some(&(g, _)) => format!("Music / Search{within}  {} of {}  ({})", self.hit + 1, self.found.len(), groups[g].title()),
++                        None => {
++                            lines.push(item("Nothing found".into(), String::new(), false));
++                            format!("Music / Search{within}")
++                        }
+                     }
+-                    None => {
+-                        self.open_group = None;
+-                        self.group = self.group.min(groups.len() - 1);
+-                        let lines = window(self.group, groups.len())
+-                            .map(|i| {
++                } else {
++                    match self.open_group.map(|g| &groups[g]) {
++                        Some(group) => {
++                            let songs = &group.songs;
++                            self.song = self.song.min(songs.len().saturating_sub(1));
++                            lines.extend(window(self.song, songs.len()).map(|i| song_line(group, &songs[i], i, i == self.song, &self.naming)));
++                            format!("Music / {}  {} of {}", group.title(), self.song + 1, songs.len())
++                        }
++                        None => {
++                            self.group = self.group.min(groups.len() - 1);
++                            lines.extend(window(self.group, groups.len()).map(|i| {
+                                 let g = &groups[i];
+                                 let playing = now.as_ref().is_some_and(|(p, _)| g.songs.contains(p));
+                                 let what = if g.kind == music::GroupKind::Sounds { "sounds" } else { "songs" };
+                                 let detail = format!("{}{} {what} \u{4}", if playing { "\u{4} " } else { "" }, g.songs.len());
+                                 item(g.title(), detail, i == self.group)
+-                            })
+-                            .collect();
+-                        (lines, format!("Leila / Music  {} groups", groups.len()))
++                            }));
++                            format!("Leila / Music  {} groups", groups.len())
++                        }
+                     }
+-                }
++                };
++                (lines, subtitle)
+             }
+             Catalog::Ready(_) => (vec![item("No songs found in audio.rpf".into(), String::new(), true)], "Leila / Music".into()),
+             Catalog::Failed(why) => (vec![item(plain(&why), String::new(), true)], "Leila / Music".into()),
+@@ -576,6 +656,8 @@ impl Leila {
+         };
+         let keys: &[(&str, &str)] = if self.naming.is_some() {
+             &[("Enter", "Keep"), ("Esc", "Cancel"), ("Bksp", "Erase")]
++        } else if searching {
++            &[("\u{1}\u{2}", "Pick"), ("Enter", "Play / stop"), ("\u{4}", "Name"), ("Bksp", "Erase"), ("Esc", "Clear")]
+         } else if self.open_group.is_some() {
+             &[("\u{1}\u{2}", "Pick"), ("Enter", "Play / stop"), ("\u{4}", "Name"), ("\u{3}", "Stop"), ("Esc", "Back")]
+         } else {
+@@ -591,59 +673,84 @@ impl Leila {
+             keys: keys.iter().map(|&(k, w)| (k.to_owned(), w.to_owned())).collect(),
+         }
+     }
+-
+-    /// A key on the music page. Up and Down pick (Page Up and Down by a window); on the groups,
+-    /// Enter or Right opens one; in a group, Enter plays the song or stops it, Right starts naming it,
+-    /// and Esc goes back to the groups. Left stops. While naming, letters, digits, space and dash are
+-    /// typed, Backspace erases, Enter keeps the name (an empty one gives back its own) and Esc leaves
+-    /// it as it was.
++    /// A key on the music page. Letters, digits, space and dash type a search (Backspace erases it,
++    /// Esc or Delete clears it), which shows the songs it finds in the group open or in all of them;
++    /// the other keys work on what is shown. Up and Down pick (Page Up and Down by a window); on the
++    /// groups, Enter or Right opens one; on songs, Enter plays the song or stops it, Right starts naming
++    /// it, and Esc goes back to the groups. Left stops. While naming, letters, digits, space and dash
++    /// are typed, Backspace erases, Enter keeps the name (an empty one gives back its own) and Esc
++    /// leaves it as it was.
+     fn music_press(&mut self, vk: u16) -> Shown {
+         let groups = match music::catalog() {
+             Catalog::Ready(groups) => groups,
+             _ => Default::default(),
+         };
+-        let group = self.open_group.and_then(|g| groups.get(g));
+-        let picked = group.and_then(|g| g.songs.get(self.song));
++        if self.open_group.is_some_and(|g| g >= groups.len()) {
++            self.open_group = None;
++        }
++        self.find(&groups);
++        let song_at = |(g, i): (usize, usize)| groups.get(g).and_then(|group| group.songs.get(i).map(|s| (group, s)));
+         if let Some(typed) = &mut self.naming {
+-            let key = vk & !SHIFTED;
+-            match key {
++            match vk & !SHIFTED {
+                 VK_RETURN => {
+-                    if let (Some(g), Some(s)) = (group, picked) {
++                    if let Some((g, s)) = self.naming_at.and_then(song_at) {
+                         music::set_name(g, s, typed);
+                     }
+                     self.naming = None;
++                    self.found_for = None;
+                 }
+                 VK_ESCAPE => self.naming = None,
+                 VK_BACK => {
+                     typed.pop();
+                 }
+                 _ if typed.len() >= 40 => {}
+-                VK_SPACE => typed.push(' '),
+-                VK_OEM_MINUS => typed.push('-'),
+-                k if letter(k) => typed.push(if vk & SHIFTED != 0 { k as u8 as char } else { (k as u8).to_ascii_lowercase() as char }),
+-                k if (u16::from(b'0')..=u16::from(b'9')).contains(&k) => typed.push(k as u8 as char),
+-                _ => {}
++                _ => typed.extend(typed_char(vk)),
+             }
+             return Shown::Same;
+         }
+-        let (at, len) = match group {
+-            Some(g) => (&mut self.song, g.songs.len().max(1)),
+-            None => (&mut self.group, groups.len().max(1)),
++        let searching = !self.search.is_empty();
++        if !groups.is_empty() {
++            if let Some(c) = typed_char(vk) {
++                if self.search.len() < 40 {
++                    self.search.push(c);
++                    self.hit = 0;
++                }
++                return Shown::Same;
++            }
++            match vk {
++                VK_BACK if searching => {
++                    self.search.pop();
++                    self.hit = 0;
++                    return Shown::Same;
++                }
++                VK_ESCAPE | VK_DELETE if searching => {
++                    self.search.clear();
++                    return Shown::Same;
++                }
++                _ => {}
++            }
++        }
++        let target = if searching { self.found.get(self.hit).copied() } else { self.open_group.map(|g| (g, self.song)) };
++        let picked = target.and_then(song_at);
++        let (at, len) = match (searching, self.open_group.and_then(|g| groups.get(g))) {
++            (true, _) => (&mut self.hit, self.found.len().max(1)),
++            (false, Some(g)) => (&mut self.song, g.songs.len().max(1)),
++            (false, None) => (&mut self.group, groups.len().max(1)),
+         };
+         match vk {
+             VK_UP => *at = (*at + len - 1) % len,
+             VK_DOWN => *at = (*at + 1) % len,
+-            VK_PRIOR => *at = at.saturating_sub(ROWS),
+-            VK_NEXT => *at = (*at + ROWS).min(len - 1),
++            VK_PRIOR => *at = at.saturating_sub(ROWS - 1),
++            VK_NEXT => *at = (*at + ROWS - 1).min(len - 1),
+             VK_LEFT => music::stop(),
+-            VK_RETURN | VK_RIGHT if group.is_none() => {
++            VK_RETURN | VK_RIGHT if !searching && self.open_group.is_none() => {
+                 if self.group < groups.len() {
+                     self.open_group = Some(self.group);
+                     self.song = 0;
+                 }
+             }
+             VK_RETURN => {
+-                if let Some(s) = picked {
++                if let Some((_, s)) = picked {
+                     if music::now().is_some_and(|(p, _)| &p == s) {
+                         music::stop();
+                     } else {
+@@ -652,11 +759,12 @@ impl Leila {
+                 }
+             }
+             VK_RIGHT => {
+-                if let (Some(g), Some(s)) = (group, picked) {
+-                    self.naming = Some(music::name(g, s, self.song));
++                if let (Some((g, s)), Some((_, i))) = (picked, target) {
++                    self.naming = Some(music::name(g, s, i));
++                    self.naming_at = target;
+                 }
+             }
+-            VK_ESCAPE | VK_BACK if group.is_some() => self.open_group = None,
++            VK_ESCAPE | VK_BACK if self.open_group.is_some() => self.open_group = None,
+             VK_ESCAPE | VK_BACK => match self.back.pop() {
+                 Some((page, at)) => (self.page, self.at) = (page, at),
+                 None => return Shown::Closed,
+@@ -665,7 +773,6 @@ impl Leila {
+         }
+         Shown::Same
+     }
+-
+     /// Keys taken once a frame.
+     pub(super) fn frame(&mut self) {
+         if !wanted() {
+@@ -822,6 +929,7 @@ mod tests {
+     /// Enter keeps the name, Esc goes back to the groups and then to the main page.
+     #[test]
+     fn songs_are_grouped_and_named() {
++        let _one = music_lock();
+         let mut second = music::tests::song(4, None, false);
+         second.start = 48_000 * 200;
+         second.end = 48_000 * 400;
+@@ -829,12 +937,13 @@ mod tests {
+         let mut leila = menu();
+         leila.enter(MUSIC);
+         let shown = items(&leila.view());
+-        assert_eq!(shown[0], ("Radio station 1".to_owned(), "2 songs \u{4}".to_owned(), None, true));
+-        assert_eq!(shown[1].0, "Sounds, not sorted 1");
++        assert_eq!(shown[0].0, "Search: type a title or artist");
++        assert_eq!(shown[1], ("Radio station 1".to_owned(), "2 songs \u{4}".to_owned(), None, true));
++        assert_eq!(shown[2].0, "Sounds, not sorted 1");
+         leila.press(VK_RETURN, true);
+         let shown = items(&leila.view());
+-        assert_eq!(shown[0], ("Track 1838".to_owned(), "3:20".to_owned(), None, true));
+-        assert_eq!(shown[1].0, "Part 2");
++        assert_eq!(shown[1], ("Track 1838".to_owned(), "3:20".to_owned(), None, true));
++        assert_eq!(shown[2].0, "Part 2");
+         leila.press(VK_DOWN, true);
+         leila.press(VK_RIGHT, true);
+         for _ in 0..6 {
+@@ -844,20 +953,107 @@ mod tests {
+             leila.press(vk, true);
+         }
+         leila.press(VK_BACK, true);
+-        assert_eq!(items(&leila.view())[1].0, "Hi 2_");
++        assert_eq!(items(&leila.view())[2].0, "Hi 2_");
+         leila.press(VK_RETURN, true);
+-        assert_eq!(items(&leila.view())[1].0, "Hi 2");
++        assert_eq!(items(&leila.view())[2].0, "Hi 2");
+         // Esc while naming leaves the name; then Esc goes back to the groups, then to the main page.
+         leila.press(VK_RIGHT, true);
+         leila.press(u16::from(b'Z'), true);
+         leila.press(VK_ESCAPE, true);
+-        assert_eq!(items(&leila.view())[1].0, "Hi 2");
++        assert_eq!(items(&leila.view())[2].0, "Hi 2");
+         assert_eq!(leila.press(VK_ESCAPE, true), Shown::Same);
+-        assert_eq!(items(&leila.view())[0].0, "Radio station 1");
++        assert_eq!(items(&leila.view())[1].0, "Radio station 1");
+         assert_eq!(leila.press(VK_ESCAPE, true), Shown::Same);
+         assert_eq!(leila.page, 0);
+     }
+ 
++    /// The music tests share the songs and the names kept: one at a time.
++    fn music_lock() -> std::sync::MutexGuard<'static, ()> {
++        static ONE: Mutex<()> = Mutex::new(());
++        ONE.lock().unwrap_or_else(|e| e.into_inner())
++    }
++
++    /// Typing on the music page searches the songs' names and titles, whatever the case: in all the
++    /// groups from the groups, in the group open from a group. Up, Down and Right work on what it
++    /// finds (a song named from it keeps the name), Backspace erases, Esc and Delete clear it, and then
++    /// Esc goes back as before. F2 still closes the menu while searching.
++    #[test]
++    fn search_finds_songs() {
++        let _one = music_lock();
++        let mut second = music::tests::song(4, None, false);
++        second.start = 48_000 * 500;
++        second.end = 48_000 * 700;
++        music::set_songs_for_test(vec![music::tests::song(4, Some(1838), false), second, music::tests::song(6, None, true)]);
++        let mut leila = menu();
++        leila.enter(MUSIC);
++        let typing = |leila: &mut Leila, text: &str| {
++            for c in text.bytes() {
++                let vk = match c {
++                    b' ' => VK_SPACE,
++                    b'-' => VK_OEM_MINUS,
++                    c if c.is_ascii_uppercase() => u16::from(c) | SHIFTED,
++                    c => u16::from(c.to_ascii_uppercase()),
++                };
++                assert_eq!(leila.press(vk, true), Shown::Same);
++            }
++        };
++        // From the groups: the songs of all of them.
++        typing(&mut leila, "1");
++        let shown = items(&leila.view());
++        assert_eq!(shown[0], ("Search: 1_".to_owned(), "2 found".to_owned(), None, false));
++        assert_eq!(shown[1].0, "Track 1838");
++        assert!(shown[1].3);
++        assert_eq!(shown[2].0, "Sound 1");
++        leila.press(VK_DOWN, true);
++        assert!(items(&leila.view())[2].3);
++        // Backspace erases; nothing typed, the groups again.
++        leila.press(VK_BACK, true);
++        assert_eq!(items(&leila.view())[1].0, "Radio station 1");
++        // Whatever the case, every word found.
++        typing(&mut leila, "TRACK 18");
++        let shown = items(&leila.view());
++        assert_eq!(shown[0], ("Search: TRACK 18_".to_owned(), "1 found".to_owned(), None, false));
++        assert_eq!(shown[1].0, "Track 1838");
++        typing(&mut leila, "x");
++        assert_eq!(items(&leila.view())[1].0, "Nothing found");
++        leila.press(VK_BACK, true);
++        assert_eq!(items(&leila.view())[0].1, "1 found");
++        // Delete clears it.
++        leila.press(VK_DELETE, true);
++        assert_eq!(items(&leila.view())[0].0, "Search: type a title or artist");
++        // Right names the song found; the search still finds it by its new name.
++        typing(&mut leila, "part");
++        assert_eq!(items(&leila.view())[1].0, "Part 2");
++        leila.press(VK_RIGHT, true);
++        for _ in 0..6 {
++            leila.press(VK_BACK, true);
++        }
++        typing(&mut leila, "Party mix");
++        leila.press(VK_RETURN, true);
++        let shown = items(&leila.view());
++        assert_eq!(shown[0].1, "1 found");
++        assert_eq!(shown[1].0, "Party mix");
++        // F2 closes the menu with the search kept.
++        assert_eq!(leila.press(VK_F2, true), Shown::Closed);
++        assert_eq!(leila.search, "part");
++        // Esc clears it. In a group the search finds only its songs.
++        leila.press(VK_ESCAPE, true);
++        assert_eq!(items(&leila.view())[1].0, "Radio station 1");
++        leila.press(VK_RETURN, true);
++        typing(&mut leila, "1");
++        let view = leila.view();
++        assert!(view.subtitle.starts_with("Music / Search in Radio station 1"), "{}", view.subtitle);
++        let shown = items(&view);
++        assert_eq!(shown[0].1, "1 found");
++        assert_eq!(shown[1].0, "Track 1838");
++        // Esc clears the search, then goes back to the groups and to the main page.
++        leila.press(VK_ESCAPE, true);
++        assert_eq!(items(&leila.view())[2].0, "Party mix");
++        leila.press(VK_ESCAPE, true);
++        assert_eq!(items(&leila.view())[1].0, "Radio station 1");
++        leila.press(VK_ESCAPE, true);
++        assert_eq!(leila.page, 0);
++    }
+     /// Weather and the hour go round.
+     #[test]
+     fn sliders_go_round() {
+diff --git a/crates/victory-gpu/src/host/music.rs b/crates/victory-gpu/src/host/music.rs
+index 80e575c7..d6bec212 100644
+--- a/crates/victory-gpu/src/host/music.rs
++++ b/crates/victory-gpu/src/host/music.rs
+@@ -597,6 +597,11 @@ fn load_titles() -> HashMap<u32, (String, String)> {
+         .collect()
+ }
+ 
++/// How many of the game's titles are known (they are found in the background).
++pub(super) fn titles_known() -> usize {
++    lock().titles.len()
++}
++
+ /// A song's title as the game shows it, if found: "Title - Artist".
+ pub(super) fn title(song: &Song) -> Option<String> {
+     let s = lock();

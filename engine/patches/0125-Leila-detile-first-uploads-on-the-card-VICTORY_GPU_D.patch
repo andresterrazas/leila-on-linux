@@ -1,0 +1,1250 @@
+From e57093b461394e43c43920bbd859276bace1db13 Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 23:44:31 +0000
+Subject: [PATCH 125/156] Leila: detile first uploads on the card
+ (VICTORY_GPU_DETILE=1, off), keep alike textures shown (VICTORY_KEEP_ALIKE=1,
+ off)
+
+Upload workers of the textures picked by index copy a texture's tiled bytes
+as they are and a compute shader writes the linear rows into a scratch
+buffer (VICTORY_GPU_DETILE_MB, 32 a worker) from which the host texture is
+copied; thin non-XOR layouts of 4, 8 and 16 byte elements, the CPU detiles
+the rest. Tests: the shader's arithmetic and the shader on the software
+adapter against the CPU detiler, byte for byte.
+
+A slot rewritten with another texture of the same dimension and format keeps
+what it showed until the new one is uploaded, instead of the neutral texture.
+---
+ crates/victory-formats/src/texture.rs        |  33 +
+ crates/victory-gpu/src/descriptor/host.rs    |  37 +-
+ crates/victory-gpu/src/texture.rs            |  48 +-
+ crates/victory-gpu/src/texture/ahead.rs      |  90 +-
+ crates/victory-gpu/src/texture/gpu_detile.rs | 827 +++++++++++++++++++
+ 5 files changed, 1017 insertions(+), 18 deletions(-)
+ create mode 100644 crates/victory-gpu/src/texture/gpu_detile.rs
+
+diff --git a/crates/victory-formats/src/texture.rs b/crates/victory-formats/src/texture.rs
+index 2cc11841..f39025a0 100644
+--- a/crates/victory-formats/src/texture.rs
++++ b/crates/victory-formats/src/texture.rs
+@@ -234,6 +234,17 @@ pub struct Tail {
+     pub y: u32,
+ }
+ 
++/// See [`Layout::bit_positions`].
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct BitPositions {
++    /// Address bit of bit `i` of x (inside the block), by `i`.
++    pub x: Vec<u32>,
++    /// The same for y.
++    pub y: Vec<u32>,
++    /// log2 of the block's bytes.
++    pub block_log2: u32,
++}
++
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub struct Layout {
+     pub desc: Desc,
+@@ -615,6 +626,28 @@ impl Layout {
+         self.desc.swizzle == Swizzle::LINEAR || !self.pattern[0].is_empty()
+     }
+ 
++    /// What a compute shader needs to address this layout as
++    /// [`Layout::offset`] does, without the tables: for a thin, tiled,
++    /// single-sampled, addressable layout, the address bit each bit of an
++    /// element's x and of its y lands on inside a block, and the block's
++    /// size as a power of two. `None` for linear, thick, XOR and
++    /// multisampled layouts.
++    pub fn bit_positions(&self) -> Option<BitPositions> {
++        if self.thick || self.desc.swizzle == Swizzle::LINEAR || !self.addressable() || self.desc.samples != 1 {
++            return None;
++        }
++        let bits = |table: &[u32]| -> Vec<u32> {
++            (0..table.len().trailing_zeros()).map(|i| table[1 << i].trailing_zeros()).collect()
++        };
++        let (x, y) = (bits(&self.pattern[0]), bits(&self.pattern[1]));
++        // Each coordinate bit is one address bit of its own (what the
++        // tables hold for a thin mode).
++        if self.block[0] != 1 << x.len() || self.block[1] != 1 << y.len() || self.pattern[2].len() != 1 {
++            return None;
++        }
++        Some(BitPositions { x, y, block_log2: self.alignment.trailing_zeros() })
++    }
++
+     /// The slice and the depth inside it for `z` (an array slice or a 3D
+     /// depth slice).
+     fn split(&self, z: u32) -> (u32, u32) {
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index e016b5c7..3c3655ca 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -3343,7 +3343,7 @@ impl HostHeap {
+             let old = view_at(shown as u32, (shown >> 32) as u32);
+             let kept = old.is_some_and(|old| match kin(&old, &view) {
+                 Kin::Same => true,
+-                kin => kin.kept(keep_shown()),
++                kin => kin.kept(keep_shown()) || keeps_alike(kin, &old, &view),
+             });
+             if shown == 0 || !kept {
+                 #[cfg(feature = "diagnostics")]
+@@ -4562,7 +4562,7 @@ impl HostHeap {
+                 // ([`keep_shown`]): black, then grey for a frame or two is
+                 // what popped.
+                 if is_texture_view(&old) {
+-                    let kept = kin.kept(keep_shown());
++                    let kept = kin.kept(keep_shown()) || keeps_alike(kin, &old, &view);
+                     rewritten(kin, kept);
+                     if kept {
+                         drop(held);
+@@ -4592,7 +4592,7 @@ impl HostHeap {
+                 let old = view_at(shown as u32, (shown >> 32) as u32);
+                 let kept = old.is_some_and(|old| match kin(&old, &view) {
+                     Kin::Same => true,
+-                    kin => kin.kept(keep_shown()),
++                    kin => kin.kept(keep_shown()) || keeps_alike(kin, &old, &view),
+                 });
+                 if shown == 0 || !kept {
+                     #[cfg(feature = "diagnostics")]
+@@ -4640,7 +4640,7 @@ impl HostHeap {
+                 let old = view_at(shown as u32, (shown >> 32) as u32);
+                 let kept = old.is_some_and(|old| match kin(&old, &view) {
+                     Kin::Same => true,
+-                    kin => kin.kept(keep_shown()),
++                    kin => kin.kept(keep_shown()) || keeps_alike(kin, &old, &view),
+                 });
+                 if shown == 0 || !kept {
+                     #[cfg(feature = "diagnostics")]
+@@ -5844,6 +5844,32 @@ fn keep_shown() -> u8 {
+     *KEEP.get_or_init(|| std::env::var("VICTORY_KEEP_SHOWN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1))
+ }
+ 
++/// `VICTORY_KEEP_ALIKE=1` (off): a slot written with a view of another
++/// texture of the same dimension and format, in a size or shape
++/// [`Kin::Sized`] does not cover (the title streams a texture of its
++/// own into a slot another used), goes on showing what it showed, as
++/// `VICTORY_KEEP_SHOWN=1` does for the same texture moved or resized,
++/// but without `VICTORY_KEEP_SHOWN=2`'s any texture of the dimension: the
++/// stand-in is one that compresses and filters as the new one will, and
++/// not a cube map or a mask for an albedo. Until then a slot like that read
++/// as the neutral texture (10,131 of 100,000 rewrites in a 4 minute run,
++/// each a gray flash where the camera had turned).
++fn keep_alike() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("VICTORY_KEEP_ALIKE").is_ok_and(|v| v.trim() == "1"))
++}
++
++/// Whether [`keep_alike`] keeps `old` for `new`, which are `kin` of each
++/// other.
++fn keeps_alike(kin: Kin, old: &View, new: &View) -> bool {
++    kin == Kin::Other && keep_alike() && alike(old, new)
++}
++
++/// Views of placed textures of one dimension, kind and format.
++fn alike(old: &View, new: &View) -> bool {
++    matches!((old, new), (View::Placed(false, a, from), View::Placed(false, b, to)) if from[0] == to[0] && from[1] == to[1] && a[0] == b[0] && a[8] == b[8])
++}
++
+ /// Slots that showed a texture and were written with a view of another,
+ /// since the start, by [`Kin`] (moved, sized, other, none), and those of
+ /// them that kept what they showed.
+@@ -6623,6 +6649,9 @@ mod tests {
+         assert_eq!(kin(&old, &view(square, 98, 4, 0x2000_0000)), Kin::Other);
+         assert_eq!(kin(&old, &view(twice, 83, 4, 0x2000_0000)), Kin::Other);
+         assert_eq!(kin(&old, &view(texture, 98, 9, 0x2000_0000)), Kin::None);
++        // (`VICTORY_KEEP_ALIKE`: the same format of another shape stands for it, another format does not.)
++        assert!(alike(&old, &view(square, 98, 4, 0x2000_0000)));
++        assert!(!alike(&old, &view(twice, 83, 4, 0x2000_0000)));
+         assert_eq!(kin(&old, &view(buffer, 98, 1, 0x2000_0000)), Kin::None);
+         for (kin, kept) in [(Kin::Same, [true; 3]), (Kin::Moved, [false, true, true]), (Kin::Sized, [false, true, true]), (Kin::Other, [false, false, true]), (Kin::None, [false; 3])] {
+             assert_eq!([0, 1, 2].map(|keep| kin.kept(keep)), kept, "{kin:?}");
+diff --git a/crates/victory-gpu/src/texture.rs b/crates/victory-gpu/src/texture.rs
+index 2619180f..b3ae79cc 100644
+--- a/crates/victory-gpu/src/texture.rs
++++ b/crates/victory-gpu/src/texture.rs
+@@ -16,6 +16,7 @@
+ //! (every mip and array slice), depth and stencil planes are not.
+ 
+ pub(crate) mod ahead;
++pub(crate) mod gpu_detile;
+ 
+ use std::collections::HashMap;
+ use std::sync::{Arc, Mutex};
+@@ -96,6 +97,10 @@ pub(crate) struct Staging {
+     /// (`title_memory_reading`) instead of taking `no_wait()` /
+     /// `refresh_unlocked()` or the 30-frame partial-read throttle.
+     exact: std::sync::atomic::AtomicBool,
++    /// The texture may be detiled on the card (`VICTORY_GPU_DETILE`): the
++    /// staging buffer is large enough for its tiled bytes and holds the
++    /// table the shader reads.
++    gpu: Option<gpu_detile::Gpu>,
+ }
+ 
+ /// What a texture's staging buffer holds: the hash of the memory detiled
+@@ -1865,6 +1870,17 @@ impl Staging {
+     /// Detiles `tiled` (the texture's memory) into the staging buffer.
+     fn detile(&self, tiled: &[u8]) {
+         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
++        if let Some(gpu) = &self.gpu {
++            // An upload worker that will have the card detile it asked for
++            // the tiled bytes as they are (one sequential copy).
++            let raw = gpu_detile::RAW.get() && tiled.len() >= self.read;
++            gpu.raw.store(raw, std::sync::atomic::Ordering::Relaxed);
++            if raw {
++                // SAFETY: the piece holds `read` bytes first (`piece_bytes`).
++                unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), self.data, self.read) };
++                return;
++            }
++        }
+         // Levels on demand: which levels are the title's is judged here,
+         // once, for what the staging buffer holds from now on. The step
+         // that gives levels their memory goes by this answer.
+@@ -2350,7 +2366,28 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
+             Some(&mut total),
+         );
+     }
+-    let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
++    // On the card (`VICTORY_GPU_DETILE`): what the shader needs of this
++    // texture, and a staging buffer that holds its tiled bytes and the table.
++    let gpu_plan = if gpu_detile::on() && !on_demand {
++        let parts: Vec<gpu_detile::Part> = footprints
++            .iter()
++            .zip(&rows)
++            .enumerate()
++            .map(|(i, (f, &rows))| {
++                let mips = mips - first;
++                gpu_detile::Part { mip: first + i as u32 % mips, slice: i as u32 / mips, offset: f.Offset, pitch: f.Footprint.RowPitch, rows }
++            })
++            .collect();
++        let plan = gpu_detile::plan(&layout, &parts, total, read);
++        if plan.is_none() {
++            gpu_detile::STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        }
++        plan
++    } else {
++        None
++    };
++    let allocated = gpu_plan.as_ref().map_or(total, gpu_detile::Plan::piece_bytes);
++    let (piece, buffer, base, data) = match crate::pool::staging(host, allocated) {
+         Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
+         None => {
+             let speculative = PICKING.get().is_some() && !BAKING.get();
+@@ -2360,7 +2397,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
+                 crate::residency::note_staging_deferred();
+                 return None;
+             }
+-            let (buffer, data) = host.upload_buffer(total)?;
++            let (buffer, data) = host.upload_buffer(allocated)?;
+             crate::host::name(&buffer, || {
+                 format!(
+                     "staging of {resource:?} {}x{}x{} f{}",
+@@ -2402,7 +2439,14 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
+         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+         waiting: std::sync::atomic::AtomicU64::new(0),
+         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
++        gpu: gpu_plan.map(|plan| gpu_detile::Gpu { plan, raw: std::sync::atomic::AtomicBool::new(false) }),
+     });
++    if let Some(gpu) = &s.gpu {
++        // The table the shader reads, written once.
++        let table = gpu.plan.table();
++        // SAFETY: inside the piece, whose size `piece_bytes` gave.
++        unsafe { std::ptr::copy_nonoverlapping(table.as_ptr(), s.data.add(gpu.plan.table_at as usize), table.len()) };
++    }
+     map.insert(resource as usize, s.clone());
+     Some(s)
+ }
+diff --git a/crates/victory-gpu/src/texture/ahead.rs b/crates/victory-gpu/src/texture/ahead.rs
+index 35c9b6fb..c0004be0 100644
+--- a/crates/victory-gpu/src/texture/ahead.rs
++++ b/crates/victory-gpu/src/texture/ahead.rs
+@@ -194,17 +194,21 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
+     WORKERS
+         .get_or_init(|| {
+             let host = crate::host::host()?;
++            // A compute queue while the card detiles (`VICTORY_GPU_DETILE`):
++            // a copy queue cannot dispatch, and a compute queue copies too.
++            let card = super::gpu_detile::on() && super::gpu_detile::Kernel::shared().is_some();
++            let kind = if card { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_COPY };
+             // SAFETY: plain object creation.
+             let queue: ID3D12CommandQueue = unsafe {
+                 host.device
+                     .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+-                        Type: D3D12_COMMAND_LIST_TYPE_COPY,
++                        Type: kind,
+                         ..Default::default()
+                     })
+                     .ok()?
+             };
+             for n in 0..2 {
+-                let worker = Worker::new(&host.device, queue.clone()).ok()?;
++                let worker = Worker::new(&host.device, queue.clone(), kind, card).ok()?;
+                 std::thread::Builder::new().name(format!("uploads ahead {n}")).spawn(move || worker.work()).ok()?;
+             }
+             Some(Queue(queue))
+@@ -218,20 +222,22 @@ struct Worker {
+     allocator: ID3D12CommandAllocator,
+     list: ID3D12GraphicsCommandList,
+     fence: ID3D12Fence,
++    /// The card's scratch for detiling on it (`VICTORY_GPU_DETILE`).
++    scratch: Option<super::gpu_detile::Scratch>,
+ }
+ 
+ // SAFETY: a worker's objects are its thread's own; the queue is free-threaded.
+ unsafe impl Send for Worker {}
+ 
+ impl Worker {
+-    fn new(device: &ID3D12Device, queue: ID3D12CommandQueue) -> windows::core::Result<Worker> {
++    fn new(device: &ID3D12Device, queue: ID3D12CommandQueue, kind: D3D12_COMMAND_LIST_TYPE, card: bool) -> windows::core::Result<Worker> {
+         // SAFETY: plain object creation.
+         unsafe {
+-            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+-            let list: ID3D12GraphicsCommandList =
+-                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
++            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind)?;
++            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None)?;
+             list.Close()?;
+-            Ok(Worker { queue, allocator, list, fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? })
++            let scratch = if card { super::gpu_detile::Scratch::new(device, super::gpu_detile::scratch_bytes()) } else { None };
++            Ok(Worker { queue, allocator, list, fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?, scratch })
+         }
+     }
+ 
+@@ -261,16 +267,61 @@ impl Worker {
+     }
+ 
+     fn copy(&self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
+-        for job in jobs {
++        use super::gpu_detile as card;
++        // The textures the card detiles: those that can, while the scratch
++        // has room (the others are detiled by the CPU as ever).
++        let mut room = self.scratch.as_ref().map_or(0, |s| s.size);
++        let mut by_card = vec![false; jobs.len()];
++        for (job, by_card) in jobs.iter().zip(&mut by_card) {
++            if let Some(gpu) = &job.staging.gpu {
++                let need = gpu.plan.scratch.next_multiple_of(512);
++                if need <= room {
++                    room -= need;
++                    *by_card = true;
++                } else if self.scratch.is_some() {
++                    card::STATS[2].fetch_add(1, Relaxed);
++                }
++            }
++        }
++        for (job, &by_card) in jobs.iter().zip(&by_card) {
++            card::RAW.set(by_card);
+             job.staging.refresh();
++            card::RAW.set(false);
+         }
++        // Those whose refresh left tiled bytes in the staging buffer.
++        let on_card: Vec<bool> = jobs
++            .iter()
++            .zip(&by_card)
++            .map(|(job, &by_card)| by_card && job.staging.gpu.as_ref().is_some_and(|g| g.raw.load(Relaxed)))
++            .collect();
+         // SAFETY: this worker's allocator and list, whose last submission has
+         // run; the jobs hold what the list names until after the wait.
+         unsafe {
+             self.allocator.Reset()?;
+             self.list.Reset(&self.allocator, None)?;
+-            for job in jobs {
+-                job.record(&self.list);
++            let mut bases = vec![0u64; jobs.len()];
++            if let (Some(scratch), Some(kernel), true) = (&self.scratch, card::Kernel::shared(), on_card.contains(&true)) {
++                kernel.bind(&self.list);
++                let linear = scratch.buffer.GetGPUVirtualAddress();
++                let mut at = 0u64;
++                for (i, job) in jobs.iter().enumerate().filter(|&(i, _)| on_card[i]) {
++                    let Some(gpu) = &job.staging.gpu else { continue };
++                    let tiled = job.staging.buffer.GetGPUVirtualAddress() + job.staging.base;
++                    bases[i] = at;
++                    kernel.dispatch(&self.list, &gpu.plan, tiled, tiled + gpu.plan.table_at, linear + at);
++                    at += gpu.plan.scratch.next_multiple_of(512);
++                    card::counted(gpu.plan.scratch);
++                }
++                scratch.to_copy(&self.list);
++            }
++            for (i, job) in jobs.iter().enumerate() {
++                match (&self.scratch, on_card[i]) {
++                    (Some(scratch), true) => job.record_from(&self.list, &scratch.buffer, bases[i]),
++                    _ => job.record(&self.list),
++                }
++            }
++            if let (Some(scratch), true) = (&self.scratch, on_card.contains(&true)) {
++                scratch.to_write(&self.list);
+             }
+             self.list.Close()?;
+             self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
+@@ -286,6 +337,16 @@ impl Job {
+     /// # Safety
+     /// `list` is an open copy list, and the job lives until it has run.
+     unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
++        // SAFETY: the caller's.
++        unsafe { self.record_from(list, &self.staging.buffer, self.staging.base) }
++    }
++
++    /// The copies from `source` at `base` (the staging buffer's own, or the
++    /// card's scratch where its rows were written).
++    ///
++    /// # Safety
++    /// As [`Job::record`]; `source` holds the rows at `base`.
++    unsafe fn record_from(&self, list: &ID3D12GraphicsCommandList, source: &ID3D12Resource, base: u64) {
+         let (s, texture) = (&self.staging, &self.copy.texture);
+         for (i, footprint) in s.footprints.iter().enumerate() {
+             let to = D3D12_TEXTURE_COPY_LOCATION {
+@@ -296,10 +357,10 @@ impl Job {
+             };
+             let from = D3D12_TEXTURE_COPY_LOCATION {
+                 // SAFETY: as above.
+-                pResource: unsafe { std::mem::transmute_copy(&s.buffer) },
++                pResource: unsafe { std::mem::transmute_copy(source) },
+                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: s.base + footprint.Offset, ..*footprint },
++                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: base + footprint.Offset, ..*footprint },
+                 },
+             };
+             // SAFETY: the caller's.
+@@ -313,6 +374,11 @@ fn finish(jobs: Vec<Arc<Job>>) {
+     for job in &jobs {
+         job.staging.uploaded.store(true, Relaxed);
+         job.staging.dirty.store(false, Relaxed);
++        // (What the card detiled is in the host texture: the buffer's tiled
++        // bytes are nobody's.)
++        if let Some(gpu) = &job.staging.gpu {
++            gpu.raw.store(false, Relaxed);
++        }
+         job.staging.note_held();
+         job.copy.ahead.store(DONE, Relaxed);
+         // (Its copy has run: the worker waited for it.)
+diff --git a/crates/victory-gpu/src/texture/gpu_detile.rs b/crates/victory-gpu/src/texture/gpu_detile.rs
+new file mode 100644
+index 00000000..fd81d050
+--- /dev/null
++++ b/crates/victory-gpu/src/texture/gpu_detile.rs
+@@ -0,0 +1,827 @@
++//! Detiling on the card (`VICTORY_GPU_DETILE=1`, off by default): a title
++//! texture's tiled bytes are copied as they are (one sequential copy, no
++//! address arithmetic) into the staging buffer, and a compute shader of ours
++//! writes the linear rows into a scratch buffer on the card, from which the
++//! copy into the host texture is recorded. The CPU's part shrinks to the
++//! read and the hash.
++//!
++//! What it is for, and what it is not. Measured on this PC
++//! (`cold_texture_costs`, one thread, warm): the CPU detile costs
++//! 0.051 ms/MB, the same as a plain copy into upload memory (0.046); the
++//! address arithmetic is not what it spends, the write-combined store is.
++//! So the gain is the detile pass's share of a texture's CPU time (about
++//! half of read + hash + detile), not the whole of it; and what remains of
++//! the CPU's work (reading title memory that may have left the working
++//! set, 0.19 ms/MB trimmed against 0.015 warm) is the next step of the
++//! design: opening the title's own pages as a heap and reading them from
++//! the shader (see `inplace.rs`), which this file does not do.
++//!
++//! Only the first uploads of `ahead` (its worker threads, whose queue is a
++//! compute queue while this is on, since a copy queue cannot dispatch)
++//! take this path; lists record the CPU-detiled copy as before. Only thin
++//! 2D layouts without pipe or bank XOR whose elements are 4, 8 or 16 bytes
++//! (RGBA8, BC1 to BC7, RGBA16F) are addressed here: [`plan`] says `None` for
++//! the rest and the CPU detiles them as before.
++//!
++//! The shader finds the address of an element as
++//! [`victory_formats::texture::Layout::offset`] does: the block (`y` and `x`
++//! divided by the block's sides, times the blocks in a row, shifted to the
++//! block's size) plus, for each bit of the coordinates inside the block, the
++//! address bit it lands on ([`victory_formats::texture::BitPositions`]).
++//! Mip tails shift the coordinates by the tail's place. [`locate`] is the
++//! same in Rust; the tests check it against the CPU detiler byte for byte,
++//! and the shader against it on the software adapter.
++//!
++//! Bounds: each upload worker has one scratch buffer of
++//! `VICTORY_GPU_DETILE_MB` (32) megabytes on the card, two workers, so 64 MB
++//! at most; a texture whose linear rows do not fit what is left of the
++//! scratch in a batch is detiled by the CPU. The staging buffer of a texture
++//! that can take this path is as large as its tiled bytes if they are more
++//! than its linear ones (plus 2 KB of table), which is the one other growth.
++
++use std::cell::Cell;
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
++
++use victory_formats::texture::{BitPositions, Dimension, Layout};
++use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::core::s;
++
++/// Whether the switch is on (`VICTORY_GPU_DETILE=1`).
++pub(crate) fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("VICTORY_GPU_DETILE").is_ok_and(|v| v.trim() == "1"))
++}
++
++/// The scratch of one worker, in bytes (`VICTORY_GPU_DETILE_MB`, 32; 1 to 256).
++pub(crate) fn scratch_bytes() -> u64 {
++    static MB: OnceLock<u64> = OnceLock::new();
++    *MB.get_or_init(|| std::env::var("VICTORY_GPU_DETILE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(32).clamp(1, 256)) << 20
++}
++
++thread_local! {
++    /// Set by an upload worker while it refreshes a texture it will detile
++    /// on the card: [`super::Staging::detile`] then copies the tiled bytes.
++    pub(crate) static RAW: Cell<bool> = const { Cell::new(false) };
++}
++
++/// Threads of a group; the dispatch is one-dimensional.
++const GROUP: u32 = 256;
++/// Subresources a plan holds at most (the table is 32 bytes each).
++const MOST_PARTS: usize = 64;
++const ENTRY: usize = 32;
++/// The shader's root constants, in 32-bit words.
++const WORDS: usize = 24;
++
++/// Where one subresource of the staging buffer lies.
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct Part {
++    pub mip: u32,
++    pub slice: u32,
++    /// Byte offset in the linear buffer, its row pitch and its rows.
++    pub offset: u64,
++    pub pitch: u32,
++    pub rows: u32,
++}
++
++/// What the shader is given for one texture.
++pub(crate) struct Plan {
++    /// A row of the table a subresource: first element, width, height,
++    /// linear offset; linear pitch, tiled base, blocks in a row, tail's
++    /// place (x low, y high).
++    pub entries: Vec<[u32; 8]>,
++    pub elements: u32,
++    pub bpe: u32,
++    pub bits: BitPositions,
++    /// Bytes the linear rows take (the footprints' total).
++    pub scratch: u64,
++    /// Where the table lies in the staging piece (bytes from its start).
++    pub table_at: u64,
++}
++
++/// A texture that takes the card's detile, in its staging buffer.
++pub(crate) struct Gpu {
++    pub plan: Plan,
++    /// The staging buffer holds tiled bytes for the card to detile (not
++    /// linear rows): set by the refresh that was asked to, cleared when the
++    /// upload ran or a CPU detile filled the buffer.
++    pub raw: AtomicBool,
++}
++
++/// Since the start: textures detiled on the card, their linear bytes,
++/// textures a worker's scratch had no room for, textures not addressed.
++pub(crate) static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
++
++/// The plan for a texture, or `None` (the CPU's). `parts` are the staging
++/// buffer's subresources in order, `total` the bytes of the linear rows,
++/// `read` the bytes of title memory the texture is read from.
++pub(crate) fn plan(layout: &Layout, parts: &[Part], total: u64, read: usize) -> Option<Plan> {
++    let bpe = layout.desc.element_bytes;
++    if !matches!(bpe, 4 | 8 | 16)
++        || layout.desc.dimension != Dimension::Tex2d
++        || parts.is_empty()
++        || parts.len() > MOST_PARTS
++        || total >= 1 << 32
++        || read as u64 >= 1 << 32
++    {
++        return None;
++    }
++    let bits = layout.bit_positions()?;
++    if bits.x.len() > 8 || bits.y.len() > 8 {
++        return None;
++    }
++    let mut start = 0u64;
++    let mut entries = Vec::with_capacity(parts.len());
++    for p in parts {
++        let m = layout.mips.get(p.mip as usize)?;
++        if p.slice >= layout.slices || m.width == 0 || m.height == 0 {
++            return None;
++        }
++        let row = u64::from(m.width) * u64::from(bpe);
++        if u64::from(p.pitch) < row || p.rows < m.height || !p.pitch.is_multiple_of(4) || !p.offset.is_multiple_of(4) {
++            return None;
++        }
++        // As the CPU's detile: the bytes it reads are in what was read.
++        if layout.bytes_from(p.mip) > read as u64 {
++            return None;
++        }
++        if p.offset + u64::from(m.height - 1) * u64::from(p.pitch) + row > total {
++            return None;
++        }
++        let base = u64::from(p.slice) * layout.slice_size + m.offset;
++        if base >= 1 << 32 {
++            return None;
++        }
++        let (tx, ty) = m.tail.map_or((0, 0), |t| (t.x, t.y));
++        if tx > 0xffff || ty > 0xffff {
++            return None;
++        }
++        entries.push([
++            start as u32,
++            m.width,
++            m.height,
++            p.offset as u32,
++            p.pitch,
++            base as u32,
++            m.pitch / layout.block[0],
++            tx | (ty << 16),
++        ]);
++        start += u64::from(m.width) * u64::from(m.height);
++    }
++    if start == 0 || start.div_ceil(u64::from(GROUP)) > 65535 {
++        return None;
++    }
++    let table_at = total.max(read as u64).next_multiple_of(512);
++    Some(Plan { entries, elements: start as u32, bpe, bits, scratch: total, table_at })
++}
++
++impl Plan {
++    /// The bytes of the table the shader reads.
++    pub(crate) fn table(&self) -> Vec<u8> {
++        self.entries.iter().flatten().flat_map(|w| w.to_le_bytes()).collect()
++    }
++
++    /// Bytes a staging piece needs for this texture: tiled bytes or linear
++    /// rows, whichever is more, then the table.
++    pub(crate) fn piece_bytes(&self) -> u64 {
++        self.table_at + (self.entries.len() * ENTRY) as u64
++    }
++
++    /// The shader's root constants.
++    pub(crate) fn constants(&self) -> [u32; WORDS] {
++        let mut k = [0u32; WORDS];
++        k[0] = self.bits.block_log2;
++        k[1] = self.entries.len() as u32;
++        k[2] = self.elements;
++        k[3] = self.bpe;
++        k[4] = self.bits.x.len() as u32;
++        k[5] = self.bits.y.len() as u32;
++        for (i, &b) in self.bits.x.iter().enumerate() {
++            k[8 + i] = b;
++        }
++        for (i, &b) in self.bits.y.iter().enumerate() {
++            k[16 + i] = b;
++        }
++        k
++    }
++
++    /// Groups the dispatch has.
++    pub(crate) fn groups(&self) -> u32 {
++        self.elements.div_ceil(GROUP)
++    }
++}
++
++/// What thread `t` of the shader does: the tiled byte offset it reads and
++/// the linear byte offset it writes (`bpe` bytes each).
++#[cfg(test)]
++pub(crate) fn locate(plan: &Plan, t: u32) -> (u64, u64) {
++    let (mut lo, mut hi) = (0, plan.entries.len() - 1);
++    while lo < hi {
++        let mid = (lo + hi).div_ceil(2);
++        if plan.entries[mid][0] <= t {
++            lo = mid;
++        } else {
++            hi = mid - 1;
++        }
++    }
++    let [first, width, _, lin, pitch, base, per_row, tail] = plan.entries[lo];
++    let local = t - first;
++    let (y, x) = (local / width, local % width);
++    let (xx, yy) = (x + (tail & 0xffff), y + (tail >> 16));
++    let (nx, ny) = (plan.bits.x.len() as u32, plan.bits.y.len() as u32);
++    let mut at = u64::from(base) + (((u64::from(yy >> ny) * u64::from(per_row)) + u64::from(xx >> nx)) << plan.bits.block_log2);
++    for (i, &bit) in plan.bits.x.iter().enumerate() {
++        at |= u64::from((xx >> i) & 1) << bit;
++    }
++    for (i, &bit) in plan.bits.y.iter().enumerate() {
++        at |= u64::from((yy >> i) & 1) << bit;
++    }
++    (at, u64::from(lin) + u64::from(y) * u64::from(pitch) + u64::from(x) * u64::from(plan.bpe))
++}
++
++/// The whole detile in Rust, thread by thread as the shader does it.
++#[cfg(test)]
++pub(crate) fn emulate(plan: &Plan, tiled: &[u8], linear: &mut [u8]) {
++    let n = plan.bpe as usize;
++    for t in 0..plan.elements {
++        let (from, to) = locate(plan, t);
++        linear[to as usize..][..n].copy_from_slice(&tiled[from as usize..][..n]);
++    }
++}
++
++const SOURCE: &str = r#"
++#define RS "RootFlags(0), RootConstants(num32BitConstants=24, b0), SRV(t0), SRV(t1), UAV(u0)"
++cbuffer K : register(b0) {
++    uint block_log2; uint count; uint total; uint bpe;
++    uint nx; uint ny; uint pad0; uint pad1;
++    uint4 xp[2]; uint4 yp[2];
++};
++ByteAddressBuffer tiled : register(t0);
++ByteAddressBuffer table : register(t1);
++RWByteAddressBuffer linear_out : register(u0);
++
++[RootSignature(RS)]
++[numthreads(256, 1, 1)]
++void detile(uint3 id : SV_DispatchThreadID) {
++    uint t = id.x;
++    if (t >= total) return;
++    uint lo = 0, hi = count - 1;
++    [loop] while (lo < hi) {
++        uint mid = (lo + hi + 1) >> 1;
++        if (table.Load(mid * 32) <= t) lo = mid; else hi = mid - 1;
++    }
++    uint4 a = table.Load4(lo * 32);
++    uint4 b = table.Load4(lo * 32 + 16);
++    uint local = t - a.x;
++    uint y = local / a.y;
++    uint x = local - y * a.y;
++    uint xx = x + (b.w & 0xffff);
++    uint yy = y + (b.w >> 16);
++    uint at = b.y + ((((yy >> ny) * b.z) + (xx >> nx)) << block_log2);
++    [unroll] for (uint i = 0; i < 8; i++) {
++        if (i < nx) at |= ((xx >> i) & 1) << xp[i >> 2][i & 3];
++        if (i < ny) at |= ((yy >> i) & 1) << yp[i >> 2][i & 3];
++    }
++    uint to = a.w + y * b.x + x * bpe;
++    if (bpe == 4) linear_out.Store(to, tiled.Load(at));
++    else if (bpe == 8) linear_out.Store2(to, tiled.Load2(at));
++    else linear_out.Store4(to, tiled.Load4(at));
++}
++"#;
++
++/// The shader's pipeline.
++pub(crate) struct Kernel {
++    root: ID3D12RootSignature,
++    pso: ID3D12PipelineState,
++}
++
++// SAFETY: D3D12 objects are free-threaded.
++unsafe impl Send for Kernel {}
++// SAFETY: as above.
++unsafe impl Sync for Kernel {}
++
++impl Kernel {
++    pub(crate) fn make(device: &ID3D12Device) -> windows::core::Result<Kernel> {
++        let code = crate::host::compile(SOURCE, s!("detile"), s!("cs_5_1"))?;
++        // SAFETY: the root signature is inside the shader; plain creations.
++        unsafe {
++            let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
++            let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
++                pRootSignature: std::mem::transmute_copy(&root),
++                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
++                ..Default::default()
++            })?;
++            Ok(Kernel { root, pso })
++        }
++    }
++
++    /// The kernel on the host's device, made on first use (`None`: it could
++    /// not be, said once; the CPU detiles).
++    pub(crate) fn shared() -> Option<&'static Kernel> {
++        static KERNEL: OnceLock<Option<Kernel>> = OnceLock::new();
++        KERNEL
++            .get_or_init(|| {
++                let host = crate::host::host()?;
++                match Kernel::make(&host.device) {
++                    Ok(k) => Some(k),
++                    Err(e) => {
++                        tracing::warn!(error = %e, "detiling on the card (VICTORY_GPU_DETILE) has no shader: the CPU detiles");
++                        None
++                    }
++                }
++            })
++            .as_ref()
++    }
++
++    /// Binds the pipeline on a list that can dispatch.
++    ///
++    /// # Safety
++    /// An open compute or direct list.
++    pub(crate) unsafe fn bind(&self, list: &ID3D12GraphicsCommandList) {
++        // SAFETY: the caller's.
++        unsafe {
++            list.SetComputeRootSignature(&self.root);
++            list.SetPipelineState(&self.pso);
++        }
++    }
++
++    /// Records the detile of one texture: `tiled` and `table` are the
++    /// addresses of its tiled bytes and its table, `linear` where its
++    /// rows go (a buffer in the unordered state).
++    ///
++    /// # Safety
++    /// After [`Kernel::bind`] on the same open list; the addresses name
++    /// live buffers of at least the sizes the plan says, which outlive the
++    /// list's run.
++    pub(crate) unsafe fn dispatch(&self, list: &ID3D12GraphicsCommandList, plan: &Plan, tiled: u64, table: u64, linear: u64) {
++        let k = plan.constants();
++        // SAFETY: the caller's.
++        unsafe {
++            list.SetComputeRoot32BitConstants(0, WORDS as u32, k.as_ptr().cast(), 0);
++            list.SetComputeRootShaderResourceView(1, tiled);
++            list.SetComputeRootShaderResourceView(2, table);
++            list.SetComputeRootUnorderedAccessView(3, linear);
++            list.Dispatch(plan.groups(), 1, 1);
++        }
++    }
++}
++
++/// The card's scratch of one upload worker: a buffer in the unordered state
++/// between lists.
++pub(crate) struct Scratch {
++    pub buffer: ID3D12Resource,
++    pub size: u64,
++}
++
++impl Scratch {
++    pub(crate) fn new(device: &ID3D12Device, size: u64) -> Option<Scratch> {
++        let mut made: Option<ID3D12Resource> = None;
++        // SAFETY: plain creation.
++        unsafe {
++            device
++                .CreateCommittedResource(
++                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
++                    D3D12_HEAP_FLAG_NONE,
++                    &D3D12_RESOURCE_DESC {
++                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++                        Width: size,
++                        Height: 1,
++                        DepthOrArraySize: 1,
++                        MipLevels: 1,
++                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++                        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
++                        ..Default::default()
++                    },
++                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                    None,
++                    &mut made,
++                )
++                .ok()?;
++        }
++        let buffer = made?;
++        crate::host::name(&buffer, || "scratch of detiling on the card".into());
++        Some(Scratch { buffer, size })
++    }
++
++    /// After the dispatches: the rows are what the copies read.
++    ///
++    /// # Safety
++    /// An open list; the buffer is in the unordered state.
++    pub(crate) unsafe fn to_copy(&self, list: &ID3D12GraphicsCommandList) {
++        let barrier = crate::host::transition(&self.buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
++        // SAFETY: the caller's.
++        unsafe { list.ResourceBarrier(&[barrier]) };
++    }
++
++    /// After the copies: the unordered state it is kept in.
++    ///
++    /// # Safety
++    /// An open list; the buffer is in the copy source state.
++    pub(crate) unsafe fn to_write(&self, list: &ID3D12GraphicsCommandList) {
++        let barrier = crate::host::transition(&self.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++        // SAFETY: the caller's.
++        unsafe { list.ResourceBarrier(&[barrier]) };
++    }
++}
++
++/// Counts one texture detiled on the card; says so at the first and then
++/// every 2000.
++pub(crate) fn counted(bytes: u64) {
++    let n = STATS[0].fetch_add(1, Relaxed) + 1;
++    let all = STATS[1].fetch_add(bytes, Relaxed) + bytes;
++    if n == 1 || n.is_multiple_of(2000) {
++        tracing::info!(
++            "textures detiled on the card (VICTORY_GPU_DETILE=1), since the start: {n}, {} MB of rows; {} left to the CPU for want of scratch, {} not addressed",
++            all >> 20,
++            STATS[2].load(Relaxed),
++            STATS[3].load(Relaxed)
++        );
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use victory_formats::texture::{Desc, Swizzle};
++
++    fn desc(w: u32, h: u32, mips: u32, array: u32, bpe: u32, block: u32, swizzle: Swizzle) -> Desc {
++        Desc {
++            dimension: Dimension::Tex2d,
++            width: w,
++            height: h,
++            depth: array,
++            mips,
++            element_bytes: bpe,
++            block,
++            samples: 1,
++            swizzle,
++        }
++    }
++
++    /// The subresources of `layout` as a host's footprints would lay them
++    /// out: rows of 256-byte pitch, each subresource at a multiple of 512.
++    pub(super) fn parts(layout: &Layout) -> (Vec<Part>, u64) {
++        let (mips, slices) = (layout.desc.mips, layout.slices);
++        let mut at = 0u64;
++        let mut out = vec![];
++        for slice in 0..slices {
++            for mip in 0..mips {
++                let m = &layout.mips[mip as usize];
++                let pitch = (m.width * layout.desc.element_bytes).next_multiple_of(256);
++                out.push(Part { mip, slice, offset: at, pitch, rows: m.height });
++                at = (at + u64::from(pitch) * u64::from(m.height)).next_multiple_of(512);
++            }
++        }
++        (out, at)
++    }
++
++    pub(super) fn bytes(n: usize, seed: u32) -> Vec<u8> {
++        let mut s = seed | 1;
++        (0..n)
++            .map(|_| {
++                s ^= s << 13;
++                s ^= s >> 17;
++                s ^= s << 5;
++                (s >> 7) as u8
++            })
++            .collect()
++    }
++
++    pub(super) fn cases() -> Vec<Desc> {
++        let mut out = vec![];
++        for swizzle in [Swizzle::SW_256B_S, Swizzle::SW_256B_D, Swizzle::SW_4KB_S, Swizzle::SW_4KB_D, Swizzle::SW_64KB_S, Swizzle::SW_64KB_D] {
++            for (bpe, block) in [(4, 1), (8, 4), (16, 4), (16, 1), (8, 1)] {
++                for (w, h, mips, array) in [(64, 64, 7, 1), (256, 128, 9, 1), (100, 60, 7, 1), (33, 17, 6, 1), (1024, 1024, 11, 1), (40, 40, 6, 3), (4, 4, 3, 1), (1, 1, 1, 1)] {
++                    out.push(desc(w, h, mips, array, bpe, block, swizzle));
++                }
++            }
++        }
++        out
++    }
++
++    /// The Rust form of the shader makes the CPU detiler's bytes, for every
++    /// swizzle mode without XOR, element size, odd sizes, mip tails and
++    /// array slices.
++    #[test]
++    fn the_shaders_arithmetic_makes_the_cpu_detilers_bytes() {
++        let mut checked = 0;
++        for d in cases() {
++            let Ok(layout) = Layout::new(&d) else { continue };
++            let (parts, total) = parts(&layout);
++            let read = layout.size as usize;
++            let Some(plan) = plan(&layout, &parts, total, read) else {
++                panic!("no plan for {d:?}");
++            };
++            let tiled = bytes(read, d.width ^ d.height << 8 ^ d.swizzle.0 << 20);
++            let mut cpu = vec![0xEEu8; total as usize];
++            for p in &parts {
++                let len = (p.pitch * p.rows) as usize;
++                layout
++                    .detile(&tiled, p.mip, p.slice, &mut cpu[p.offset as usize..][..len], p.pitch as usize, len)
++                    .unwrap_or_else(|e| panic!("{d:?} mip {} slice {}: {e:?}", p.mip, p.slice));
++            }
++            let mut card = vec![0xEEu8; total as usize];
++            emulate(&plan, &tiled, &mut card);
++            assert!(cpu == card, "{d:?}: the shader's bytes differ from the CPU's");
++            checked += 1;
++        }
++        assert!(checked > 200, "{checked}");
++    }
++
++    /// XOR modes, linear, thick and the small elements are not planned.
++    #[test]
++    fn what_is_not_addressed_has_no_plan() {
++        for (swizzle, bpe, block) in [(Swizzle::SW_64KB_R_X, 16, 4), (Swizzle::SW_64KB_S_X, 4, 1), (Swizzle::LINEAR, 4, 1), (Swizzle::SW_64KB_S, 1, 1), (Swizzle::SW_64KB_S, 2, 1)] {
++            let d = desc(64, 64, 7, 1, bpe, block, swizzle);
++            let Ok(layout) = Layout::new(&d) else { continue };
++            let (parts, total) = parts(&layout);
++            assert!(plan(&layout, &parts, total, layout.size as usize).is_none(), "{d:?}");
++        }
++    }
++
++    /// The shader itself, on the software adapter (never the title's card):
++    /// the bytes the dispatch writes are the CPU detiler's.
++    #[test]
++    fn the_shader_on_the_software_adapter_makes_the_cpu_detilers_bytes() {
++        use windows::Win32::Foundation::WAIT_OBJECT_0;
++        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
++        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
++        use windows::core::Interface;
++        // SAFETY: plain object creation and recording on a device of our own;
++        // every buffer outlives the wait for the submission.
++        unsafe {
++            let Ok(adapter) = crate::host::warp_adapter() else { return };
++            let mut device: Option<ID3D12Device> = None;
++            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
++                return;
++            }
++            let device = device.unwrap();
++            let kernel = Kernel::make(&device).expect("the shader compiles");
++            let queue: ID3D12CommandQueue = device
++                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() })
++                .unwrap();
++            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).unwrap();
++            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, None).unwrap();
++            list.Close().unwrap();
++            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
++            let event = CreateEventW(None, false, false, None).unwrap();
++            let buffer = |kind, state, flags, size: u64| {
++                let mut out: Option<ID3D12Resource> = None;
++                device
++                    .CreateCommittedResource(
++                        &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
++                        D3D12_HEAP_FLAG_NONE,
++                        &D3D12_RESOURCE_DESC {
++                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++                            Width: size,
++                            Height: 1,
++                            DepthOrArraySize: 1,
++                            MipLevels: 1,
++                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++                            Flags: flags,
++                            ..Default::default()
++                        },
++                        state,
++                        None,
++                        &mut out,
++                    )
++                    .unwrap();
++                out.unwrap()
++            };
++            let mut ran = 0;
++            let mut value = 0;
++            for d in cases().into_iter().step_by(7) {
++                let Ok(layout) = Layout::new(&d) else { continue };
++                let (parts, total) = parts(&layout);
++                let read = layout.size as usize;
++                let plan = plan(&layout, &parts, total, read).expect("a plan");
++                let tiled = bytes(read, 99 + ran);
++                // The staging piece: tiled bytes, then the table.
++                let size = plan.piece_bytes();
++                let up = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE, size);
++                let mut at = std::ptr::null_mut();
++                up.Map(0, None, Some(&mut at)).unwrap();
++                std::ptr::copy_nonoverlapping(tiled.as_ptr(), at.cast::<u8>(), read);
++                let table = plan.table();
++                std::ptr::copy_nonoverlapping(table.as_ptr(), at.cast::<u8>().add(plan.table_at as usize), table.len());
++                let scratch = Scratch::new(&device, total.next_multiple_of(512)).unwrap();
++                let back = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE, total);
++                allocator.Reset().unwrap();
++                list.Reset(&allocator, None).unwrap();
++                kernel.bind(&list);
++                let va = up.GetGPUVirtualAddress();
++                kernel.dispatch(&list, &plan, va, va + plan.table_at, scratch.buffer.GetGPUVirtualAddress());
++                scratch.to_copy(&list);
++                list.CopyBufferRegion(&back, 0, &scratch.buffer, 0, total);
++                scratch.to_write(&list);
++                list.Close().unwrap();
++                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
++                value += 1;
++                queue.Signal(&fence, value).unwrap();
++                fence.SetEventOnCompletion(value, event).unwrap();
++                assert_eq!(WaitForSingleObject(event, 30_000), WAIT_OBJECT_0);
++                assert!(device.GetDeviceRemovedReason().is_ok(), "{d:?}: the device was removed");
++                let mut out = std::ptr::null_mut();
++                back.Map(0, None, Some(&mut out)).unwrap();
++                let got = std::slice::from_raw_parts(out.cast::<u8>(), total as usize);
++                // Only the bytes the rows hold: the padding is nobody's.
++                let mut cpu = vec![0u8; total as usize];
++                for p in &parts {
++                    let len = (p.pitch * p.rows) as usize;
++                    layout.detile(&tiled, p.mip, p.slice, &mut cpu[p.offset as usize..][..len], p.pitch as usize, len).unwrap();
++                }
++                for p in &parts {
++                    let m = &layout.mips[p.mip as usize];
++                    let row = (m.width * layout.desc.element_bytes) as usize;
++                    for y in 0..m.height as usize {
++                        let o = p.offset as usize + y * p.pitch as usize;
++                        assert!(got[o..o + row] == cpu[o..o + row], "{d:?} mip {} slice {} row {y}: the card's bytes differ", p.mip, p.slice);
++                    }
++                }
++                back.Unmap(0, None);
++                ran += 1;
++            }
++            eprintln!("{ran} layouts detiled by the shader on the software adapter, byte for byte as the CPU does");
++            assert!(ran > 10, "{ran}");
++        }
++    }
++
++    /// What one texture costs on the card's own adapter, against the CPU's
++    /// way, in microseconds a texture: `cargo test -p victory-gpu --release
++    /// gpu_detile_costs -- --ignored --nocapture`. Makes a device of its own
++    /// (it does not touch a title that is running).
++    #[test]
++    #[ignore = "a measurement, not a check"]
++    fn gpu_detile_costs() {
++        use windows::Win32::Foundation::WAIT_OBJECT_0;
++        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
++        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
++        use windows::core::Interface;
++        // SAFETY: plain object creation and recording on a device of our own;
++        // everything outlives the waits.
++        unsafe {
++            let mut device: Option<ID3D12Device> = None;
++            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("a device");
++            let device = device.unwrap();
++            let kernel = Kernel::make(&device).expect("the shader compiles");
++            let queue: ID3D12CommandQueue = device
++                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() })
++                .unwrap();
++            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).unwrap();
++            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, None).unwrap();
++            list.Close().unwrap();
++            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
++            let event = CreateEventW(None, false, false, None).unwrap();
++            let mut value = 0u64;
++            let buffer = |kind, state, flags, size: u64| {
++                let mut out: Option<ID3D12Resource> = None;
++                device
++                    .CreateCommittedResource(
++                        &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
++                        D3D12_HEAP_FLAG_NONE,
++                        &D3D12_RESOURCE_DESC {
++                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++                            Width: size,
++                            Height: 1,
++                            DepthOrArraySize: 1,
++                            MipLevels: 1,
++                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++                            Flags: flags,
++                            ..Default::default()
++                        },
++                        state,
++                        None,
++                        &mut out,
++                    )
++                    .unwrap();
++                out.unwrap()
++            };
++            for (side, n) in [(256u32, 64usize), (1024, 16), (2048, 4)] {
++                let d = desc(side, side, side.ilog2() + 1, 1, 16, 4, Swizzle::SW_64KB_S);
++                let layout = Layout::new(&d).unwrap();
++                let (parts, total) = parts(&layout);
++                let read = layout.size as usize;
++                let plan = plan(&layout, &parts, total, read).unwrap();
++                let tiled = bytes(read, 5);
++                let size = plan.piece_bytes();
++                let mut texture = None;
++                device
++                    .CreateCommittedResource(
++                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
++                        D3D12_HEAP_FLAG_NONE,
++                        &D3D12_RESOURCE_DESC {
++                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++                            Width: u64::from(side),
++                            Height: side,
++                            DepthOrArraySize: 1,
++                            MipLevels: layout.desc.mips as u16,
++                            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_BC7_UNORM,
++                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                            ..Default::default()
++                        },
++                        D3D12_RESOURCE_STATE_COPY_DEST,
++                        None,
++                        &mut texture,
++                    )
++                    .unwrap();
++                let texture: ID3D12Resource = texture.unwrap();
++                let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); parts.len()];
++                device.GetCopyableFootprints(&texture.GetDesc(), 0, parts.len() as u32, 0, Some(footprints.as_mut_ptr()), None, None, None);
++                let ups: Vec<(ID3D12Resource, *mut u8)> = (0..n)
++                    .map(|_| {
++                        let up = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE, size.max(total));
++                        let mut at = std::ptr::null_mut();
++                        up.Map(0, None, Some(&mut at)).unwrap();
++                        (up, at.cast::<u8>())
++                    })
++                    .collect();
++                let scratch = Scratch::new(&device, (n as u64 * total.next_multiple_of(512)).max(1 << 20)).unwrap();
++                let table = plan.table();
++                let mut run = |record: &dyn Fn(&ID3D12GraphicsCommandList)| -> f64 {
++                    allocator.Reset().unwrap();
++                    list.Reset(&allocator, None).unwrap();
++                    let began = std::time::Instant::now();
++                    record(&list);
++                    list.Close().unwrap();
++                    queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
++                    value += 1;
++                    queue.Signal(&fence, value).unwrap();
++                    fence.SetEventOnCompletion(value, event).unwrap();
++                    assert_eq!(WaitForSingleObject(event, 30_000), WAIT_OBJECT_0);
++                    began.elapsed().as_secs_f64() * 1e6
++                };
++                let copy = |from: &ID3D12Resource, base: u64, footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT], list: &ID3D12GraphicsCommandList| {
++                    for (i, f) in footprints.iter().enumerate() {
++                        let to = D3D12_TEXTURE_COPY_LOCATION {
++                            pResource: std::mem::transmute_copy(&texture),
++                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
++                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
++                        };
++                        let src = D3D12_TEXTURE_COPY_LOCATION {
++                            pResource: std::mem::transmute_copy(from),
++                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
++                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
++                                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: base + f.Offset, ..*f },
++                            },
++                        };
++                        list.CopyTextureRegion(&to, 0, 0, 0, &src, None);
++                    }
++                };
++                let rounds = 20;
++                // The CPU's way: detile into upload memory, then the copy.
++                let (mut cpu_detile, mut cpu_total) = (0.0, 0.0);
++                for _ in 0..rounds {
++                    let began = std::time::Instant::now();
++                    for (_, at) in &ups {
++                        for (p, f) in parts.iter().zip(&footprints) {
++                            let len = (p.pitch * p.rows) as usize;
++                            let out = std::slice::from_raw_parts_mut(at.add(f.Offset as usize), len);
++                            layout.detile(&tiled, p.mip, p.slice, out, f.Footprint.RowPitch as usize, len).unwrap();
++                        }
++                    }
++                    cpu_detile += began.elapsed().as_secs_f64() * 1e6;
++                    let copied = run(&|l| ups.iter().for_each(|(up, _)| copy(up, 0, &footprints, l)));
++                    cpu_total += copied;
++                }
++                // The card's way: the tiled bytes copied as they are, then
++                // the dispatches and the copies from the scratch.
++                let (mut raw_copy, mut gpu_run) = (0.0, 0.0);
++                for _ in 0..rounds {
++                    let began = std::time::Instant::now();
++                    for (_, at) in &ups {
++                        std::ptr::copy_nonoverlapping(tiled.as_ptr(), *at, read);
++                        std::ptr::copy_nonoverlapping(table.as_ptr(), at.add(plan.table_at as usize), table.len());
++                    }
++                    raw_copy += began.elapsed().as_secs_f64() * 1e6;
++                    gpu_run += run(&|l| {
++                        kernel.bind(l);
++                        let linear = scratch.buffer.GetGPUVirtualAddress();
++                        for (i, (up, _)) in ups.iter().enumerate() {
++                            let va = up.GetGPUVirtualAddress();
++                            kernel.dispatch(l, &plan, va, va + plan.table_at, linear + i as u64 * total.next_multiple_of(512));
++                        }
++                        scratch.to_copy(l);
++                        for i in 0..n {
++                            copy(&scratch.buffer, i as u64 * total.next_multiple_of(512), &footprints, l);
++                        }
++                        scratch.to_write(l);
++                    });
++                }
++                let per = |x: f64| x / (rounds * n) as f64;
++                eprintln!(
++                    "BC7 {side}x{side} ({} MB tiled): CPU detile into upload memory {:.0} us, then its copy on the card (submission, waited) {:.0} us; \
++                     card way: tiled bytes copied {:.0} us, then dispatch and copy on the card (submission, waited) {:.0} us",
++                    read >> 20,
++                    per(cpu_detile),
++                    per(cpu_total),
++                    per(raw_copy),
++                    per(gpu_run)
++                );
++            }
++        }
++    }
++}

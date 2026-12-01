@@ -1,0 +1,45 @@
+From d3750448181f389cab1f4005c755d0b56ef8938f Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 22:29:52 +0000
+Subject: [PATCH 121/156] Leila: frame generation's reserve does not ask DLSS-G
+ for an estimate out of step with the present
+
+slDLSSGGetState must run in step with the present: called when the options were set, Streamline warned and could not lock its sync mutex, and the estimate came back as 0 bytes. The reserve now adapts to DLSS-G's out-of-VRAM answers only, as it did when no estimate came.
+---
+ crates/victory-gpu/src/streamline.rs | 23 +++++------------------
+ 1 file changed, 5 insertions(+), 18 deletions(-)
+
+diff --git a/crates/victory-gpu/src/streamline.rs b/crates/victory-gpu/src/streamline.rs
+index 0e939611..c630ad97 100644
+--- a/crates/victory-gpu/src/streamline.rs
++++ b/crates/victory-gpu/src/streamline.rs
+@@ -1869,24 +1869,11 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
+             FG_OUT_OF_VRAM.fetch_add(1, Relaxed);
+             tracing::warn!(times = generated + 1, "DLSS Frame Generation is on with the card's memory past its budget: frames may come unevenly (the launcher leaves it room when it is on from the start)");
+         }
+-        if on
+-            && (code == 0 || code == 39)
+-            && let Some(get_state) = functions.dlssg_get_state
+-        {
+-            // What it takes of the card's memory with these options: the
+-            // texture queue's reserve for it follows (`resource::framegen_reserve_bytes`).
+-            let mut state = abi::DlssgState::default();
+-            // SAFETY: a structure to fill, with the options just set.
+-            let got = unsafe { get_state(&viewport, &mut state, &options) };
+-            if got == 0 && state.estimated_vram_usage_in_bytes > 0 {
+-                FG_VRAM.store(state.estimated_vram_usage_in_bytes, Relaxed);
+-                tracing::info!(mb = state.estimated_vram_usage_in_bytes >> 20, "DLSS Frame Generation: card memory it takes, as it reports");
+-            } else {
+-                if FG_VRAM.load(Relaxed) == 0 {
+-                    FG_VRAM.store(u64::MAX, Relaxed);
+-                }
+-                tracing::warn!(code = got, bytes = state.estimated_vram_usage_in_bytes, "DLSS Frame Generation: no estimate of the card memory it takes");
+-            }
++        // No estimate is asked of DLSS-G here: slDLSSGGetState must run in step with the present
++        // (Streamline warns and its sync mutex fails otherwise), and with these options it gave none
++        // (0 bytes). The reserve adapts to its out-of-VRAM answers instead (esource::framegen_reserve_bytes).
++        if on && FG_VRAM.load(Relaxed) == 0 {
++            FG_VRAM.store(u64::MAX, Relaxed);
+         }
+         if code == 0 || code == 39 {
+             FG_LIVE.store(on, Relaxed);

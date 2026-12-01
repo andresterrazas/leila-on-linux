@@ -1,0 +1,760 @@
+From ed07a65b6b4b43aa7cbb79a2e1f9da9e59e8416e Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 00:31:59 +0000
+Subject: [PATCH 075/156] Leila: the card's time by pipeline counts every bind,
+ and VICTORY_LOST_WORK=1 logs the work dropped for a pipeline not made yet
+
+One run can now name the shaders behind the card's time and the draws dropped for a late pipeline. Both are off by default and only look: nothing they know changes what is drawn.
+
+Card time by pipeline (`VICTORY_CARD_METER_PIPELINES=1`, existing, off): the table of the card's time per pipeline (every 256 frames, the pipeline named by its shaders' hashes, e.g. `[compute 1a2b.., ...]`) timed only the first bind of a pipeline in a list. A pipeline bound again in the same list (A, B, A) was not timed: the draws after the second A went to B. Now every bind starts a timestamp pair of its own and ends the one before it. `VICTORY_CARD_METER_REBINDS=0` is the old reading. The table's map is bounded (20,000 names). The per-kind table and the per-list names are as before. Vesper's own timing (`VESPER_GPU_TIMING`, `VESPER_CARD_SPANS`) is this tree's `VICTORY_GPU_TIMING` and the card meter already; nothing else of it was missing.
+
+Lost-work log (`VICTORY_LOST_WORK=1`, off): `lost.rs` of miranda, wired into this tree's draw paths (`draw`, `draw_indexed`, mesh and compute dispatches, the indirect executions, and the indexed rectangles a pipeline not made yet cannot complete). A draw or dispatch dropped because its host pipeline is not made yet (not one that cannot be made, nor one left out on purpose: `make::late`) is kept by its pipeline, kind, targets (size and format), depth and first viewport. One that has not run 10 s after its last drop is said once (`not run since`, with the shaders' stage and hash), and said again if it runs after all within 60 s. Each dropped dispatch and each dropped character bake (`bake_shader`, `bake_shaped`, the same test `is_bake_draw` makes) is also said on its own as it happens, with a line limit of its own. Every ten seconds a summary. Bounded: 20,000 works, 2,000 lines of each kind. Draws of a pipeline with work looked out for take the log's lock, so runs compared with each other must all have it on or all off.
+
+`Pending` gains `waited`, `shaders_text`, `unmade`, `any_shader` and `make::late`; `pipeline::pending` and `pipeline::late`; `is_bake_draw` is split into `bake_shader` and `bake_shaped` (same result).
+
+Ported from miranda (OBERON-gg/miranda, GPL-3.0): lost.rs and its wiring in draw.rs, make.rs, pipeline.rs and host.rs.
+
+Unverified in game: how many of the dropped works are not run since in a real load, and the card-time table on the owner's card.
+
+Tests: lost (dispatches_do_not_use_up_the_lines_of_bakes, work_is_told_apart_by_its_target, work_not_run_since_is_said_once_and_when_it_runs_after_all, work_is_looked_out_for_only_so_long, work_that_was_not_dropped_is_not_kept), cardmeter (a_pipeline_bound_again_is_timed_unless_the_switch_says_not).
+---
+ crates/victory-gpu/src/cardmeter.rs     |  24 +-
+ crates/victory-gpu/src/draw.rs          |  91 +++++-
+ crates/victory-gpu/src/host.rs          |  15 +-
+ crates/victory-gpu/src/lib.rs           |   1 +
+ crates/victory-gpu/src/lost.rs          | 372 ++++++++++++++++++++++++
+ crates/victory-gpu/src/pipeline.rs      |  13 +
+ crates/victory-gpu/src/pipeline/make.rs |  28 ++
+ 7 files changed, 536 insertions(+), 8 deletions(-)
+ create mode 100644 crates/victory-gpu/src/lost.rs
+
+diff --git a/crates/victory-gpu/src/cardmeter.rs b/crates/victory-gpu/src/cardmeter.rs
+index 5627cfdb..8ec1fe0e 100644
+--- a/crates/victory-gpu/src/cardmeter.rs
++++ b/crates/victory-gpu/src/cardmeter.rs
+@@ -235,6 +235,19 @@ pub(crate) fn pipelines() -> bool {
+     *ON.get_or_init(|| on() && std::env::var_os("VICTORY_CARD_METER_PIPELINES").is_some_and(|v| v == "1"))
+ }
+ 
++/// Whether a pipeline bound again in the same list starts a pair of its own
++/// (`VICTORY_CARD_METER_REBINDS=0`: no, as before the switch: only the first bind
++/// of a pipeline in a list was timed, and the time of the draws after a later
++/// bind went to the pipeline bound last). Only with [`pipelines`].
++pub(crate) fn rebinds() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| rebinds_from(std::env::var("VICTORY_CARD_METER_REBINDS").ok().as_deref()))
++}
++
++fn rebinds_from(value: Option<&str>) -> bool {
++    value != Some("0")
++}
++
+ /// The pipeline `name` is bound on `list` here: the first timestamp of a
+ /// pair that [`end`] closes where the next pipeline is bound or the list
+ /// ends. What the card does between the two (the draws or dispatches of
+@@ -337,7 +350,9 @@ pub(crate) fn collect() {
+                 }
+             }
+             Kind::Pipeline => {
+-                if let Some(name) = m.names.remove(&pair) {
++                if let Some(name) = m.names.remove(&pair)
++                    && (m.by_pipeline.len() < 20_000 || m.by_pipeline.contains_key(&name))
++                {
+                     let e = m.by_pipeline.entry(name).or_insert((0, 0));
+                     e.0 += 1;
+                     e.1 += us;
+@@ -400,6 +415,13 @@ mod tests {
+         assert_eq!(name_of(&names), format!("3 pipelines: {} / compute CS_Blur", "a".repeat(60)));
+     }
+ 
++    #[test]
++    fn a_pipeline_bound_again_is_timed_unless_the_switch_says_not() {
++        assert!(rebinds_from(None));
++        assert!(rebinds_from(Some("1")));
++        assert!(!rebinds_from(Some("0")));
++    }
++
+     #[test]
+     fn a_pairs_length_is_in_microseconds_of_the_queues_clock() {
+         assert_eq!(micros(1_000, 11_000, 10_000_000), 1_000);
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 9310682c..82d49b70 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -341,6 +341,12 @@ pub(crate) const BAKE_PIXEL_SHADERS: [&str; 7] = [
+ /// permutations beyond `BAKE_PIXEL_SHADERS`.
+ const BAKE_GEOMETRY_SHADERS: [&str; 2] = ["089d6271be6650ef", "d4111a6e6ea49d91"];
+ 
++/// Whether `shader` is a program of the title's decoration bake.
++fn bake_shader(shader: &crate::pipeline::Shader) -> bool {
++    let h = shader.hash.as_str();
++    BAKE_PIXEL_SHADERS.contains(&h) || BAKE_GEOMETRY_SHADERS.contains(&h)
++}
++
+ /// Since the start: early runs of the texture pass, and those of them
+ /// made for a bake draw.
+ pub(crate) static EARLY_TEXTURE_PASSES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+@@ -2013,6 +2019,13 @@ impl State {
+             return false;
+         }
+         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
++            self.note_late(if mesh {
++                "mesh dispatch"
++            } else if indexed {
++                "indexed draw"
++            } else {
++                "draw"
++            });
+             return false;
+         };
+         if p.compute || p.mesh != mesh {
+@@ -2861,12 +2874,12 @@ impl State {
+     /// (`>= 512x512`) so unseen NPC/head/clothing shader permutations never
+     /// bake `neutral()` or `null` stand-ins into permanent ped textures.
+     fn is_bake_draw(&self, p: &HostPipeline) -> bool {
+-        if p.stages.iter().any(|s| {
+-            let h = s.shader.hash.as_str();
+-            BAKE_PIXEL_SHADERS.contains(&h) || BAKE_GEOMETRY_SHADERS.contains(&h)
+-        }) {
+-            return true;
+-        }
++        p.stages.iter().any(|s| bake_shader(&s.shader)) || self.bake_shaped()
++    }
++
++    /// Whether the targets are those of a bake by their number and shape
++    /// ([`State::is_bake_draw`]).
++    fn bake_shaped(&self) -> bool {
+         self.depth == 0
+             && self.targets.len() >= 4
+             && self
+@@ -2876,6 +2889,56 @@ impl State {
+                 .is_some_and(|(w, h, _)| w >= 512 && w == u64::from(h))
+     }
+ 
++    /// What `crate::lost` knows a draw or dispatch of `kind` by, for the
++    /// pipeline whose count of works looked out for is `waited`.
++    fn lost_work(&self, kind: &'static str, waited: &std::sync::Arc<std::sync::atomic::AtomicU32>) -> crate::lost::Work {
++        if kind.ends_with("dispatch") && !kind.starts_with("mesh") {
++            return crate::lost::Work::new(waited, kind, Vec::new(), 0, [0; 4]);
++        }
++        let targets = self
++            .targets
++            .iter()
++            .map(|&t| {
++                let (w, h, format) = crate::resource::texture_kind(t as This).unwrap_or_default();
++                (t, w, h, format)
++            })
++            .collect();
++        let viewport = self.viewports.first().map_or([0; 4], |v| [v.TopLeftX, v.TopLeftY, v.Width, v.Height].map(|x| x as i32));
++        crate::lost::Work::new(waited, kind, targets, self.depth, viewport)
++    }
++
++    /// A draw or dispatch of `kind` was dropped, as [`crate::pipeline::host_pipeline`]
++    /// gave none: logged if it was not made yet (`crate::lost`, `VICTORY_LOST_WORK=1`).
++    fn note_late(&self, kind: &'static str) {
++        if !crate::lost::on() {
++            return;
++        }
++        let Some(p) = crate::pipeline::late(self.pipeline as This) else {
++            return;
++        };
++        let compute = kind.ends_with("dispatch") && !kind.starts_with("mesh");
++        let single = if compute {
++            Some("a dispatch")
++        } else if p.any_shader(bake_shader) || self.bake_shaped() {
++            Some(crate::lost::BAKE)
++        } else {
++            None
++        };
++        crate::lost::dropped(self.lost_work(kind, &p.waited), &p.waited, || p.shaders_text(), single);
++    }
++
++    /// A draw or dispatch of `kind` was recorded (`crate::lost`).
++    fn note_ran(&self, kind: &'static str) {
++        if !crate::lost::on() {
++            return;
++        }
++        if let Some(p) = crate::pipeline::pending(self.pipeline as This)
++            && p.waited.load(Ordering::Relaxed) != 0
++        {
++            crate::lost::ran(&self.lost_work(kind, &p.waited));
++        }
++    }
++
+     /// The title slots a draw of the title's bake can pick textures from.
+     ///
+     /// The bake programs (`PS_BakeDecorations_*`, `PS_DecorationBlend_*`,
+@@ -4073,6 +4136,7 @@ impl State {
+                 pipeline = format_args!("{:#x}", self.pipeline),
+                 "a dispatch without a host pipeline dropped"
+             );
++            self.note_late("dispatch");
+             DROPPED.fetch_add(1, Ordering::Relaxed);
+             #[cfg(feature = "diagnostics")]
+             {
+@@ -4127,6 +4191,7 @@ impl State {
+         crate::rtlog::dispatched(&p.name, crate::pipeline::is_builder(self.pipeline as This));
+         // SAFETY: an open list with everything set.
+         unsafe { list.list.Dispatch(x, y, z) };
++        self.note_ran("dispatch");
+         self.buffers_written();
+         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+@@ -4855,6 +4920,7 @@ impl State {
+                     }
+                     // SAFETY: an open list with everything set.
+                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
++                    self.note_ran("mesh dispatch");
+                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+                     self.mesh_scissor(list, false);
+                     DRAWN.fetch_add(1, Ordering::Relaxed);
+@@ -5424,6 +5490,7 @@ impl State {
+             if frontend.is_some() {
+                 viewports(list, &self.viewports);
+             }
++            self.note_ran("draw");
+             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+             DRAWN.fetch_add(1, Ordering::Relaxed);
+         }
+@@ -5595,6 +5662,9 @@ impl State {
+         // Indexed rectangles are drawn by the rectangle geometry stage
+         // alone (nothing expands them on the CPU).
+         let lost = self.topology == RECTANGLES && !self.completes_rects();
++        if lost && crate::lost::on() && crate::pipeline::pending(self.pipeline as This).is_some_and(|p| p.unmade()) {
++            self.note_late("indexed draw");
++        }
+         if lost {
+             once!("indexed rectangles not drawn");
+         }
+@@ -5607,6 +5677,7 @@ impl State {
+                 list.list
+                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
+             };
++            self.note_ran("indexed draw");
+             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+             DRAWN.fetch_add(1, Ordering::Relaxed);
+         }
+@@ -5719,7 +5790,14 @@ impl State {
+         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
+         #[cfg(not(feature = "diagnostics"))]
+         let why = |_: &str| {};
++        let work = match kind {
++            DRAW => "indirect draw",
++            INDEXED => "indirect indexed draw",
++            DISPATCH => "indirect dispatch",
++            _ => "mesh indirect dispatch",
++        };
+         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
++            self.note_late(work);
+             #[cfg(feature = "diagnostics")]
+             crate::pipeline::note_drop(self.pipeline as This);
+             return false;
+@@ -6009,6 +6087,7 @@ impl State {
+         } else {
+             DRAWN.fetch_add(1, Ordering::Relaxed);
+         }
++        self.note_ran(work);
+         true
+     }
+ }
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 2b053a77..41f4b80f 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -8120,8 +8120,13 @@ impl HostList {
+                 pipelines.insert(name.to_owned());
+             }
+         }
++        self.meter_pipeline(name);
++    }
++
++    /// With [`crate::cardmeter::pipelines`]: the pipeline `name` is bound
++    /// here, and the one before it ends here on the card's clock.
++    fn meter_pipeline(&self, name: &str) {
+         if crate::cardmeter::pipelines() {
+-            // The pipeline before it ends here on the card's clock.
+             crate::cardmeter::end(&self.list, crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed)));
+             self.pipeline_meter.store(crate::cardmeter::begin_named(&self.list, name).raw(), Ordering::Relaxed);
+         }
+@@ -8134,6 +8139,13 @@ impl HostList {
+         {
+             let mut deferred = self.deferred();
+             if !deferred.bound.insert(pso.as_raw() as usize) {
++                drop(deferred);
++                // Bound again in this list: what the card does from here is
++                // its time, not the time of the pipeline bound last
++                // (`VICTORY_CARD_METER_REBINDS=0`: as before, counted to that one).
++                if crate::cardmeter::rebinds() {
++                    self.meter_pipeline(name);
++                }
+                 return;
+             }
+             deferred.kept.push(pso.clone().into());
+@@ -10802,6 +10814,7 @@ impl Meter {
+             return;
+         }
+         frame_times_line(&mut self.intervals);
++        crate::lost::report();
+         let drawn = crate::draw::drawn();
+         let frames = f64::from(self.frames);
+         let fps = frames / elapsed.as_secs_f64();
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index 55f69c9b..681830e0 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -63,6 +63,7 @@ pub static MNK_BINDINGS_CHANGED: std::sync::atomic::AtomicU32 = std::sync::atomi
+ #[cfg(windows)]
+ mod indirect;
+ mod inflight;
++mod lost;
+ #[cfg(windows)]
+ mod inplace;
+ #[cfg(windows)]
+diff --git a/crates/victory-gpu/src/lost.rs b/crates/victory-gpu/src/lost.rs
+new file mode 100644
+index 00000000..e729dca5
+--- /dev/null
++++ b/crates/victory-gpu/src/lost.rs
+@@ -0,0 +1,372 @@
++//! Ported from miranda (OBERON-gg/miranda, GPL-3.0).
++//!
++//! Which draws and dispatches were dropped because their host pipeline was
++//! not made yet, and which of them did not run afterwards
++//! (`VICTORY_LOST_WORK=1`; off by default). It only looks and logs: nothing
++//! it knows changes what is drawn.
++//!
++//! `crate::pipeline`'s `make` drops a draw or dispatch whose pipeline is not
++//! ready within its budget. Most draws come again in the next frame; what the
++//! title does once does not. The frame line counts all drops together (some
++//! 310 a frame in good runs too, most of them for other reasons), which does
++//! not tell the two apart.
++//!
++//! A piece of work is its pipeline, its kind, its targets (resource, size and
++//! format), its depth target and its first viewport. One that has not run
++//! [`LOST_AFTER_MS`] after its last drop is said, once ("not run since"), and
++//! said again if it runs after all within [`WATCH_MS`] of that drop.
++//!
++//! What it cannot tell:
++//! - "Not run since" is not proof of a fault: the title may not have wanted
++//!   it again, or has a new texture for the same purpose.
++//! - "Ran later" is not proof that nothing was lost: one of several draws
++//!   into the same place may have been the one dropped. So each dropped
++//!   dispatch (whose targets are not known here) and each dropped character
++//!   bake is also said on its own, as it happens.
++//! - Work dropped for any other reason is not here.
++//!
++//! Draws of pipelines with work waited for take a lock, so it costs some time
++//! while pipelines are late: runs compared with each other must all have it
++//! on, or all off.
++
++use std::collections::HashMap;
++use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
++use std::sync::{Arc, Mutex, OnceLock};
++
++/// How long after its last drop a piece of work that has not run is said.
++const LOST_AFTER_MS: u64 = 10_000;
++/// How long after its last drop a piece of work is looked out for.
++const WATCH_MS: u64 = 60_000;
++/// The most pieces of work kept, and the most lines of each kind; what is
++/// over them is counted in the summary.
++const MOST_WORKS: usize = 20_000;
++const MOST_LINES: u64 = 2_000;
++
++/// Whether the log is on (`VICTORY_LOST_WORK=1`).
++pub(crate) fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_LOST_WORK").is_some_and(|v| v == "1"))
++}
++
++/// A target: the title's resource, its width, height and format (0 if not
++/// known).
++pub(crate) type Target = (usize, u64, u32, u32);
++
++/// What a piece of work is known by.
++#[derive(Clone, PartialEq, Eq, Hash, Debug)]
++pub(crate) struct Work {
++    /// The address of its pipeline's counter (kept alive by [`Entry`]).
++    pipeline: usize,
++    kind: &'static str,
++    targets: Vec<Target>,
++    depth: usize,
++    viewport: [i32; 4],
++}
++
++impl Work {
++    pub(crate) fn new(
++        waited: &Arc<AtomicU32>,
++        kind: &'static str,
++        targets: Vec<Target>,
++        depth: usize,
++        viewport: [i32; 4],
++    ) -> Self {
++        Self { pipeline: Arc::as_ptr(waited) as usize, kind, targets, depth, viewport }
++    }
++
++    fn text(&self) -> String {
++        let targets: Vec<String> =
++            self.targets.iter().map(|(at, w, h, format)| format!("{w}x{h} f{format} {at:#x}")).collect();
++        format!(
++            "{} into [{}]{} viewport {:?}",
++            self.kind,
++            targets.join(", "),
++            if self.depth == 0 { "" } else { " with depth" },
++            self.viewport
++        )
++    }
++}
++
++struct Entry {
++    /// Its pipeline's count of works looked out for: one is this one's while
++    /// `waiting`.
++    waited: Arc<AtomicU32>,
++    shaders: String,
++    first_frame: u64,
++    last_frame: u64,
++    last_ms: u64,
++    drops: u64,
++    waiting: bool,
++    said: bool,
++}
++
++/// What was dropped, and what became of it.
++#[derive(Default)]
++struct Book {
++    works: HashMap<Work, Entry>,
++    /// Since the start: drops, drops over [`MOST_WORKS`], works that ran
++    /// after their last drop, works said as not run since, and of those the
++    /// ones that ran after all.
++    drops: u64,
++    over: u64,
++    ran: u64,
++    lost: u64,
++    ran_after_all: u64,
++}
++
++impl Book {
++    fn dropped(&mut self, work: Work, waited: &Arc<AtomicU32>, shaders: impl FnOnce() -> String, frame: u64, ms: u64) {
++        self.drops += 1;
++        if let Some(e) = self.works.get_mut(&work) {
++            e.drops += 1;
++            e.last_frame = frame;
++            e.last_ms = ms;
++            if !e.waiting {
++                e.waiting = true;
++                e.said = false;
++                e.waited.fetch_add(1, Relaxed);
++            }
++            return;
++        }
++        if self.works.len() >= MOST_WORKS {
++            self.over += 1;
++            return;
++        }
++        waited.fetch_add(1, Relaxed);
++        let entry = Entry {
++            waited: waited.clone(),
++            shaders: shaders(),
++            first_frame: frame,
++            last_frame: frame,
++            last_ms: ms,
++            drops: 1,
++            waiting: true,
++            said: false,
++        };
++        self.works.insert(work, entry);
++    }
++
++    /// `work` ran: the entry, if it was said as not run since.
++    fn ran(&mut self, work: &Work) -> Option<&Entry> {
++        let e = self.works.get_mut(work)?;
++        if !e.waiting {
++            return None;
++        }
++        e.waiting = false;
++        e.waited.fetch_sub(1, Relaxed);
++        self.ran += 1;
++        if !e.said {
++            return None;
++        }
++        self.ran_after_all += 1;
++        Some(e)
++    }
++
++    /// The works to say now as not run since their last drop; those looked
++    /// out for long enough are looked out for no more.
++    fn settle(&mut self, ms: u64) -> Vec<(&Work, &Entry)> {
++        let mut now = Vec::new();
++        for (work, e) in &mut self.works {
++            if !e.waiting {
++                continue;
++            }
++            let since = ms.saturating_sub(e.last_ms);
++            if since >= LOST_AFTER_MS && !e.said {
++                e.said = true;
++                self.lost += 1;
++                now.push(work.clone());
++            }
++            if since >= WATCH_MS {
++                e.waiting = false;
++                e.waited.fetch_sub(1, Relaxed);
++            }
++        }
++        now.iter().filter_map(|w| self.works.get_key_value(w)).collect()
++    }
++
++    fn waiting(&self) -> usize {
++        self.works.values().filter(|e| e.waiting).count()
++    }
++}
++
++static BOOK: Mutex<Option<Book>> = Mutex::new(None);
++/// What a single drop of a character bake is said as ([`dropped`]).
++pub(crate) const BAKE: &str = "a character bake";
++
++/// Lines said and left out: of works not run since, of single dispatches and
++/// of single character bakes. The last two each have their own limit: in run
++/// L1 (2026-11-28) the dispatches had used up a common one, so it could not
++/// say whether a bake was dropped.
++static LINES: [[std::sync::atomic::AtomicU64; 2]; 3] =
++    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 3];
++
++/// Which of [`LINES`] a single drop said as `what` is of.
++fn single_kind(what: &str) -> usize {
++    if what == BAKE { 2 } else { 1 }
++}
++
++/// Whether another line of `kind` may be said (counted either way).
++fn line(kind: usize) -> bool {
++    let ok = LINES[kind][0].load(Relaxed) < MOST_LINES;
++    LINES[kind][usize::from(!ok)].fetch_add(1, Relaxed);
++    ok
++}
++
++fn now_ms() -> u64 {
++    static START: OnceLock<std::time::Instant> = OnceLock::new();
++    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
++}
++
++/// `work` was dropped: its pipeline, whose count of works looked out for is
++/// `waited`, was not made yet. `single`: what to call it if this drop is said
++/// on its own.
++pub(crate) fn dropped(work: Work, waited: &Arc<AtomicU32>, shaders: impl Fn() -> String, single: Option<&str>) {
++    let frame = crate::frame::current();
++    if let Some(what) = single
++        && line(single_kind(what))
++    {
++        tracing::info!(frame, what, shaders = shaders(), work = work.text(), "dropped, its pipeline not made yet (VICTORY_LOST_WORK)");
++    }
++    let mut book = BOOK.lock().unwrap_or_else(|e| e.into_inner());
++    book.get_or_insert_with(Book::default).dropped(work, waited, shaders, frame, now_ms());
++}
++
++/// `work`, of a pipeline with works looked out for, ran.
++pub(crate) fn ran(work: &Work) {
++    let mut book = BOOK.lock().unwrap_or_else(|e| e.into_inner());
++    let Some(book) = book.as_mut() else { return };
++    if let Some(e) = book.ran(work)
++        && line(0)
++    {
++        tracing::info!(
++            frame = crate::frame::current(),
++            last_drop = e.last_frame,
++            shaders = e.shaders,
++            work = work.text(),
++            "ran after all, after it was said as not run since (VICTORY_LOST_WORK)"
++        );
++    }
++}
++
++/// Once a second: the works not run since their last drop, and every ten
++/// seconds a summary, also when nothing was dropped.
++pub(crate) fn report() {
++    if !on() {
++        return;
++    }
++    static SAID_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
++    let ms = now_ms();
++    let mut book = BOOK.lock().unwrap_or_else(|e| e.into_inner());
++    let book = book.get_or_insert_with(Book::default);
++    for (work, e) in book.settle(ms) {
++        if line(0) {
++            tracing::info!(
++                first_drop = e.first_frame,
++                last_drop = e.last_frame,
++                drops = e.drops,
++                shaders = e.shaders,
++                work = work.text(),
++                "dropped, its pipeline not made yet, and not run since (VICTORY_LOST_WORK)"
++            );
++        }
++    }
++    let last = SAID_MS.load(Relaxed);
++    if last != u64::MAX && ms < last + 10_000 {
++        return;
++    }
++    SAID_MS.store(ms, Relaxed);
++    let [works, dispatches, bakes] = [0, 1, 2].map(|kind| [0, 1].map(|n: usize| LINES[kind][n].load(Relaxed)));
++    tracing::info!(
++        drops = book.drops,
++        dispatch_drops = dispatches[0] + dispatches[1],
++        bake_drops = bakes[0] + bakes[1],
++        works = book.works.len(),
++        waiting = book.waiting(),
++        ran_later = book.ran,
++        not_run_since = book.lost,
++        of_them_ran_after_all = book.ran_after_all,
++        lines_left_out = works[1] + dispatches[1] + bakes[1],
++        drops_not_kept = book.over,
++        "work dropped because its pipeline was not made yet, since the start (VICTORY_LOST_WORK=1)"
++    );
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// However many dispatches are dropped, the bakes keep their lines.
++    #[test]
++    fn dispatches_do_not_use_up_the_lines_of_bakes() {
++        assert_ne!(single_kind("a dispatch"), single_kind(BAKE));
++        let bakes = single_kind(BAKE);
++        while line(single_kind("a dispatch")) {}
++        assert!(LINES[single_kind("a dispatch")][1].load(Relaxed) >= 1);
++        assert!(line(bakes));
++        assert_eq!(LINES[bakes][1].load(Relaxed), 0);
++    }
++
++    fn work(waited: &Arc<AtomicU32>, target: usize) -> Work {
++        Work::new(waited, "draw", vec![(target, 512, 512, 28)], 0, [0, 0, 512, 512])
++    }
++
++    fn drop_it(book: &mut Book, waited: &Arc<AtomicU32>, target: usize, ms: u64) {
++        book.dropped(work(waited, target), waited, || "pixel abc".into(), ms / 10, ms);
++    }
++
++    /// Another target of the same pipeline running does not make up for the
++    /// one that was dropped.
++    #[test]
++    fn work_is_told_apart_by_its_target() {
++        let (mut book, waited) = (Book::default(), Arc::new(AtomicU32::new(0)));
++        drop_it(&mut book, &waited, 1, 0);
++        drop_it(&mut book, &waited, 2, 0);
++        assert_eq!(waited.load(Relaxed), 2);
++        assert!(book.ran(&work(&waited, 2)).is_none());
++        assert_eq!((waited.load(Relaxed), book.ran, book.waiting()), (1, 1, 1));
++        let lost = book.settle(LOST_AFTER_MS);
++        assert_eq!(lost.len(), 1);
++        assert_eq!(lost[0].0, &work(&waited, 1));
++        assert_eq!(lost[0].1.drops, 1);
++    }
++
++    /// Said once, only so long after the last drop, and again if it runs
++    /// after all.
++    #[test]
++    fn work_not_run_since_is_said_once_and_when_it_runs_after_all() {
++        let (mut book, waited) = (Book::default(), Arc::new(AtomicU32::new(0)));
++        drop_it(&mut book, &waited, 1, 0);
++        drop_it(&mut book, &waited, 1, 5_000);
++        assert!(book.settle(LOST_AFTER_MS).is_empty(), "its last drop was at 5 s");
++        assert_eq!(book.settle(5_000 + LOST_AFTER_MS).len(), 1);
++        assert!(book.settle(6_000 + LOST_AFTER_MS).is_empty(), "said once");
++        assert_eq!(book.ran(&work(&waited, 1)).map(|e| e.drops), Some(2));
++        assert_eq!((book.lost, book.ran_after_all, waited.load(Relaxed)), (1, 1, 0));
++        // Dropped anew: looked out for, and said, anew.
++        drop_it(&mut book, &waited, 1, 40_000);
++        assert_eq!(waited.load(Relaxed), 1);
++        assert_eq!(book.settle(40_000 + LOST_AFTER_MS).len(), 1);
++        assert_eq!(book.lost, 2);
++    }
++
++    /// Work is not looked out for for ever, and the pipeline's count comes
++    /// back to 0, so its draws take no lock any more.
++    #[test]
++    fn work_is_looked_out_for_only_so_long() {
++        let (mut book, waited) = (Book::default(), Arc::new(AtomicU32::new(0)));
++        drop_it(&mut book, &waited, 1, 0);
++        assert_eq!(book.settle(WATCH_MS).len(), 1, "said, if it was not yet");
++        assert_eq!((waited.load(Relaxed), book.waiting()), (0, 0));
++        assert!(book.ran(&work(&waited, 1)).is_none());
++        assert_eq!((waited.load(Relaxed), book.ran), (0, 0));
++    }
++
++    /// Work that was never dropped is nothing to the book.
++    #[test]
++    fn work_that_was_not_dropped_is_not_kept() {
++        let (mut book, waited) = (Book::default(), Arc::new(AtomicU32::new(0)));
++        assert!(book.ran(&work(&waited, 1)).is_none());
++        assert!(book.settle(WATCH_MS).is_empty());
++        assert_eq!((book.drops, book.ran, book.lost, waited.load(Relaxed)), (0, 0, 0, 0));
++    }
++}
+diff --git a/crates/victory-gpu/src/pipeline.rs b/crates/victory-gpu/src/pipeline.rs
+index 2be3f65c..21d095bc 100644
+--- a/crates/victory-gpu/src/pipeline.rs
++++ b/crates/victory-gpu/src/pipeline.rs
+@@ -458,6 +458,19 @@ pub(crate) fn bound(this: This) {
+     }
+ }
+ 
++/// What the host pipeline of `this` is made from (`crate::lost`).
++#[cfg(windows)]
++pub(crate) fn pending<'a>(this: This) -> Option<&'a make::Pending> {
++    (!this.is_null()).then(|| &*pipeline(this).host)
++}
++
++/// As [`pending`], if a draw or dispatch [`host_pipeline`] had no pipeline
++/// for was dropped because it was not made yet ([`make::late`]).
++#[cfg(windows)]
++pub(crate) fn late<'a>(this: This) -> Option<&'a make::Pending> {
++    pending(this).filter(|p| make::late(p))
++}
++
+ /// The host pipeline of a title pipeline; `None` if one of its shaders does
+ /// not translate, the host refuses it, or it is still being made (its first
+ /// use starts that, see [`make`]).
+diff --git a/crates/victory-gpu/src/pipeline/make.rs b/crates/victory-gpu/src/pipeline/make.rs
+index f7e71d4a..36cddb78 100644
+--- a/crates/victory-gpu/src/pipeline/make.rs
++++ b/crates/victory-gpu/src/pipeline/make.rs
+@@ -71,6 +71,33 @@ pub(crate) struct Pending {
+     /// the layer has let go of memory since, the pause is over (the memory
+     /// it waited for may be there).
+     retry_epoch: AtomicU64,
++    /// Dropped works of it that are looked out for (crate::lost).
++    pub(crate) waited: Arc<std::sync::atomic::AtomicU32>,
++}
++
++impl Pending {
++    /// Its shaders, as logged (crate::lost).
++    pub(crate) fn shaders_text(&self) -> String {
++        let shaders: Vec<String> = self.shaders.iter().map(|s| format!("{} {}", s.stage, s.hash)).collect();
++        shaders.join(" + ")
++    }
++
++    /// Whether it is not made yet. Unlike [`ready`], this asks for nothing
++    /// and waits for nothing.
++    pub(crate) fn unmade(&self) -> bool {
++        self.left_out.is_none() && self.made.get().is_none()
++    }
++
++    pub(crate) fn any_shader(&self, is: impl Fn(&Shader) -> bool) -> bool {
++        self.shaders.iter().any(|s| is(s))
++    }
++}
++
++/// Whether a draw or dispatch that [`ready`] had no pipeline for was dropped
++/// because `p` was not made yet (it may have been made since): not one that
++/// cannot be made, nor one left out on purpose (`crate::lost`).
++pub(crate) fn late(p: &Pending) -> bool {
++    p.left_out.is_none() && !matches!(p.made.get(), Some(None))
+ }
+ 
+ /// Dispatches dropped because their resolve was still being made
+@@ -208,6 +235,7 @@ impl Pending {
+             building: Mutex::new(()),
+             retry_at: AtomicU64::new(0),
+             retry_epoch: AtomicU64::new(0),
++            waited: Default::default(),
+         }
+     }
+ 

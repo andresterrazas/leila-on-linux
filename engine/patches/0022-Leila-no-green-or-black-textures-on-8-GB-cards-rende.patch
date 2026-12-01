@@ -1,8 +1,9 @@
-From 9a33b102492aa413957102c01dbd4c8bd9cca095 Mon Sep 17 00:00:00 2001
+From 99ed33fd7bcdfb633f68b5efb0a9cfa09a9bac28 Mon Sep 17 00:00:00 2001
 From: ALi <159044754+tshadofr@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 14:26:31 +0300
-Subject: [PATCH 22/25] Leila: no green or black textures on 8 GB cards (render
- targets settle lower, idle slots can be let go, waiting slots read grey)
+Subject: [PATCH 022/156] Leila: no green or black textures on 8 GB cards
+ (render targets settle lower, idle slots can be let go, waiting slots read
+ grey)
 
 ---
  crates/victory-gpu/src/descriptor/host.rs | 35 ++++++++++++++---------

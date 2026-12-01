@@ -1,0 +1,351 @@
+From 6355cde811aacd5ee0a782fa6db08ce7361aa4be Mon Sep 17 00:00:00 2001
+From: mizzied <271872751+mizzied@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 17:45:35 +0000
+Subject: [PATCH 034/156] Leila: a small allocation failure no longer ends the
+ title (VICTORY_FETCH_STEPDOWN=0 restores the old failure)
+
+The relay's fetch buffer (what shaders wrote to the card's memory) and the card-back fetch buffer were made 16 MiB at a time, and where the system turned that down the layer ended the run ("no memory to fetch what shaders wrote to the card's memory"), though the PC had room for the few megabytes a fetch needs.
+
+The buffer now steps down: the usual size (16 MiB rounded; not first while the residency pressure switch is on), then 1 MiB rounded, then as small as the bytes allow, and one more try of the least after a moment. If none can be made the fetch is skipped, counted, and logged loudly (NO MEMORY TO FETCH); the pieces stay as they were in title memory until a later fetch. A read-back buffer is retried once the same way. The compile-memory line counts the skipped fetches. VICTORY_FETCH_STEPDOWN=0 restores the single 16 MiB try and the fatal failure.
+
+Needs the previous patch (the compile-memory line is in compilemem.rs).
+
+Tests: new unit tests in fetchmem (the sizes tried, with and without pressure, and when none fits).
+---
+ crates/victory-gpu/src/compilemem.rs |   4 +-
+ crates/victory-gpu/src/fetchmem.rs   | 169 +++++++++++++++++++++++++++
+ crates/victory-gpu/src/host.rs       |  81 ++++++++++---
+ crates/victory-gpu/src/lib.rs        |   1 +
+ 4 files changed, 238 insertions(+), 17 deletions(-)
+ create mode 100644 crates/victory-gpu/src/fetchmem.rs
+
+diff --git a/crates/victory-gpu/src/compilemem.rs b/crates/victory-gpu/src/compilemem.rs
+index f7567214..28f78355 100644
+--- a/crates/victory-gpu/src/compilemem.rs
++++ b/crates/victory-gpu/src/compilemem.rs
+@@ -351,16 +351,18 @@ fn line(g: &Gate) {
+     };
+     let mb = |b: u64| b >> 20;
+     let n = LINES.fetch_add(1, Ordering::Relaxed) + 1;
++    let [skipped, stale, shrunk] = crate::fetchmem::counts();
+     tracing::info!(
+         n,
+         pressured = crate::residency::pressured(),
+-        "compile memory: process {} MB private, {} MB in memory; the PC has {} MB free and {} MB left to commit; buffer mirror span {} MB, texture staging {} MB; compiles: {text}",
++        "compile memory: process {} MB private, {} MB in memory; the PC has {} MB free and {} MB left to commit; buffer mirror span {} MB, texture staging {} MB; fetches: {skipped} skipped ({} MB stale), {shrunk} with a smaller buffer; compiles: {text}",
+         mb(p.private),
+         mb(p.working),
+         sys.map_or(0, |f| mb(f.free_physical)),
+         sys.map_or(0, |f| mb(f.free_commit)),
+         mb(crate::shadow::live_span_bytes()),
+         mb(crate::texture::live_staging_bytes()),
++        mb(stale),
+     );
+ }
+ 
+diff --git a/crates/victory-gpu/src/fetchmem.rs b/crates/victory-gpu/src/fetchmem.rs
+new file mode 100644
+index 00000000..35a0f8ac
+--- /dev/null
++++ b/crates/victory-gpu/src/fetchmem.rs
+@@ -0,0 +1,169 @@
++//! Fetch buffers that give way to a short PC instead of ending the title.
++//!
++//! The relay's fetch of what shaders wrote to the
++//! card's memory (and the card-back path's) needs a buffer in the PC's
++//! memory that the card writes and we read, a few megabytes at most. It was
++//! made 16 MiB at a time so that the next fetches fit, and where the system
++//! turned that down the layer ended the run ("no memory to fetch what shaders
++//! wrote to the card's memory"): a small fetch cost the title its life,
++//! while the PC had room for the few MB the fetch needs.
++//!
++//! Now the buffer steps down: the usual size (rounded up to 16 MiB; not first
++//! while the residency pressure switch is on, `crate::residency`), then
++//! rounded to 1 MiB, then as small as the bytes allow, and one more try of
++//! the least after a moment (the card retires what it holds meanwhile). If
++//! none can be made the fetch is skipped, counted and said loudly
++//! ([`skipped`]), and the title goes on: the pieces stay as they were in
++//! title memory until a later fetch of them.
++//!
++//! `VICTORY_FETCH_STEPDOWN=0` goes back to the one 16 MiB try and the end of
++//! the run when it fails.
++
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++
++/// Whether a fetch buffer steps down and a fetch may be skipped
++/// (`VICTORY_FETCH_STEPDOWN`, on).
++pub(crate) fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_FETCH_STEPDOWN").is_none_or(|v| v != "0"))
++}
++
++/// The sizes to try for a fetch buffer of `total` bytes, in order: the usual
++/// (rounded up to 16 MiB, so the next fetches fit) unless `tight`, then
++/// rounded to 1 MiB, then as small as the bytes allow. Never fewer than
++/// `total`.
++pub(crate) fn sizes(total: u64, tight: bool) -> Vec<u64> {
++    let mut sizes = Vec::with_capacity(3);
++    if !tight {
++        sizes.push(total.next_multiple_of(16 << 20));
++    }
++    sizes.push(total.next_multiple_of(1 << 20));
++    sizes.push(total.next_multiple_of(1 << 16).max(1 << 16));
++    sizes.dedup();
++    sizes
++}
++
++/// Fetches skipped, bytes left stale, fetch buffers made smaller than usual.
++static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
++
++/// A buffer for a fetch of `total` bytes: `make` is given each size in turn
++/// ([`sizes`]) and then, after `pause`, the least once more. The buffer and
++/// its size; `None` only when not even the least could be made (the caller
++/// skips the fetch, [`skipped`]). With the switch off, the usual size once.
++pub(crate) fn buffer<T>(
++    total: u64,
++    tight: bool,
++    mut make: impl FnMut(u64) -> Option<T>,
++    pause: impl FnOnce(),
++) -> Option<(T, u64)> {
++    if !on() {
++        let size = total.next_multiple_of(16 << 20);
++        return make(size).map(|b| (b, size));
++    }
++    let tries = sizes(total, tight);
++    let usual = tries[0];
++    for &size in &tries {
++        if let Some(b) = make(size) {
++            if size < usual {
++                COUNTS[2].fetch_add(1, Relaxed);
++            }
++            return Some((b, size));
++        }
++    }
++    // After a moment, the least again.
++    pause();
++    let least = tries[tries.len() - 1];
++    let b = make(least)?;
++    COUNTS[2].fetch_add(1, Relaxed);
++    Some((b, least))
++}
++
++/// A fetch of `total` bytes in `pieces` pieces could not get any buffer and
++/// was skipped (`what` names the path). Said loudly on the first, and on
++/// every power of two after.
++pub(crate) fn skipped(what: &str, total: u64, pieces: usize) {
++    let n = COUNTS[0].fetch_add(1, Relaxed) + 1;
++    let all = COUNTS[1].fetch_add(total, Relaxed) + total;
++    if n == 1 || n.is_power_of_two() {
++        tracing::error!(
++            what,
++            total,
++            pieces,
++            skipped = n,
++            stale_bytes_so_far = all,
++            "fetch memory: NO MEMORY TO FETCH what shaders wrote to the card's memory: the fetch is skipped and the title goes on; those bytes in title memory stay as they were until the next fetch of the pieces"
++        );
++    }
++}
++
++/// Fetches skipped, bytes they left stale, buffers made smaller than usual.
++pub(crate) fn counts() -> [u64; 3] {
++    [0, 1, 2].map(|i| COUNTS[i].load(Relaxed))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn fetch_buffers_shrink_in_steps_and_always_hold_the_bytes() {
++        assert_eq!(sizes(2_686_976, false), vec![16 << 20, 3 << 20, 2_686_976u64.next_multiple_of(1 << 16)]);
++        assert_eq!(sizes(2_686_976, true)[0], 3 << 20);
++        assert_eq!(sizes(4128, true), vec![1 << 20, 1 << 16]);
++        assert_eq!(sizes(1 << 16, true), vec![1 << 20, 1 << 16]);
++        assert_eq!(sizes(1 << 20, true), vec![1 << 20], "the steps that are the same are one");
++        for total in [1u64, 4128, 2_686_976, 40 << 20] {
++            for tight in [false, true] {
++                let sizes = sizes(total, tight);
++                assert!(!sizes.is_empty());
++                assert!(sizes.iter().all(|&s| s >= total), "{sizes:?} for {total}");
++            }
++        }
++    }
++
++    #[test]
++    fn the_usual_size_is_made_when_the_pc_has_room() {
++        let mut asked = Vec::new();
++        let made = buffer(4128, false, |s| { asked.push(s); Some(s) }, || panic!("no pause needed"));
++        assert_eq!(made, Some((16 << 20, 16 << 20)));
++        assert_eq!(asked, vec![16 << 20]);
++    }
++
++    #[test]
++    fn a_refused_size_steps_down_to_the_one_that_fits() {
++        let mut asked = Vec::new();
++        // Anything over a megabyte is turned down.
++        let made = buffer(2_686_976, false, |s| { asked.push(s); (s <= 3 << 20).then_some(s) }, || panic!("no pause needed"));
++        assert_eq!(made, Some((3 << 20, 3 << 20)));
++        assert_eq!(asked, vec![16 << 20, 3 << 20]);
++        // Only the least fits: it is that, and the bytes still fit in it.
++        let least = 2_686_976u64.next_multiple_of(1 << 16);
++        let made = buffer(2_686_976, false, |s| (s == least).then_some(s), || panic!("no pause needed"));
++        assert_eq!(made, Some((least, least)));
++    }
++
++    #[test]
++    fn the_least_is_tried_once_more_after_a_pause_and_then_the_fetch_is_skipped() {
++        let mut asked = Vec::new();
++        let mut paused = false;
++        let none = buffer::<u64>(4128, false, |s| { asked.push(s); None }, || paused = true);
++        assert!(none.is_none(), "the caller skips the fetch");
++        assert!(paused);
++        assert_eq!(asked, vec![16 << 20, 1 << 20, 1 << 16, 1 << 16], "each size, then the least again");
++        // The card gives the memory back meanwhile: the second try of the
++        // least is the one that is made.
++        let mut tries = 0;
++        let made = buffer(4128, true, |s| { tries += 1; (tries == 3).then_some(s) }, || {});
++        assert_eq!(made, Some((1 << 16, 1 << 16)));
++    }
++
++    #[test]
++    fn a_skip_is_counted_by_its_bytes() {
++        let before = counts();
++        skipped("a test", 4128, 3);
++        let after = counts();
++        assert_eq!(after[0], before[0] + 1);
++        assert!(after[1] >= before[1] + 4128);
++    }
++}
+\ No newline at end of file
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index ea37a1eb..42a88a9a 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -5574,11 +5574,26 @@ impl Host {
+             fail(format_args!("no list, fence or event to fetch what shaders wrote to the card's memory (VICTORY_RELAY=1)"));
+         };
+         if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
+-            let size = total.next_multiple_of(16 << 20);
+-            f.buffer = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
++            // The old one, too small, is let go first: its memory may be
++            // what the new one needs (the last fetch on it was waited for).
++            f.buffer = None;
++            f.buffer = self.fetch_buffer(total);
+         }
+         let Some((buffer, data, _)) = f.buffer.clone() else {
+-            fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
++            if !crate::fetchmem::on() {
++                fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
++            }
++            // Not fatal: the pieces stay as they
++            // were in title memory until a later fetch of them, and the sends
++            // so far are older than that fetch, as when there is nothing to
++            // fetch.
++            crate::fetchmem::skipped("relay", total, pieces.len());
++            let after = match f.queue.is_some() {
++                true => behind,
++                false => *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()),
++            };
++            crate::shadow::relay_fetched(after);
++            return;
+         };
+         f.sent += 1;
+         let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
+@@ -5912,11 +5927,18 @@ impl Host {
+         let mut written = vec![0usize; plan.ranges.len()];
+         if !pieces.is_empty() {
+             if work.fetched.as_ref().is_none_or(|f| f.2 < total) {
+-                let size = total.next_multiple_of(16 << 20);
+-                work.fetched = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
++                work.fetched = None;
++                work.fetched = self.fetch_buffer(total);
+             }
+             let Some((fetched, data, _)) = &work.fetched else {
+-                fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
++                if !crate::fetchmem::on() {
++                    fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
++                }
++                // Not fatal: nothing is merged, and
++                // the pieces stay as they were in title memory until a later
++                // fetch of them.
++                crate::fetchmem::skipped("card back", total, pieces.len());
++                return;
+             };
+             let waiting = std::time::Instant::now();
+             let (allocator, list) = &work.fetch;
+@@ -10019,17 +10041,28 @@ impl Host {
+             ..Default::default()
+         };
+         let mut buffer: Option<ID3D12Resource> = None;
+-        // SAFETY: plain creation of a read-back buffer.
+-        let made = unsafe {
+-            self.device.CreateCommittedResource(
+-                &heap,
+-                D3D12_HEAP_FLAG_NONE,
+-                &desc,
+-                D3D12_RESOURCE_STATE_COPY_DEST,
+-                None,
+-                &mut buffer,
+-            )
++        let create = |buffer: &mut Option<ID3D12Resource>| {
++            // SAFETY: plain creation of a read-back buffer.
++            unsafe {
++                self.device.CreateCommittedResource(
++                    &heap,
++                    D3D12_HEAP_FLAG_NONE,
++                    &desc,
++                    D3D12_RESOURCE_STATE_COPY_DEST,
++                    None,
++                    buffer,
++                )
++            }
+         };
++        let mut made = create(&mut buffer);
++        if made.is_err() && crate::fetchmem::on() {
++            // A small buffer must not cost the title its life:
++            // one more try after a moment, while the card
++            // retires what it holds; the caller goes on without a read back.
++            std::thread::sleep(std::time::Duration::from_millis(5));
++            buffer = None;
++            made = create(&mut buffer);
++        }
+         match made {
+             Ok(()) => buffer,
+             Err(e) => {
+@@ -11404,6 +11437,22 @@ impl Host {
+         );
+     }
+ 
++    /// A buffer to fetch `total` bytes into: the usual size (16 MiB steps)
++    /// while the PC has room, smaller ones when the residency pressure
++    /// switch is on or the system turns it down, and one more try of the
++    /// least after a moment (the card retires what it holds meanwhile).
++    /// `None` only when not even the least fits: the caller skips the fetch
++    /// (`crate::fetchmem::skipped`). The buffer, its mapping and its size.
++    fn fetch_buffer(&self, total: u64) -> Option<(ID3D12Resource, usize, u64)> {
++        crate::fetchmem::buffer(
++            total,
++            crate::residency::pressured(),
++            |size| self.shared_buffer(size),
++            || std::thread::sleep(std::time::Duration::from_millis(5)),
++        )
++        .map(|((buffer, data), size)| (buffer, data as usize, size))
++    }
++
+     /// A buffer in system memory that the CPU maps (write-back, so reading
+     /// it is fast too) and shaders read and write: for host copies of title
+     /// memory that shaders write, which upload memory cannot be. Starts in
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index e95aa20a..09c6db58 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -85,6 +85,7 @@ pub mod replay;
+ mod residency;
+ mod memguard;
+ mod compilemem;
++mod fetchmem;
+ pub mod resource;
+ pub mod save_share;
+ pub mod root;

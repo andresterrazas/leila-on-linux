@@ -1,8 +1,8 @@
-From f5c01e0654f1ba935736561a7b7a259a14c261dc Mon Sep 17 00:00:00 2001
+From e0e5372d37bc0aca793886c6c8641eb5d7722fa0 Mon Sep 17 00:00:00 2001
 From: ALi <159044754+tshadofr@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 02:32:47 +0300
-Subject: [PATCH 10/19] Leila: small placed copies and fills the title owns go
- on without waiting for every flight
+Subject: [PATCH 010/156] Leila: small placed copies and fills the title owns
+ go on without waiting for every flight
 
 The submitting thread stood 30 to 52 ms a frame of its 93 to 131 in the first
 mission on an RTX 2060 SUPER (2026-11-28): "title memory read ... a fill of
@@ -29,7 +29,7 @@ Tests: victory-gpu place 23 passed.
  2 files changed, 73 insertions(+), 7 deletions(-)
 
 diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
-index 434333d..6855b75 100644
+index 434333d2..6855b757 100644
 --- a/crates/victory-gpu/src/host.rs
 +++ b/crates/victory-gpu/src/host.rs
 @@ -3290,6 +3290,38 @@ fn fill_is_titles(src: usize, len: usize) -> bool {
@@ -102,7 +102,7 @@ index 434333d..6855b75 100644
                      }
                      (started, p.len)
 diff --git a/crates/victory-gpu/src/host/place.rs b/crates/victory-gpu/src/host/place.rs
-index b5a7bb7..dc918c4 100644
+index b5a7bb76..dc918c4d 100644
 --- a/crates/victory-gpu/src/host/place.rs
 +++ b/crates/victory-gpu/src/host/place.rs
 @@ -62,8 +62,19 @@ pub(super) struct Placed {
