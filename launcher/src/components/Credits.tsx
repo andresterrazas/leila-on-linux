@@ -14,8 +14,8 @@ export function Credits({ onClose }: { onClose: () => void }) {
         </div>
         <div className="build-row" style={{ width: "100%" }}>
           <div>
-            <strong>VIctory</strong>
-            <small>The engine Leila runs on. Full credit to its authors and contributors.</small>
+            <strong>The V build</strong>
+            <small>The engine Leila runs on.</small>
           </div>
         </div>
         <SocialLinks />

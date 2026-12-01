@@ -132,7 +132,6 @@ Every change is a readable patch in [`engine/patches`](engine/patches), applied 
 Leila is made by tshado. It stands on these open projects:
 
 - Engine: the V build.
-- Fixes brought in from [fxceless/victory-fork](https://github.com/fxceless/victory-fork), [ProjectLeonida/mandy](https://github.com/ProjectLeonida/mandy) (also the game code addresses the mod menu calls), [advantyx/VIctyx](https://github.com/advantyx/VIctyx), and pull requests and commits by ballsimulation, wike1701, shawn, ByFxbian, fxceless, PsyloZ, Eduardo Oliveira, JoeY54, Wiktorxd-1, Kyle Soderlund, Walid ben miled, qlfu and icdmkg2.
 - DLSS frame generation on RTX 20 and 30: [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) by dashdogy, brought into Leila by nexpid.
 - Downloaded at run time, not part of this repository: NVIDIA DLSS (Streamline), AMD FidelityFX, Microsoft's Direct3D 12 Agility SDK and MFG Unlocker, each under its own licence.
 
