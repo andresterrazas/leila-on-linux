@@ -38,5 +38,10 @@ RAY_TRACING=0         # the game's own ray tracing: about 3 GB more memory; not 
 # Pipeline workers (empty: the engine picks, 8 on a 12-thread CPU with 16 GB).
 PIPELINE_WORKERS=
 
+# Stack reserved for each pipeline worker, in MB (only reserved; the pages are used as needed).
+# vkd3d-proton converts some of the game's shaders with very deep recursion; with too little stack
+# the worker hangs under Wine and the world stays black. 4096 is what cool_fox needed.
+PIPELINE_STACK_MB=4096
+
 # Any other engine switch, one per line: EXTRA+=(VICTORY_NAME=value)
 EXTRA=()

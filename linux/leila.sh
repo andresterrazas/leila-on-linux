@@ -45,6 +45,7 @@ WATER_LIGHT=1
 AMBIENT=0.8
 RAY_TRACING=0
 PIPELINE_WORKERS=
+PIPELINE_STACK_MB=4096
 EXTRA=()
 # shellcheck source=/dev/null
 [[ -f $conf ]] && source "$conf"
@@ -155,6 +156,9 @@ export VICTORY_FRAME_INTERVAL_US=$((1000000 / fps))
 mkdir -p "$home/data" "$home/cache/vkd3d" "$home/home" "$home/saves-json"
 export VICTORY_DATA_DIR="$(dos "$home/data")" VICTORY_CACHE_DIR="$(dos "$home/cache")" VICTORY_HOME="$(dos "$home/home")"
 [[ -n $PIPELINE_WORKERS ]] && export VICTORY_PIPELINE_WORKERS=$PIPELINE_WORKERS
+# 4 GiB of stack (reserved, not used) for each pipeline worker: with 1 GiB all eight hung within the
+# same second on the RTX 4060 (one overflowed holding vkd3d-proton's cache lock, the rest waited).
+[[ -n $PIPELINE_STACK_MB ]] && export VICTORY_PIPELINE_STACK_MB=$PIPELINE_STACK_MB
 for kv in "${EXTRA[@]}"; do export "${kv?}"; done
 
 # --- Proton -----------------------------------------------------------------------------------
