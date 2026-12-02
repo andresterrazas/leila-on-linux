@@ -1,0 +1,71 @@
+From 2e2e9d53ba126e37facd60c48c583f5eab8f0346 Mon Sep 17 00:00:00 2001
+From: leila <leila@localhost>
+Date: Tue, 1 Dec 2026 14:39:42 -0600
+Subject: [PATCH 158/158] Leila-on-Linux: pipeline workers get 1 GiB stacks and
+ normal priority under Wine
+
+vkd3d-proton converts DXIL to SPIR-V on the thread that creates the
+pipeline. Some of the title's compute programs overflow the default 2 MiB
+stack, and under Wine the overflow hangs the worker instead of failing:
+on Bazzite (Ryzen 5 5600X, RTX 4060) the queue stopped at ~1,800 pipelines
+and every draw behind them was dropped (black screen with subtitles).
+Stacks are now reserved at 1 GiB (VICTORY_PIPELINE_STACK_MB).
+
+Under Wine THREAD_PRIORITY_LOWEST can become nice 19, and the title's busy
+threads left the workers almost no time (one pipeline every 5-10 s in game,
+~28/s in a preload). Under Wine the workers now default to the streaming
+thread's level; VICTORY_PIPELINE_LOWEST=1 restores the old behaviour.
+---
+ crates/victory-gpu/src/pipeline/make.rs | 25 ++++++++++++++++++++++++-
+ 1 file changed, 24 insertions(+), 1 deletion(-)
+
+diff --git a/crates/victory-gpu/src/pipeline/make.rs b/crates/victory-gpu/src/pipeline/make.rs
+index 412d311..eb03046 100644
+--- a/crates/victory-gpu/src/pipeline/make.rs
++++ b/crates/victory-gpu/src/pipeline/make.rs
+@@ -787,6 +787,19 @@ fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool)
+     }
+ }
+ 
++/// Stack reserved for each pipeline worker: `VICTORY_PIPELINE_STACK_MB`, else
++/// 1 GiB. vkd3d-proton's DXIL-to-SPIR-V runs on the calling thread and some of
++/// the title's compute programs overflow the default 2 MiB (one is known to
++/// pass 256 MiB); under Wine the overflow hangs the thread instead of failing,
++/// and every pipeline queued behind it then waits for ever. Only reserved:
++/// pages are committed as they are used.
++fn pipeline_stack() -> usize {
++    std::env::var("VICTORY_PIPELINE_STACK_MB")
++        .ok()
++        .and_then(|v| v.trim().parse::<usize>().ok())
++        .map_or(1 << 30, |mb| mb.clamp(2, 4096) << 20)
++}
++
+ /// Starts the workers ([`worker_count`]) on first use.
+ fn workers() -> bool {
+     static RUNNING: OnceLock<bool> = OnceLock::new();
+@@ -805,11 +818,21 @@ fn workers() -> bool {
+             let screens_only = i >= workers;
+             let spawned = std::thread::Builder::new()
+                 .name(format!("victory-pipelines-{i}"))
++                .stack_size(pipeline_stack())
+                 .spawn(move || {
+                     // Below the title's own threads (loading, recording),
+                     // and the streaming one, which is below normal itself
+                     // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
+-                    let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
++                    // Under Wine the lowest priority can become `nice 19`, and
++                    // the title's busy threads then leave the workers almost
++                    // no time: pipelines came out one every few seconds on a
++                    // six-core Ryzen. There the default is level with the
++                    // streaming thread (`VICTORY_PIPELINE_LOWEST=1` to lower).
++                    let lowest = !screens_only
++                        && match std::env::var_os("VICTORY_PIPELINE_LOWEST") {
++                            Some(v) => v != "0",
++                            None => !victory_core::wine::is_wine(),
++                        };
+                     // SAFETY: a plain call on our own thread.
+                     unsafe {
+                         use windows::Win32::System::Threading::*;
+-- 
+2.43.0
+

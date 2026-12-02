@@ -55,6 +55,12 @@ Leila does not include the game or any of its files. You need your own copy.
 - **F1 in the game**: save export and import (to share saves), key bindings, the frame rate line and the stats panel. Everything else is set in the launcher.
 - Leila's name and icon on the game window.
 
+## Linux
+
+Leila also runs on Linux through Steam's Proton: the engine is cross-compiled with `cargo-xwin`, extra
+engine patches (0157 and later) fix what breaks under Wine, and `linux/leila.sh` does the launcher's job.
+See [linux/README.md](linux/README.md).
+
 ## Requirements
 
 - Windows 10 or 11, 64-bit
