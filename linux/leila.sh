@@ -38,6 +38,7 @@ FPS_CAP=0
 SMOOTH_MOTION=1
 GAMEMODE=1
 STARTER_PIPELINES=1
+PRELOAD_ALL=1
 MOD_MENU=1
 MOUSE_KEYBOARD=1
 FULLSCREEN=1
@@ -244,18 +245,28 @@ for f_ in pathlib.Path(data).glob("*/storage/settings/settings.xml"):
 EOF
 
 # --- shader preload (again only when the translator changed) ----------------------------------
+# PRELOAD_ALL=1: every pipeline the title has (about 83,500), not only those earlier runs drew with.
+# With 16 GB of RAM a pipeline the driver has to compile inside the game does not finish: the title
+# holds most of the memory, the compile swaps, and the three to eight workers sat on their first
+# real compiles for minutes while the world stayed black. Made here, outside the game, they are
+# cache hits in it (vkd3d-proton's cache and the driver's). About an hour the first time.
 translator=$(sed -n 3p "$engine/engine.txt" 2>/dev/null)
+want="$translator${PRELOAD_ALL:+ all=$PRELOAD_ALL}"
 mark="$home/preloaded.txt"
-if [[ ${force_preload:-0} == 1 || $(cat "$mark" 2>/dev/null) != "$translator" ]]; then
-    note "Preloading shaders. The first time takes a while (the game opens when it is done)."
-    preload_env=()
+if [[ ${force_preload:-0} == 1 || $(cat "$mark" 2>/dev/null) != "$want" ]]; then
+    if ((PRELOAD_ALL)); then
+        note "Preloading every pipeline of the game (about an hour the first time; the game opens when it is done)."
+    else
+        note "Preloading shaders. The first time takes a while (the game opens when it is done)."
+    fi
+    preload_env=(env "VICTORY_PRELOAD_ALL=$PRELOAD_ALL")
     if ((STARTER_PIPELINES)) && [[ -f $engine/starter-pipelines.bin ]]; then
-        preload_env=(env "VICTORY_STARTER=$(dos "$engine/starter-pipelines.bin")")
+        preload_env+=("VICTORY_STARTER=$(dos "$engine/starter-pipelines.bin")")
     fi
     "${preload_env[@]}" "${cmd[@]}" preload "$(dos "$GAME_DIR")" >>"$logs/preload-$stamp.log" 2>&1
     status=$?
     if ((status == 0)); then
-        printf '%s' "$translator" >"$mark"
+        printf '%s' "$want" >"$mark"
         note "Shaders ready"
     else
         say "the preload stopped ($status); the game starts anyway (see $logs/preload-$stamp.log)"

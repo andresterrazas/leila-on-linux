@@ -27,6 +27,11 @@ GAMEMODE=1
 # Build the starter pipelines with the first preload (fewer stalls the first time you play).
 STARTER_PIPELINES=1
 
+# Preload every pipeline of the game (about 83,500; about an hour the first time) instead of only
+# those earlier runs used. With 16 GB of RAM, pipelines the driver compiles inside the game do not
+# finish and the world stays black; made outside it, they are cache hits. 0: only the used ones.
+PRELOAD_ALL=1
+
 # In the game.
 MOD_MENU=1            # F4
 MOUSE_KEYBOARD=1
